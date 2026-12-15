@@ -1,6 +1,7 @@
 package com.liuml.apptimelimiter.xposed
 
 import android.content.SharedPreferences
+import com.liuml.apptimelimiter.core.SessionReplanPolicy
 import de.robv.android.xposed.XSharedPreferences
 
 internal interface RulePreferences {
@@ -15,6 +16,27 @@ internal interface RulePreferences {
     fun getString(key: String, defaultValue: String?): String?
 
     fun getStringSet(key: String, defaultValue: Set<String>): Set<String>?
+
+    fun readSessionReplan(): SessionReplanPolicy.Setting? {
+        val revision = getLong(SessionReplanPolicy.REVISION_KEY, 0L)
+        val enabled = getBoolean(SessionReplanPolicy.ENABLED_KEY, true)
+        if (revision != getLong(SessionReplanPolicy.REVISION_KEY, 0L)) return null
+        if (enabled != getBoolean(SessionReplanPolicy.ENABLED_KEY, revision == 0L)) return null
+        return SessionReplanPolicy.Setting(enabled, revision)
+    }
+}
+
+internal fun RulePreferences.hasPreOpenGate(packageName: String): Boolean {
+    val rulePrefix = "rule.$packageName."
+    val individualEnabled = getBoolean("${rulePrefix}session_planning_enabled", false) ||
+        getBoolean("${rulePrefix}pre_open_wait_enabled", false)
+    val groupId = getString("package_group.$packageName", null).orEmpty()
+    val groupPrefix = "group.$groupId."
+    val groupEnabled = groupId.isNotBlank() && (
+        getBoolean("${groupPrefix}session_planning_enabled", false) ||
+            getBoolean("${groupPrefix}pre_open_wait_enabled", false)
+        )
+    return individualEnabled || groupEnabled
 }
 
 internal class LegacyRulePreferences(
@@ -49,6 +71,8 @@ internal class ModernRulePreferences(
     private val preferences: SharedPreferences,
 ) : RulePreferences {
     override fun reload() = Unit
+
+    override fun readSessionReplan(): SessionReplanPolicy.Setting? = SessionReplanPolicy.read(preferences.all)
 
     override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
         preferences.getBoolean(key, defaultValue)

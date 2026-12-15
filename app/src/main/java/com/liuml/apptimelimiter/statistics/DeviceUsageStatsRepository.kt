@@ -16,7 +16,7 @@ import java.time.ZoneId
 /** Reads Android's usage database on demand; it does not keep a background service alive. */
 class DeviceUsageStatsRepository(context: Context) {
     private val appContext = context.applicationContext
-    private val durationCache = mutableMapOf<String, CachedDuration>()
+    private val controlUsageLedger = ControlUsageLedger(appContext)
     private var summariesCache: CachedSummaries? = null
 
     fun hasUsageAccess(): Boolean {
@@ -50,26 +50,35 @@ class DeviceUsageStatsRepository(context: Context) {
         if (packageNames.isEmpty() || !hasUsageAccess()) return CalculatedUsageSnapshot()
         val now = System.currentTimeMillis()
         val tracked = packageNames.toSet()
-        val zoneId = ZoneId.systemDefault().id
+        val zone = ZoneId.systemDefault()
+        val zoneId = zone.id
         val nowElapsed = SystemClock.elapsedRealtime()
-        synchronized(this) {
-            summariesCache?.takeIf {
-                it.day == date &&
-                    it.zoneId == zoneId &&
-                    it.packageNames == tracked &&
-                    nowElapsed - it.measuredAtElapsedMillis <= PROVIDER_CACHE_MS
-            }?.let { return it.snapshot }
-        }
         val startOfDay = date
-            .atStartOfDay(ZoneId.systemDefault())
+            .atStartOfDay(zone)
             .toInstant()
             .toEpochMilli()
         val endOfDay = date.plusDays(1L)
-            .atStartOfDay(ZoneId.systemDefault())
+            .atStartOfDay(zone)
             .toInstant()
             .toEpochMilli()
-        val queryEnd = minOf(System.currentTimeMillis(), endOfDay)
+        val queryEnd = minOf(now, endOfDay)
         if (queryEnd <= startOfDay) return CalculatedUsageSnapshot()
+        val boot = runCatching {
+            Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
+        }.getOrDefault(-1)
+        // Re-read before using a cache: visible/hide reports and clock invalidation must take
+        // effect immediately, including reports made by a different repository instance.
+        val exclusions = runCatching {
+            controlUsageLedger.intervals(tracked, startOfDay, queryEnd, nowElapsed, now, boot)
+        }.getOrDefault(emptyMap())
+        synchronized(this) {
+            summariesCache?.takeIf {
+                it.day == date && it.zoneId == zoneId && it.packageNames == tracked &&
+                    it.boot == boot && it.exclusions == exclusions &&
+                    nowElapsed - it.measuredAtElapsedMillis in 0L..PROVIDER_CACHE_MS &&
+                    now - it.measuredAtWallMillis in 0L..PROVIDER_CACHE_MS
+            }?.let { return it.snapshot }
+        }
         val manager = appContext.getSystemService(UsageStatsManager::class.java)
             ?: return CalculatedUsageSnapshot()
         val usageEvents = runCatching {
@@ -108,9 +117,10 @@ class DeviceUsageStatsRepository(context: Context) {
             startOfDay,
             queryEnd,
             transitions,
+            exclusions = exclusions,
         )
         synchronized(this) {
-            summariesCache = CachedSummaries(date, zoneId, tracked, nowElapsed, snapshot)
+            summariesCache = CachedSummaries(date, zoneId, tracked, nowElapsed, now, boot, exclusions, snapshot)
         }
         return snapshot
     }
@@ -120,20 +130,7 @@ class DeviceUsageStatsRepository(context: Context) {
 
     fun todayDuration(packageName: String): Long? {
         if (packageName.isBlank() || !hasUsageAccess()) return null
-        val today = LocalDate.now()
-        val nowElapsed = SystemClock.elapsedRealtime()
-        synchronized(durationCache) {
-            durationCache[packageName]?.takeIf {
-                it.day == today && nowElapsed - it.measuredAtElapsedMillis <= PROVIDER_CACHE_MS
-            }?.let { return it.durationMillis }
-        }
-        val durations = todayDurations(listOf(packageName))
-        if (!durations.containsKey(packageName)) return null
-        val duration = durations.getValue(packageName)
-        synchronized(durationCache) {
-            durationCache[packageName] = CachedDuration(today, nowElapsed, duration)
-        }
-        return duration
+        return todayUsageSummaries(listOf(packageName))[packageName]?.durationMillis
     }
 
     /**
@@ -246,17 +243,14 @@ class DeviceUsageStatsRepository(context: Context) {
         const val RECENT_FOREGROUND_LOOKBACK_MS = 15_000L
     }
 
-    private data class CachedDuration(
-        val day: LocalDate,
-        val measuredAtElapsedMillis: Long,
-        val durationMillis: Long,
-    )
-
     private data class CachedSummaries(
         val day: LocalDate,
         val zoneId: String,
         val packageNames: Set<String>,
         val measuredAtElapsedMillis: Long,
+        val measuredAtWallMillis: Long,
+        val boot: Int,
+        val exclusions: Map<String, List<ControlUsageInterval>>,
         val snapshot: CalculatedUsageSnapshot,
     )
 }

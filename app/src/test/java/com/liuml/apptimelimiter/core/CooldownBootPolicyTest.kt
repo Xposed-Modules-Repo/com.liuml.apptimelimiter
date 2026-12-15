@@ -32,13 +32,18 @@ class CooldownBootPolicyTest {
         assertEquals(0L, SharedCooldownPolicy.remainingMillisDual(recovered, 0L, 200L))
     }
 
-    @Test(expected = IllegalStateException::class)
-    fun unknownBootCannotBeRebased() {
-        SharedCooldownPolicy.rebase(original, 100_000L, 100_000L, -1)
+    @Test fun unknownBootKeepsWallDeadlineWithoutReanchoring() {
+        val kept = SharedCooldownPolicy.rebase(original, 41_000L, 100_000L, -1)
+        assertEquals(61_000L, kept.endsAtMillis)
+        assertEquals(1_000L, kept.startedAtMillis)
+        assertEquals(10_000L, kept.startedAtElapsedMillis)
+        assertEquals(-1, kept.validatedBootCount)
     }
 
-    @Test fun unknownIdentityCannotShortenCooldown() {
-        assertEquals(60_000L, SharedCooldownPolicy.remainingMillisDual(original, 100_000L, 100_000L, -1))
+    @Test fun unknownIdentityUsesDecayingWallDeadline() {
+        assertEquals(20_000L, SharedCooldownPolicy.remainingMillisDual(original, 41_000L, 100_000L, -1))
+        assertEquals(10_000L, SharedCooldownPolicy.remainingMillisDual(original, 51_000L, 100_000L, -1))
+        assertEquals(0L, SharedCooldownPolicy.remainingMillisDual(original, 61_000L, 100_000L, -1))
     }
 
     @Test fun duplicateAndAbsorbedClaimsPreserveEveryTimestamp() {

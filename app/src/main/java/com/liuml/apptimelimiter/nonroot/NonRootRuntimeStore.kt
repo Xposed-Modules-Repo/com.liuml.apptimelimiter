@@ -13,6 +13,13 @@ class NonRootRuntimeStore(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    fun wasExtensionWarningOffered(scope: String, round: String): Boolean =
+        round.isNotBlank() && prefs.getString("extension_warning.$scope", null) == round
+
+    fun markExtensionWarningOffered(scope: String, round: String): Boolean =
+        round.isNotBlank() && !wasExtensionWarningOffered(scope, round) &&
+            prefs.edit().putString("extension_warning.$scope", round).commit()
+
     fun loadSession(packageName: String): NonRootSessionState? {
         if (packageName.isBlank()) return null
         val prefix = sessionPrefix(packageName)
@@ -57,6 +64,7 @@ class NonRootRuntimeStore(context: Context) {
                 "${prefix}plan_remaining_ms",
                 0L,
             ).coerceAtLeast(0L),
+            preOpenGateToken = prefs.getString("${prefix}pre_open_gate_token", "").orEmpty(),
         )
     }
 
@@ -94,6 +102,7 @@ class NonRootRuntimeStore(context: Context) {
                 "${prefix}plan_remaining_ms",
                 state.planRemainingMillis.coerceAtLeast(0L),
             )
+            .putString("${prefix}pre_open_gate_token", state.preOpenGateToken.take(64))
             .commit()
     }
 

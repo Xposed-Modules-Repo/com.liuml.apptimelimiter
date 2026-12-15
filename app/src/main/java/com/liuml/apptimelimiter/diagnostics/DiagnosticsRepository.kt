@@ -2,7 +2,6 @@ package com.liuml.apptimelimiter.diagnostics
 
 import android.content.Context
 import android.os.Build
-import android.util.Log
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.nonroot.NonRootProtectionStatusRepository
@@ -18,46 +17,36 @@ import java.util.Locale
 
 class DiagnosticsRepository(context: Context) {
     private val appContext = context.applicationContext
-    private val logFile = File(appContext.filesDir, FILE_NAME)
+    private val storage = DiagnosticFileStore(
+        logFile = { File(appContext.filesDir, FILE_NAME) },
+        exportDirectory = { File(appContext.cacheDir, "feedback") },
+        enabled = { RuleRepository(appContext).getGlobalSettings().diagnosticsEnabled },
+        execute = { work -> WRITER.execute { work() } },
+        state = STORAGE_STATE,
+    )
 
     fun append(level: String, packageName: String, event: String, message: String, incidentId: String? = null) {
-        if (!incidentId.isNullOrBlank()) {
-            // Use explicit correlation only; never infer identities or reasons from free-form logs.
-            recordIncident(packageName, incidentId, event, level)
-        }
-        synchronized(FILE_LOCK) {
-            runCatching {
-                rotateIfNeeded()
-                val timestamp = SimpleDateFormat(
-                    "MM-dd HH:mm:ss.SSS",
-                    Locale.ROOT,
-                ).format(Date())
-                val cleanLevel = clean(level, MAX_LEVEL_LENGTH).ifBlank { "INFO" }
-                val cleanPackage = clean(packageName, MAX_PACKAGE_LENGTH)
-                val cleanEvent = clean(event, MAX_EVENT_LENGTH)
-                val cleanMessage = clean(message, MAX_MESSAGE_LENGTH)
-                logFile.appendText(
-                    "$timestamp\t$cleanLevel\t$cleanPackage\t$cleanEvent\t$cleanMessage\n",
-                )
-            }.onFailure {
-                Log.w(LOG_TAG, "Unable to append diagnostics", it)
-            }
+        if (!incidentId.isNullOrBlank()) recordIncident(packageName, incidentId, event, level)
+        val at = System.currentTimeMillis()
+        // Bound captured data before queueing; no settings, filesystem or database work here.
+        val fields = listOf(clean(level, MAX_LEVEL_LENGTH).ifBlank { "INFO" },
+            clean(packageName, MAX_PACKAGE_LENGTH), clean(event, MAX_EVENT_LENGTH), clean(message, MAX_MESSAGE_LENGTH))
+        storage.append {
+            val timestamp = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.ROOT).format(Date(at))
+            "$timestamp\t${fields.joinToString("\t")}\n"
         }
     }
 
     fun recordIncident(packageName: String, incidentId: String, stage: String, result: String, reason: String = "") {
+        // Invalid or oversized records cannot occupy the bounded queue with arbitrary payloads.
+        val incident = DiagnosticTimelinePolicy.incidentKey(packageName, incidentId) ?: return
+        val safeStage = DiagnosticTimelinePolicy.code(stage)
+        val safeResult = DiagnosticTimelinePolicy.code(result)
+        val safeReason = if (reason.isBlank()) "" else DiagnosticTimelinePolicy.code(reason)
         val at = System.currentTimeMillis()
-        val eventKey = java.util.UUID.randomUUID().toString()
-        val generation = TIMELINE_GENERATION.get()
-        runCatching {
-            TIMELINE_WRITER.execute {
-                synchronized(TIMELINE_LOCK) {
-                    if (generation == TIMELINE_GENERATION.get() &&
-                        runCatching { RuleRepository(appContext).getGlobalSettings().diagnosticsEnabled }.getOrDefault(false)) {
-                        DiagnosticTimelineRepository(appContext).record(packageName, incidentId, stage, result, reason, eventKey, at)
-                    }
-                }
-            }
+        val key = java.util.UUID.randomUUID().toString()
+        storage.enqueueAuthorized {
+            DiagnosticTimelineRepository(appContext).recordHashed(packageName, incident, safeStage, safeResult, safeReason, key, at)
         }
     }
 
@@ -66,63 +55,16 @@ class DiagnosticsRepository(context: Context) {
         return DiagnosticTimelineRepository(appContext)
     }
 
-    fun appendRateLimited(
-        level: String,
-        packageName: String,
-        event: String,
-        stateSignature: String,
-        message: String,
-        windowMillis: Long = DEFAULT_DEDUPE_WINDOW_MILLIS,
-    ) {
-        val key = "$packageName|$event|$stateSignature"
-        if (!EVENT_LIMITER.shouldAccept(key, System.currentTimeMillis(), windowMillis)) return
-        append(level, packageName, event, message)
+    fun appendRateLimited(level: String, packageName: String, event: String, stateSignature: String,
+                          message: String, windowMillis: Long = DEFAULT_DEDUPE_WINDOW_MILLIS) {
+        val key = "${packageName.take(MAX_PACKAGE_LENGTH)}|${event.take(MAX_EVENT_LENGTH)}|${stateSignature.take(512)}"
+        if (EVENT_LIMITER.shouldAccept(key, System.currentTimeMillis(), windowMillis)) append(level, packageName, event, message)
     }
 
-    fun readLatest(limit: Int = 200): List<String> = synchronized(FILE_LOCK) {
-        runCatching {
-            if (!logFile.exists()) emptyList()
-            else logFile.readLines().takeLast(limit.coerceIn(1, MAX_READ_LINES)).asReversed()
-        }.getOrElse {
-            Log.w(LOG_TAG, "Unable to read diagnostics", it)
-            emptyList()
-        }
-    }
-
-    fun clear() {
-        synchronized(FILE_LOCK) {
-            if (logFile.exists()) logFile.writeText("")
-        }
-        synchronized(TIMELINE_LOCK) {
-            TIMELINE_GENERATION.incrementAndGet()
-            DiagnosticTimelineDrain.clear(appContext)
-        }
-    }
-
-    fun exportForFeedback(): File {
-        // Never hold the text-file lock while querying control state/outbox: PIN writes may log.
-        val header = exportHeader()
-        val events = runCatching { timeline().exportText() }.getOrDefault("")
-        // Keep the export under Context.cacheDir so the FileProvider cache-path grants it.
-        val exportDir = File(appContext.cacheDir, "feedback").apply { mkdirs() }
-        val contents = synchronized(FILE_LOCK) {
-            if (logFile.exists() && logFile.length() > 0L) {
-                logFile.readText()
-            } else {
-                "暂无诊断日志。请确认已在设置中开启诊断日志，并复现问题。\n"
-            }
-        }
-        return synchronized(EXPORT_LOCK) {
-            File(exportDir, "app-time-limiter-diagnostics.txt").also { target ->
-                target.writeText(header + contents + events)
-            }
-        }
-    }
-
-    private fun rotateIfNeeded() {
-        if (!logFile.exists() || logFile.length() < MAX_FILE_BYTES) return
-        val retained = logFile.readLines().takeLast(RETAINED_LINES)
-        logFile.writeText(retained.joinToString(separator = "\n", postfix = "\n"))
+    fun readLatest(limit: Int = 200): List<String> = runCatching { storage.readLatest(limit) }.getOrDefault(emptyList())
+    fun clear() = storage.clear { DiagnosticTimelineDrain.clear(appContext) }
+    fun exportForFeedback(): File = storage.export {
+        exportHeader() to runCatching { timeline().exportText() }.getOrDefault("")
     }
 
     private fun clean(value: String, maxLength: Int): String =
@@ -165,7 +107,7 @@ class DiagnosticsRepository(context: Context) {
         )
         appendLine(
             "# app=${BuildConfig.APPLICATION_ID} ${BuildConfig.VERSION_NAME} " +
-                "(${BuildConfig.VERSION_CODE}) debug=${BuildConfig.DEBUG}",
+                "(${BuildConfig.VERSION_CODE}) debug=${BuildConfig.DEBUG} build=${BuildConfig.LOCAL_BUILD_ID}",
         )
         appendLine(
             "# android=${Build.VERSION.RELEASE} sdk=${Build.VERSION.SDK_INT} " +
@@ -222,23 +164,18 @@ class DiagnosticsRepository(context: Context) {
         appendLine("# Times are local wall-clock timestamps; newest events are at the bottom.")
     }
 
-    private companion object {
+    companion object {
+        internal fun writerIdle(): Boolean = WRITER.activeCount == 0 && WRITER.queue.isEmpty()
         const val LOG_TAG = "TimeStopDiagnostics"
         const val FILE_NAME = "diagnostics.log"
-        const val MAX_FILE_BYTES = 256L * 1024L
-        const val RETAINED_LINES = 500
-        const val MAX_READ_LINES = 2_000
         const val MAX_LEVEL_LENGTH = 12
         const val MAX_PACKAGE_LENGTH = 256
         const val MAX_EVENT_LENGTH = 96
         const val MAX_MESSAGE_LENGTH = 2_048
         const val DEFAULT_DEDUPE_WINDOW_MILLIS = 5_000L
-        val FILE_LOCK = Any()
-        val EXPORT_LOCK = Any()
+        private val STORAGE_STATE = DiagnosticStorageState()
         val EVENT_LIMITER = DiagnosticEventLimiter()
-        val TIMELINE_LOCK = Any()
-        val TIMELINE_GENERATION = java.util.concurrent.atomic.AtomicLong()
-        val TIMELINE_WRITER = java.util.concurrent.ThreadPoolExecutor(
+        val WRITER = java.util.concurrent.ThreadPoolExecutor(
             0, 1, 30L, java.util.concurrent.TimeUnit.SECONDS,
             java.util.concurrent.ArrayBlockingQueue(128),
             java.util.concurrent.ThreadFactory { task -> Thread(task, "TimeStopTimeline").apply { isDaemon = true } },

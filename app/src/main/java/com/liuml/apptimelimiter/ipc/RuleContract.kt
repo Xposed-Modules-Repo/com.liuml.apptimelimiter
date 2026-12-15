@@ -5,7 +5,9 @@ import android.net.Uri
 object RuleContract {
     const val AUTHORITY = "com.liuml.apptimelimiter.rules"
     val CONTENT_URI: Uri = Uri.parse("content://$AUTHORITY")
+    val VISIBILITY_URI: Uri = Uri.withAppendedPath(CONTENT_URI, "visibility")
     val HOOK_STATUS_URI: Uri = Uri.withAppendedPath(CONTENT_URI, "hook-status")
+    val POMODORO_STATE_URI: Uri = Uri.withAppendedPath(CONTENT_URI, "pomodoro-state")
 
     const val METHOD_GET_RULE = "get_rule"
     const val METHOD_ENSURE_RULE_ACCESS = "ensure_rule_access"
@@ -38,15 +40,113 @@ object RuleContract {
     const val METHOD_CLAIM_OPEN_USAGE_TIP = "claim_open_usage_tip"
     const val METHOD_REVOKE_PARENT_OVERRIDE = "revoke_parent_override"
     const val METHOD_CLAIM_EXTENSION = "claim_extension"
+    const val METHOD_EXTENSION_OPPORTUNITY = "extension_opportunity"
     const val METHOD_CHECK_REWARDED_AD_ELIGIBILITY = "check_rewarded_ad_eligibility"
     const val METHOD_CLAIM_REWARDED_AD = "claim_rewarded_ad"
     const val METHOD_CONSUME_REWARDED_AD = "consume_rewarded_ad"
     const val METHOD_RESET_REWARDED_AD_SESSION = "reset_rewarded_ad_session"
     const val METHOD_ROOT_FORCE_STOP_SELF = "root_force_stop_self"
+    const val METHOD_RECORD_DAILY_LAUNCH = "record_daily_launch"
+    /** SEC-2：为已管控调用方签发一次性“管控页入口令牌”（`security/ControlActivityTokens`）。 */
+    const val METHOD_ISSUE_CONTROL_ENTRY_TOKEN = "issue_control_entry_token"
+    const val KEY_CONTROL_ENTRY_TOKEN = "control_entry_token"
+    const val KEY_CONTROL_ENTRY_DEADLINE_ELAPSED = "control_entry_deadline_elapsed"
+    const val METHOD_CREATE_PRE_OPEN_GATE = "create_pre_open_gate"
+    const val METHOD_GET_PRE_OPEN_GATE = "get_pre_open_gate"
+    const val METHOD_COMPLETE_PRE_OPEN_GATE = "complete_pre_open_gate"
+    const val METHOD_CANCEL_PRE_OPEN_GATE = "cancel_pre_open_gate"
+    const val METHOD_CONSUME_PRE_OPEN_GATE = "consume_pre_open_gate"
+    const val METHOD_GET_CONTROL_CAPABILITIES = "get_control_capabilities"
+    /**
+     * Read-only view of the persisted restriction state. The break page polls this so a rule edit
+     * cannot make it conclude the restriction ended while the cooldown or quota still applies.
+     */
+    const val METHOD_GET_RESTRICTION_SNAPSHOT = "get_restriction_snapshot"
+    // Target-only; requires the registered processSession/UID/PID capability and current versions.
+    // visible is a Boolean. Clock samples and durations are never accepted from the caller.
+    const val METHOD_REPORT_CONTROL_SURFACE = "report_control_surface"
+    const val METHOD_CLAIM_PRE_OPEN_GATE = "claim_pre_open_gate"
+    const val METHOD_SUBMIT_PRE_OPEN_GATE = "submit_pre_open_gate"
+    const val METHOD_QUERY_PRE_OPEN_GATE_RESULT = "query_pre_open_gate_result"
+    const val KEY_CONTROL_PROTOCOL_VERSION = "control_protocol_version"
+    const val KEY_CONTROL_PRESENTATION = "control_presentation"
+    const val KEY_GATE_OWNER_GENERATION = "gate_owner_generation"
+    const val KEY_GATE_REQUEST_ID = "gate_request_id"
+    // SUCCESS / STATE_CHANGED / WAIT_PENDING / QUOTA_EXHAUSTED / EXPIRED / UNAVAILABLE.
+    // QUERY accepts an empty requestId for the final action; it does not consume authorization.
+    const val KEY_GATE_RESULT_CODE = "gate_result_code"
+    const val KEY_GATE_BOOT_COUNT = "gate_boot_count"
+    const val KEY_GATE_EXPIRES_ELAPSED = "gate_expires_elapsed"
+    const val KEY_GATE_APP_LABEL = "gate_app_label"
+    const val KEY_GATE_USED_MILLIS = "gate_used_millis"
+    const val KEY_GATE_REMAINING_MILLIS = "gate_remaining_millis"
+    const val KEY_GATE_DAILY_SUCCESS_COUNT = "gate_daily_success_count"
+    /**
+     * Structured usage rows for the decision page, as parallel arrays so no model object crosses a
+     * binder: [KEY_GATE_USAGE_LABEL_KEYS] holds one resource key per row,
+     * [KEY_GATE_USAGE_ARG_COUNTS] how many arguments that row owns, [KEY_GATE_USAGE_ARGS] every
+     * argument flattened in row order, and [KEY_GATE_USAGE_EMPHASIS]/[KEY_GATE_USAGE_DEPLETED]
+     * the per-row [com.liuml.apptimelimiter.core.UsageEmphasis] ordinal and depletion flag.
+     * Wording and colours belong to the UI; the numeric keys above stay populated so a build that
+     * still renders locally keeps working.
+     */
+    const val KEY_GATE_USAGE_LABEL_KEYS = "gate_usage_label_keys"
+    const val KEY_GATE_USAGE_ARGS = "gate_usage_args"
+    const val KEY_GATE_USAGE_ARG_COUNTS = "gate_usage_arg_counts"
+    const val KEY_GATE_USAGE_EMPHASIS = "gate_usage_emphasis"
+    const val KEY_GATE_USAGE_DEPLETED = "gate_usage_depleted"
+    /**
+     * Finished sentences for the same rows: [KEY_GATE_USAGE_TEXTS] one per row, plus per-row
+     * [KEY_GATE_USAGE_TEXT_EMPHASIS]/[KEY_GATE_USAGE_TEXT_DEPLETED]/[KEY_GATE_USAGE_TEXT_MISSING]
+     * flags. The target process must never resolve the manager's string ids, so these keys carry
+     * text that has already been formatted by the manager; the resource-keyed arrays above stay
+     * populated for manager-side hosts that format locally.
+     */
+    const val KEY_GATE_USAGE_TEXTS = "gate_usage_texts"
+    const val KEY_GATE_USAGE_TEXT_EMPHASIS = "gate_usage_text_emphasis"
+    const val KEY_GATE_USAGE_TEXT_DEPLETED = "gate_usage_text_depleted"
+    const val KEY_GATE_USAGE_TEXT_MISSING = "gate_usage_text_missing"
+    /**
+     * Legacy `ArrayList<Bundle>` encoding from earlier builds. Still read as a fallback, never
+     * written, because a mixed manager/Hook pair must keep rendering something.
+     */
+    const val KEY_GATE_USAGE_LINES = "gate_usage_lines"
+    const val KEY_USAGE_LINE_KEY = "usage_line_key"
+    const val KEY_USAGE_LINE_ARGS = "usage_line_args"
+    const val KEY_USAGE_LINE_EMPHASIS = "usage_line_emphasis"
+    const val KEY_USAGE_LINE_DEPLETED = "usage_line_depleted"
+    /** No row needs more placeholders than this; anything larger is dropped, not truncated. */
+    const val MAX_USAGE_LINE_ARGS = com.liuml.apptimelimiter.core.UsageRowWirePolicy.MAX_ARGS_PER_ROW
+    /** Gate-only rows that have no equivalent in [com.liuml.apptimelimiter.core.SessionPlanUsagePolicy]. */
+    const val USAGE_LINE_GATE_SUCCESS = "usage_line_gate_success"
+    const val USAGE_LINE_GATE_WAIT = "usage_line_gate_wait"
 
     const val KEY_OK = "ok"
     const val KEY_ENABLED = "enabled"
     const val KEY_SESSION_PLANNING_ENABLED = "session_planning_enabled"
+    const val KEY_PRE_OPEN_WAIT_ENABLED = "pre_open_wait_enabled"
+    const val KEY_PRE_OPEN_WAIT_SECONDS = "pre_open_wait_seconds"
+    const val KEY_PRE_OPEN_WAIT_ESCALATION_ENABLED = "pre_open_wait_escalation_enabled"
+    const val KEY_PRE_OPEN_WAIT_STEP_SECONDS = "pre_open_wait_step_seconds"
+    const val KEY_PRE_OPEN_WAIT_MAX_SECONDS = "pre_open_wait_max_seconds"
+    const val KEY_PRE_OPEN_SKIP_ALLOWED = "pre_open_skip_allowed"
+    const val KEY_DAILY_LAUNCH_LIMIT_ENABLED = "daily_launch_limit_enabled"
+    const val KEY_DAILY_LAUNCH_LIMIT = "daily_launch_limit"
+    const val KEY_DAILY_LAUNCH_USED = "daily_launch_used"
+    const val KEY_DAILY_LAUNCH_REQUEST_ID = "daily_launch_request_id"
+    const val KEY_PRE_OPEN_GATE_TOKEN = "pre_open_gate_token"
+    const val KEY_PRE_OPEN_GATE_ACTION = "pre_open_gate_action"
+    const val KEY_PRE_OPEN_GATE_PLAN_MILLIS = "pre_open_gate_plan_millis"
+    const val KEY_PRE_OPEN_GATE_SESSION_ID = "pre_open_gate_session_id"
+    const val KEY_PRE_OPEN_GATE_WAIT_SECONDS = "pre_open_gate_wait_seconds"
+    const val KEY_PRE_OPEN_GATE_PLANNING_ENABLED = "pre_open_gate_planning_enabled"
+    const val KEY_PRE_OPEN_GATE_ALLOW_SKIP = "pre_open_gate_allow_skip"
+    const val KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS = "pre_open_gate_max_plan_millis"
+    const val KEY_PRE_OPEN_GATE_RULE_VERSION = "pre_open_gate_rule_version"
+    const val KEY_PRE_OPEN_GATE_GROUP_VERSION = "pre_open_gate_group_version"
+    const val KEY_PRE_OPEN_GATE_GROUP_ID = "pre_open_gate_group_id"
+    const val KEY_PRE_OPEN_GATE_MODE_GENERATION = "pre_open_gate_mode_generation"
+    const val KEY_PRE_OPEN_GATE_CREATED_ELAPSED = "pre_open_gate_created_elapsed"
     const val KEY_LIMIT_SECONDS = "limit_seconds"
     const val KEY_MODE = "mode"
     const val KEY_DAILY_ENABLED = "daily_enabled"
@@ -59,8 +159,25 @@ object RuleContract {
     const val KEY_COOLDOWN_ENABLED = "cooldown_enabled"
     const val KEY_COOLDOWN_SECONDS = "cooldown_seconds"
     const val KEY_VERSION = "version"
+    /**
+     * Control-semantic fingerprint of the rule, see
+     * [com.liuml.apptimelimiter.core.RuleRuntimeIdentity]. Unlike [KEY_VERSION] it does not move
+     * when only display fields (theme, quotes, reminders) change, so runtime state can survive edits
+     * that cannot affect enforcement.
+     */
+    const val KEY_RUNTIME_REVISION = "runtime_revision"
+    const val KEY_GROUP_RUNTIME_REVISION = "group_runtime_revision"
+    const val KEY_GROUP_MEMBERSHIP_REVISION = "group_membership_revision"
+    const val KEY_SNAPSHOT_COOLDOWN_ENDS_AT_MS = "snapshot_cooldown_ends_at_ms"
+    const val KEY_SNAPSHOT_INCIDENT_ID = "snapshot_incident_id"
+    const val KEY_SNAPSHOT_REACHED_KINDS = "snapshot_reached_kinds"
+    /** Application-level quota incident owned by the manager (non-root cooldown records). */
+    const val KEY_SNAPSHOT_APP_INCIDENT_ID = "snapshot_app_incident_id"
+    const val KEY_SNAPSHOT_APP_REACHED_KINDS = "snapshot_app_reached_kinds"
     const val KEY_RULESET_GENERATION = "ruleset_generation"
     const val KEY_EXIT_WARNING_ENABLED = "exit_warning_enabled"
+    const val KEY_SESSION_REPLAN_ENABLED = "session_replan_enabled"
+    const val KEY_SESSION_REPLAN_REVISION = "session_replan_revision"
     const val KEY_USAGE_MILESTONE_REMINDER_ENABLED = "usage_milestone_reminder_enabled"
     const val KEY_CHILD_LOCK_ENABLED = "child_lock_enabled"
     const val KEY_FULL_SCREEN_EXIT_WARNING_ENABLED = "full_screen_exit_warning_enabled"
@@ -80,6 +197,24 @@ object RuleContract {
     const val KEY_EXTENSION_ALLOWED = "extension_allowed"
     const val KEY_EXTENSION_REQUIRES_AD = "extension_requires_ad"
     const val KEY_EXTENSION_SESSION_ID = "extension_session_id"
+    const val KEY_EXTENSION_ACTION = "action"
+    const val KEY_EXTENSION_FLOW_VERSION = "extension_flow_version"
+    const val EXTENSION_FLOW_VERSION_UNTIMED = 2
+    const val EXTENSION_FLOW_VERSION_LOCAL = 3
+    const val KEY_EXTENSION_AUTHORITY_IDENTITY = "extension_authority_identity"
+    const val KEY_EXTENSION_BOOT = "extension_boot"
+    const val KEY_EXTENSION_PHASE = "phase"
+    const val KEY_EXTENSION_DEADLINE = "deadline"
+    const val KEY_EXTENSION_MINUTES = "minutes"
+    const val KEY_EXTENSION_MAX_MINUTES = "max_minutes"
+    const val KEY_EXTENSION_CONFIRMED_ELAPSED = "confirmed_elapsed"
+    const val KEY_EXTENSION_WARNING_OPENED_AT = "extension_warning_opened_at"
+    const val KEY_EXTENSION_WARNING_DEADLINE = "extension_warning_deadline"
+    const val KEY_EXTENSION_ENTRY_OPENED_AT = "extension_entry_opened_at"
+    const val KEY_EXTENSION_REQUEST_ID = "extension_request_id"
+    const val KEY_EXTENSION_RECEIPT_ONLY = "extension_receipt_only"
+    const val KEY_EXTENSION_RECEIPT_DEADLINE = "extension_receipt_deadline"
+    const val KEY_EXTENSION_RECEIPT_MILLIS = "extension_receipt_millis"
     const val KEY_AD_TRANSACTION_ID = "ad_transaction_id"
     const val KEY_AD_REWARD_MILLIS = "ad_reward_millis"
     const val KEY_AD_DAILY_REMAINING_COUNT = "ad_daily_remaining_count"
@@ -95,6 +230,11 @@ object RuleContract {
     const val KEY_PROTECTION_MODE = "protection_mode"
     const val KEY_PROTECTION_MODE_GENERATION = "protection_mode_generation"
     const val KEY_HOOK_MODE_GENERATION = "hook_mode_generation"
+    /**
+     * Authoritative today total for the package: `max(system UsageStats, module accounting)`.
+     * Despite the historical name, the provider no longer sends the raw system figure — readers may
+     * keep using this key unchanged, but must treat it as the authoritative value (-1 = unknown).
+     */
     const val KEY_SYSTEM_TODAY_USED_MS = "system_today_used_ms"
     const val KEY_SYSTEM_USAGE_MEASURED_AT_ELAPSED_MS =
         "system_usage_measured_at_elapsed_ms"
@@ -105,6 +245,7 @@ object RuleContract {
     const val KEY_GROUP_DAILY_ENABLED = "group_daily_enabled"
     const val KEY_GROUP_DAILY_LIMIT_SECONDS = "group_daily_limit_seconds"
     const val KEY_GROUP_TODAY_USED_MS = "group_today_used_ms"
+    const val KEY_GROUP_USAGE_VERIFIED = "group_usage_verified"
     const val KEY_GROUP_PER_LAUNCH_ENABLED = "group_per_launch_enabled"
     const val KEY_GROUP_PER_LAUNCH_LIMIT_SECONDS = "group_per_launch_limit_seconds"
     const val KEY_GROUP_SCHEDULE_ENABLED = "group_schedule_enabled"
@@ -149,12 +290,21 @@ object RuleContract {
     const val KEY_PROCESS_SESSION_ID = "process_session_id"
     const val KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT = "request_non_root_rule_snapshot"
     const val KEY_DURATION_MS = "duration_ms"
+    const val KEY_POMODORO_BLOCKED = "pomodoro_blocked"
+    const val KEY_POMODORO_SNAPSHOT = "pomodoro_snapshot_v1"
+    const val KEY_POMODORO_PHASE = "pomodoro_phase"
+    const val KEY_POMODORO_GENERATION = "pomodoro_generation"
+    const val KEY_POMODORO_RUN_ID = "pomodoro_run_id"
+    const val KEY_POMODORO_END_ELAPSED = "pomodoro_end_elapsed"
+    const val KEY_POMODORO_END_WALL = "pomodoro_end_wall"
     const val KEY_DAY_TOKEN = "day_token"
     const val KEY_USAGE_EVENT_ID = "usage_event_id"
     const val KEY_LAUNCH_INCREMENT = "launch_increment"
     const val KEY_LIMIT_HIT_INCREMENT = "limit_hit_increment"
     const val KEY_REMINDER_INCREMENT = "reminder_increment"
     const val KEY_USAGE_MILESTONE_INDEX = "usage_milestone_index"
+    const val KEY_USAGE_MILESTONE_PHASE = "milestone_phase"
+    const val KEY_USAGE_MILESTONE_OWNER = "milestone_owner"
     const val KEY_HOOK_VERSION_CODE = "hook_version_code"
     const val KEY_LEVEL = "level"
     const val KEY_EVENT = "event"

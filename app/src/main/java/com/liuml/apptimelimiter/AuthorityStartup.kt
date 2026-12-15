@@ -1,0 +1,76 @@
+package com.liuml.apptimelimiter
+
+import android.content.Context
+import com.liuml.apptimelimiter.migration.MigrationCoordinator
+import com.liuml.apptimelimiter.security.ParentAuthStore
+import com.liuml.apptimelimiter.xposedstatus.ScopeSyncCoordinator
+import com.liuml.apptimelimiter.xposedstatus.XposedStatusRepository
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/** No storage migration, Keystore or fsync runs on Application/Provider's startup main thread. */
+object AuthorityStartup {
+    private val ready = MutableStateFlow(false)
+    val readiness: StateFlow<Boolean> = ready.asStateFlow()
+    val isReady: Boolean get() = ready.value
+    private val started = AtomicBoolean(false)
+    private val finished = MutableStateFlow(false)
+    @Volatile private var authorityFinished = java.util.concurrent.CountDownLatch(1)
+    val state: StateFlow<Boolean> = finished.asStateFlow()
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "TimeStopAuthorityInit").apply { isDaemon = true } }
+
+    @Synchronized fun retry(context: Context) {
+        if (!finished.value) return
+        ready.value = false
+        finished.value = false
+        authorityFinished = java.util.concurrent.CountDownLatch(1)
+        started.set(false)
+        ensureStarted(context)
+    }
+
+    fun ensureStarted(context: Context) {
+        if (!started.compareAndSet(false, true)) return
+        val app = context.applicationContext
+        val completion = authorityFinished
+        worker.execute {
+            try {
+                val migration = MigrationCoordinator.get(app)
+                migration.initialize()
+                if (migration.canInitializeRepositories()) {
+                    com.liuml.apptimelimiter.data.RuleRepository(app).getGlobalSettings()
+                    ParentAuthStore.initialize(app)
+                    ready.value = true
+                    completion.countDown()
+                    runCatching {
+                        com.liuml.apptimelimiter.ipc.RuleAccessStartupReconciliation.reconcile(app)
+                    }.onFailure {
+                        android.util.Log.w("TimeStop-RuleAccess", "Authority-ready reconciliation failed", it)
+                    }
+                    com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(app)
+                    if (BuildConfig.MODERN_XPOSED_ENABLED) {
+                        XposedStatusRepository.instance.initialize(app)
+                        ScopeSyncCoordinator.get(app).initialize()
+                    }
+                }
+            } catch (error: Exception) {
+                android.util.Log.e("TimeStop", "Authority initialization failed: ${error.javaClass.simpleName}")
+            } finally {
+                completion.countDown()
+                finished.value = true
+            }
+        }
+    }
+
+    /** Only for background receivers/services. Never block Android's main thread. */
+    fun awaitReady(context: Context, timeoutMillis: Long = 8_000L): Boolean {
+        if (isReady) return true
+        check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
+        ensureStarted(context)
+        return try {
+            authorityFinished.await(timeoutMillis.coerceIn(0L, 8_000L), java.util.concurrent.TimeUnit.MILLISECONDS) && isReady
+        } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
+    }
+}

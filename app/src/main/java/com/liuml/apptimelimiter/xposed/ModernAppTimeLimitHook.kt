@@ -68,6 +68,7 @@ class ModernAppTimeLimitHook : XposedModule() {
                 LimitEnforcementPolicy.parseMode(
                     preferences.getString(RuleRepository.KEY_LIMIT_ENFORCEMENT_MODE, null),
                 ),
+                preferences.hasPreOpenGate(packageName),
             )
         val logger = HookLogger { message, error -> modernLog(message, error) }
         val mediaPauseController = MediaPauseController(
@@ -103,6 +104,23 @@ class ModernAppTimeLimitHook : XposedModule() {
         )
         val installedEntries = mutableListOf<String>()
         val installErrors = mutableListOf<String>()
+
+        runCatching {
+            val resultDispatch = Activity::class.java.declaredMethods.first {
+                it.name == "dispatchActivityResult" && it.parameterTypes.count { type -> type == Int::class.javaPrimitiveType } == 2
+            }
+            hook(resultDispatch).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val values = chain.args.filterIsInstance<Int>()
+                    if (values.size == 2) {
+                        val data = chain.args.filterIsInstance<android.content.Intent>().firstOrNull()
+                        limiter.onExtensionBootstrapResult(values[0], values[1], data)
+                        (chain.thisObject as? Activity)?.let {
+                        }
+                    }
+                    chain.proceed()
+                }
+        }.onFailure { error -> installErrors += "ActivityResult:${error.javaClass.simpleName}" }
 
         runCatching {
             hook(

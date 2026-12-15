@@ -20,7 +20,8 @@ data class AppUsageSummary(
 )
 
 class UsageStatsRepository(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(
         PREFS_NAME,
         Context.MODE_PRIVATE,
     )
@@ -128,21 +129,21 @@ class UsageStatsRepository(context: Context) {
         if (packageName.isBlank() || packageName.length > 255) return false
         val day = normalizedUsageDayToken(dayToken) ?: return false
         if (eventId != null && !StatisticsEventIdentity.isValid(eventId)) return false
-        return synchronized(LOCK) {
-            if (!recoverPendingWrite()) return@synchronized false
+        val applied = synchronized(LOCK) {
+            if (!recoverPendingWrite()) return false
             val normalizedEventId = eventId?.trim()?.takeIf { it.isNotEmpty() && it.length <= 160 }
             if (normalizedEventId != null && isProcessed(day, packageName, normalizedEventId)) {
-                return@synchronized !requireNewEvent
+                return !requireNewEvent
             }
-            if (!acceptsNew(day)) return@synchronized false
+            if (!acceptsNew(day)) return false
             if (normalizedEventId != null && !StatisticsLedgerPolicy.canInsert(
                     prefs.getStringSet(eventsKey(day), emptySet()).orEmpty().size, false,
-                    StatisticsLedgerPolicy.MAX_EVENTS_PER_DAY)) return@synchronized false
+                    StatisticsLedgerPolicy.MAX_EVENTS_PER_DAY)) return false
             // Stage the complete provider request first. If this process is killed after the
             // stage commit, the next provider instance replays it before serving new requests.
             if (!stagePendingWrite(day, packageName, durationMillis, launchIncrement, limitHitIncrement,
                     hookVersionCode, hookModeGeneration, normalizedEventId, reminderIncrement,
-                    parentUnlockIncrement, extensionIncrement)) return@synchronized false
+                    parentUnlockIncrement, extensionIncrement)) return false
             applyRecord(
                 packageName = packageName,
                 durationMillis = durationMillis,
@@ -158,6 +159,19 @@ class UsageStatsRepository(context: Context) {
                 clearPending = true,
             )
         }
+        // Rule storage can read the statistics ledger while refreshing the mirror. Release the
+        // ledger lock before taking the rule storage lock. The refresh reads the latest totals.
+        if (applied && durationMillis > 0L && day == LocalDate.now().toString()) {
+            runCatching {
+                com.liuml.apptimelimiter.data.RuleRepository(appContext).refreshUsageProjection()
+            }.onFailure { failure ->
+                android.util.Log.w(
+                    "UsageStatsRepository",
+                    "USAGE_PROJECTION_TRIGGER_FAILED=${failure.javaClass.simpleName}",
+                )
+            }
+        }
+        return applied
     }
 
     private fun applyRecord(

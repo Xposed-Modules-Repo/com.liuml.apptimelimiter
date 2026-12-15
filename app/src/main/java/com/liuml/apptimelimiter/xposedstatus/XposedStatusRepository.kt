@@ -107,8 +107,8 @@ class XposedStatusRepository private constructor() {
     private var serviceAdapter: XposedServiceAdapter? = null
     @Volatile
     private var boundService: XposedService? = null
-    @Volatile
-    private var lastSuccessfulSnapshot: XposedFrameworkSnapshot? = null
+    private val serviceSession = XposedServiceSession { _snapshot.value = it }
+    private val bindingLock = Any()
     @Volatile
     private var diagnosticsRepository: DiagnosticsRepository? = null
     @Volatile
@@ -132,34 +132,23 @@ class XposedStatusRepository private constructor() {
             XposedServiceHelper.registerListener(
                 object : XposedServiceHelper.OnServiceListener {
                     override fun onServiceBind(service: XposedService) {
-                        boundService = service
-                        val adapter = LibXposedServiceAdapter(service)
-                        serviceAdapter = adapter
-                        appendDiagnostic(
-                            event = "XPOSED_SERVICE_BOUND",
-                            message = "api=${service.apiVersion} framework=${service.frameworkName.take(80)}",
-                        )
+                        synchronized(bindingLock) {
+                            boundService = service
+                            serviceAdapter = LibXposedServiceAdapter(service).also(serviceSession::bind)
+                        }
+                        appendDiagnostic(event = "XPOSED_SERVICE_BOUND", message = "service_bound")
                         syncRulePreferences()
                         refresh()
                     }
 
                     override fun onServiceDied(service: XposedService) {
-                        if (boundService !== service) return
-                        boundService = null
-                        serviceAdapter = null
-                        appendDiagnostic(
-                            level = "WARN",
-                            event = "XPOSED_SERVICE_DIED",
-                            message = "last_snapshot=${lastSuccessfulSnapshot?.capturedAtMillis ?: 0L}",
-                        )
-                        _snapshot.value = lastSuccessfulSnapshot?.copy(
-                            connected = false,
-                            stale = true,
-                            errorMessage = "Xposed service disconnected",
-                        ) ?: XposedFrameworkSnapshot(
-                            stale = true,
-                            errorMessage = "Xposed service disconnected",
-                        )
+                        synchronized(bindingLock) {
+                            if (boundService !== service) return
+                            boundService = null
+                            serviceAdapter?.let(serviceSession::disconnect)
+                            serviceAdapter = null
+                        }
+                        appendDiagnostic(level = "WARN", event = "XPOSED_SERVICE_DIED", message = "service_disconnected")
                     }
                 },
             )
@@ -170,175 +159,83 @@ class XposedStatusRepository private constructor() {
                 event = "XPOSED_SERVICE_LISTENER_REGISTRATION_FAILED",
                 message = errorSummary(error),
             )
-            _snapshot.value = lastSuccessfulSnapshot?.copy(
-                connected = false,
-                stale = true,
-                errorMessage = "${error.javaClass.simpleName}: ${error.message.orEmpty()}",
-            ) ?: XposedFrameworkSnapshot(
-                stale = true,
-                errorMessage = "${error.javaClass.simpleName}: ${error.message.orEmpty()}",
-            )
+            _snapshot.value = XposedFrameworkSnapshot(stale = true, errorMessage = errorSummary(error))
         }
     }
 
     fun refresh() {
         val adapter = serviceAdapter ?: return
         serviceExecutor.execute {
-            val refreshed = runCatching(adapter::snapshot).fold(
-                onSuccess = { snapshot ->
-                    lastSuccessfulSnapshot = snapshot
-                    appendDiagnostic(
-                        event = "XPOSED_SCOPE_REFRESHED",
-                        stateSignature = "${snapshot.apiVersion}:${snapshot.scopePackages.sorted().joinToString(",")}",
-                        message = "api=${snapshot.apiVersion} scope=${snapshot.scopePackages.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")} running=${snapshot.runningTargets.size}",
-                    )
-                    snapshot
-                },
-                onFailure = { error ->
-                    appendDiagnostic(
-                        level = "WARN",
-                        event = "XPOSED_SCOPE_REFRESH_FAILED",
-                        message = errorSummary(error),
-                    )
-                    lastSuccessfulSnapshot?.copy(
-                        connected = false,
-                        stale = true,
-                        errorMessage =
-                            "${error.javaClass.simpleName}: ${error.message.orEmpty()}",
-                    ) ?: XposedFrameworkSnapshot(
-                        stale = true,
-                        errorMessage =
-                            "${error.javaClass.simpleName}: ${error.message.orEmpty()}",
-                    )
-                },
-            )
-            if (serviceAdapter === adapter) {
-                _snapshot.value = refreshed
-            }
+            if (!serviceSession.isCurrent(adapter)) return@execute
+            runCatching(adapter::snapshot).onSuccess { refreshed ->
+                serviceSession.accept(adapter, refreshed)
+            }.onFailure { error -> serviceSession.fail(adapter, errorSummary(error)) }
         }
     }
 
     fun syncRulePreferences() {
         val adapter = serviceAdapter ?: return
         val context = appContext ?: return
-        if (!MigrationStorageGate.maySynchronizeMirror(context)) {
-            appendDiagnostic(
-                level = "WARN",
-                event = "XPOSED_REMOTE_RULES_SYNC_DEFERRED",
-                message = "migration_not_ready",
-            )
-            return
-        }
-        // Modern remote preferences and the legacy redirected `rules` XML are distinct stores.
-        // Always build the remote snapshot from the private authoritative repository.
-        val snapshot = RuleRepository(context).rawAuthoritativeSnapshot()
         serviceExecutor.execute {
+            if (!serviceSession.isCurrent(adapter)) return@execute
             runCatching {
-                adapter.replaceRemotePreferences(
-                    RuleRepository.PREFS_NAME,
-                    snapshot,
-                )
-            }.onSuccess {
-                appendDiagnostic(
-                    event = "XPOSED_REMOTE_RULES_SYNCED",
-                    stateSignature = "${snapshot.size}:${snapshot[RuleRepository.KEY_RULESET_GENERATION]}",
-                    message = "entries=${snapshot.size}",
-                )
+                if (!MigrationStorageGate.maySynchronizeMirror(context)) return@runCatching
+                val values = RuleRepository(context).hookRuleSnapshot()
+                if (!serviceSession.isCurrent(adapter)) return@runCatching
+                adapter.replaceRemotePreferences(RuleRepository.PREFS_NAME, values)
+                appendDiagnostic(event = "XPOSED_REMOTE_RULES_SYNCED",
+                    stateSignature = "${values.size}:${values[RuleRepository.KEY_RULESET_GENERATION]}", message = "entries=${values.size}")
             }.onFailure { error ->
-                appendDiagnostic(
-                    level = "ERROR",
-                    event = "XPOSED_REMOTE_RULES_SYNC_FAILED",
-                    message = errorSummary(error),
-                )
+                appendDiagnostic(level = "ERROR", event = "XPOSED_REMOTE_RULES_SYNC_FAILED", message = errorSummary(error))
             }
         }
     }
 
-    fun requestScope(
-        packages: Collection<String>,
-        callback: (approved: Set<String>, errorMessage: String?) -> Unit,
-    ) {
+    fun requestScope(packages: Collection<String>, callback: (approved: Set<String>, errorMessage: String?) -> Unit) {
         val requested = packages.filter(String::isNotBlank).distinct()
         val adapter = serviceAdapter
-        if (adapter == null || requested.isEmpty()) {
-            callback(emptySet(), "当前框架不支持直接申请作用域")
-            return
-        }
-        serviceExecutor.execute {
-            runCatching {
-                adapter.requestScope(
-                    requested,
-                    onApproved = { approved ->
-                        mainHandler.post {
-                            appendDiagnostic(
-                                event = "XPOSED_SCOPE_REQUEST_APPROVED",
-                                message = "requested=${requested.size} approved=${approved.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")}",
-                            )
-                            refresh()
-                            callback(approved.toSet(), null)
-                        }
-                    },
-                    onFailure = { message ->
-                        mainHandler.post {
-                            appendDiagnostic(
-                                level = "WARN",
-                                event = "XPOSED_SCOPE_REQUEST_FAILED",
-                                message = "requested=${requested.size} error=${message.take(300)}",
-                            )
-                            refresh()
-                            callback(emptySet(), message.ifBlank { "作用域申请失败" })
-                        }
-                    },
-                )
-            }.onFailure { error ->
-                mainHandler.post {
-                    appendDiagnostic(
-                        level = "ERROR",
-                        event = "XPOSED_SCOPE_REQUEST_FAILED",
-                        message = "requested=${requested.size} error=${errorSummary(error)}",
-                    )
-                    callback(
-                        emptySet(),
-                        "${error.javaClass.simpleName}: ${error.message.orEmpty()}",
-                    )
+        val completed = AtomicBoolean()
+        fun finish(approved: Set<String>, error: String?) {
+            if (!completed.compareAndSet(false, true)) return
+            mainHandler.post {
+                if (adapter == null || !serviceSession.isCurrent(adapter)) callback(emptySet(), "Xposed service changed")
+                else {
+                    refresh()
+                    callback(approved.intersect(requested.toSet()), error)
                 }
             }
         }
-    }
-
-    fun removeScope(
-        packages: Collection<String>,
-        callback: (errorMessage: String?) -> Unit,
-    ) {
-        val requested = packages.filter(String::isNotBlank).distinct()
-        val adapter = serviceAdapter
         if (adapter == null || requested.isEmpty()) {
-            callback(if (requested.isEmpty()) null else "当前框架不支持直接移除作用域")
+            finish(emptySet(), "当前框架不支持直接申请作用域")
             return
         }
-        serviceExecutor.execute {
-            runCatching { adapter.removeScope(requested) }
-                .onSuccess {
-                    mainHandler.post {
-                        appendDiagnostic(
-                            event = "XPOSED_SCOPE_REMOVE_COMPLETED",
-                            message = "removed=${requested.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")}",
-                        )
-                        refresh()
-                        callback(null)
-                    }
-                }
-                .onFailure { error ->
-                    mainHandler.post {
-                        appendDiagnostic(
-                            level = "ERROR",
-                            event = "XPOSED_SCOPE_REMOVE_FAILED",
-                            message = "requested=${requested.size} error=${errorSummary(error)}",
-                        )
-                        callback(errorSummary(error))
-                    }
-                }
+        try {
+            serviceExecutor.execute {
+                if (!serviceSession.isCurrent(adapter)) { finish(emptySet(), "Xposed service changed"); return@execute }
+                runCatching {
+                    adapter.requestScope(requested, onApproved = { finish(it.toSet(), null) }, onFailure = { finish(emptySet(), it.ifBlank { "作用域申请失败" }) })
+                }.onFailure { finish(emptySet(), errorSummary(it)) }
+            }
+        } catch (error: Exception) { finish(emptySet(), errorSummary(error)) }
+    }
+
+    fun removeScope(packages: Collection<String>, callback: (errorMessage: String?) -> Unit) {
+        val requested = packages.filter(String::isNotBlank).distinct()
+        val adapter = serviceAdapter
+        fun finish(error: String?) {
+            mainHandler.post {
+                if (adapter == null || !serviceSession.isCurrent(adapter)) callback("Xposed service changed")
+                else { refresh(); callback(error) }
+            }
         }
+        if (requested.isEmpty()) { mainHandler.post { callback(null) }; return }
+        if (adapter == null) { finish("当前框架不支持直接移除作用域"); return }
+        try {
+            serviceExecutor.execute {
+                if (!serviceSession.isCurrent(adapter)) { finish("Xposed service changed"); return@execute }
+                finish(runCatching { adapter.removeScope(requested) }.exceptionOrNull()?.let(::errorSummary))
+            }
+        } catch (error: Exception) { finish(errorSummary(error)) }
     }
 
     private fun appendDiagnostic(

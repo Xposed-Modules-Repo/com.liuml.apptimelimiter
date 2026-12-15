@@ -38,6 +38,18 @@ class LimitEnforcementPolicyTest {
                 LimitEnforcementMode.EXTERNAL_BREAK_PAGE,
             ),
         )
+        assertTrue(
+            LimitEnforcementPolicy.shouldInstallMediaHooks(
+                mode = LimitEnforcementMode.FORCE_EXIT,
+                preOpenGateEnabled = true,
+            ),
+        )
+        assertFalse(
+            LimitEnforcementPolicy.shouldInstallMediaHooks(
+                mode = LimitEnforcementMode.FORCE_EXIT,
+                preOpenGateEnabled = false,
+            ),
+        )
     }
 
     @Test

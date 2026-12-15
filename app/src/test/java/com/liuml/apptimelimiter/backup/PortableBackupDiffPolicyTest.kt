@@ -12,8 +12,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PortableBackupDiffPolicyTest {
+    @Test fun optionalPlanFieldsCompareAgainstOldBackupAndGroupFreezeAppearsInPreview() {
+        val today = java.time.LocalDate.now()
+        val p = com.liuml.apptimelimiter.core.DailyReductionPolicy.create(7200, 1800, 300, 1, today, 7200, today)
+        val old = backup()
+        val changed = old.copy(rules = old.rules.mapIndexed { i, rule ->
+            if (i == 0) rule.copy(dailyReductionPlan = p, allowOrdinaryExtension = false) else rule
+        }, groups = listOf(old.groups[0].copy(packageNames = setOf(old.rules[0].packageName))))
+        val diff = PortableBackupDiffPolicy.compare(old, changed).rules.first { it.key == old.rules[0].packageName }
+        assertEquals(BackupChange.MODIFIED, diff.change)
+        val encoded = org.json.JSONTokener(diff.fields.first { it.name == "dailyReductionPlan" }.after!!).nextValue() as String
+        assertTrue(com.liuml.apptimelimiter.core.ReductionPause.GROUP in
+            com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(encoded)!!.pauses)
+        assertNotEquals(PortableBackupDiffPolicy.fingerprint(old), PortableBackupDiffPolicy.fingerprint(changed))
+    }
     @Test fun everyModelFieldIsSerializedExceptRuntimeVersions() {
-        val source = backup()
+        val today = java.time.LocalDate.now()
+        val plan = com.liuml.apptimelimiter.core.DailyReductionPolicy.create(7200, 1800, 300, 1, today, 7200, today)
+        val source = backup().let { backup ->
+            backup.copy(
+                rules = backup.rules.map { it.copy(dailyReductionPlan = plan, allowOrdinaryExtension = false) },
+                settings = backup.settings.copy(sessionReplanEnabled = false),
+            )
+        }
         val body = PortableBackupCodec.bodyToJson(source)
         listOf(
             source.rules[0] to body.getJSONArray("rules").getJSONObject(0),
@@ -21,10 +42,22 @@ class PortableBackupDiffPolicyTest {
             source.settings to body.getJSONObject("settings"),
         ).forEach { (model, json) ->
             val fields = model.javaClass.declaredFields.filterNot {
-                it.isSynthetic || Modifier.isStatic(it.modifiers) || it.name == "version"
+                // `version` and `runtimeRevision` are runtime bookkeeping, not portable data.
+                it.isSynthetic || Modifier.isStatic(it.modifiers) ||
+                    it.name == "version" || it.name == "runtimeRevision" ||
+                    // A-36: describes the source document (were pomodoro fields carried?), never serialized.
+                    it.name == "pomodoroFieldsPresent"
             }.map { it.name }.toSet()
             assertEquals(fields, json.keys().asSequence().toSet())
         }
+    }
+
+    @Test fun legacyBackupOmitsReplanAndExplicitOffRoundTrips() {
+        val old = backup().copy(settings = backup().settings.copy(sessionReplanEnabled = null))
+        val disabled = old.copy(settings = old.settings.copy(sessionReplanEnabled = false))
+        assertNull(PortableBackupCodec.decode(PortableBackupCodec.encode(old)).settings.sessionReplanEnabled)
+        assertEquals(false, PortableBackupCodec.decode(PortableBackupCodec.encode(disabled)).settings.sessionReplanEnabled)
+        assertNotEquals(PortableBackupDiffPolicy.fingerprint(old), PortableBackupDiffPolicy.fingerprint(disabled))
     }
 
     @Test fun everyPortableValueAffectsFingerprintEvenWhenDisabled() {

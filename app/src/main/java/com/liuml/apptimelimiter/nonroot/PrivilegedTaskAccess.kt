@@ -57,15 +57,15 @@ object PrivilegedTaskAccess {
         window.javaClass.getMethod("getWindowingMode").invoke(window) as Int
     }.getOrDefault(0)
 
-    private fun allowed(packageName: String, userId: Int): Boolean {
+    fun allowed(packageName: String, userId: Int): Boolean = runCatching {
         if (!PackageNamePolicy.isValid(packageName) || userId < 0 || packageName == BuildConfig.APPLICATION_ID) return false
         val pm = context.packageManager
         val info = pm.getApplicationInfo(packageName, 0)
         if (info.uid / 100000 != userId || info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) return false
         val home = pm.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY)
             ?.activityInfo?.packageName
-        return packageName != home && packageName !in setOf("android", "com.android.systemui", "com.android.packageinstaller", "com.google.android.packageinstaller", "com.android.permissioncontroller")
-    }
+        packageName != home && packageName !in setOf("android", "com.android.systemui", "com.android.packageinstaller", "com.google.android.packageinstaller", "com.android.permissioncontroller")
+    }.getOrDefault(false)
 
     fun inspect(packageName: String, userId: Int): String? = runCatching {
         if (!allowed(packageName, userId)) return null

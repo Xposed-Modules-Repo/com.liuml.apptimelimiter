@@ -25,6 +25,11 @@ internal class MediaPauseController(
     private val platformPlayers = Collections.synchronizedMap(WeakHashMap<MediaPlayer, Unit>())
     private val exoPlayers = Collections.synchronizedMap(WeakHashMap<Any, Unit>())
     private val webViews = Collections.synchronizedMap(WeakHashMap<WebView, Unit>())
+    private val gatePausedPlatformPlayers = Collections.synchronizedMap(WeakHashMap<MediaPlayer, Unit>())
+    private val gatePausedExoPlayers = Collections.synchronizedMap(WeakHashMap<Any, Unit>())
+    private val gatePausedWebViews = Collections.synchronizedMap(WeakHashMap<WebView, Unit>())
+    private var preOpenGatePauseActive = false
+    private var preOpenGatePauseResult = MediaPauseResult(0, 0, 0)
 
     fun installHooks(): List<String> = buildList {
         hookConstructors(MediaPlayer::class.java) { instance ->
@@ -70,6 +75,62 @@ internal class MediaPauseController(
         return MediaPauseResult(trackedPlayers, pausedPlayers, webViewsSignaled)
     }
 
+    @Synchronized
+    fun pauseForPreOpenGate(): MediaPauseResult {
+        if (preOpenGatePauseActive) return preOpenGatePauseResult
+        preOpenGatePauseActive = true
+        var trackedPlayers = 0
+        var pausedPlayers = 0
+        var webViewsSignaled = 0
+
+        snapshot(platformPlayers).forEach { player ->
+            trackedPlayers++
+            if (runCatching { player.isPlaying }.getOrDefault(false) &&
+                runCatching { player.pause() }.isSuccess
+            ) {
+                gatePausedPlatformPlayers[player] = Unit
+                pausedPlayers++
+            }
+        }
+        snapshot(exoPlayers).forEach { player ->
+            trackedPlayers++
+            if (isExoPlayerPlaying(player) && pauseExoPlayer(player)) {
+                gatePausedExoPlayers[player] = Unit
+                pausedPlayers++
+            }
+        }
+        snapshot(webViews).forEach { webView ->
+            if (runCatching { webView.evaluateJavascript(PAUSE_WEB_MEDIA_SCRIPT, null) }.isSuccess) {
+                gatePausedWebViews[webView] = Unit
+                webViewsSignaled++
+            }
+        }
+        return MediaPauseResult(trackedPlayers, pausedPlayers, webViewsSignaled).also {
+            preOpenGatePauseResult = it
+        }
+    }
+
+    @Synchronized
+    fun resumeAfterPreOpenGate(): Int {
+        if (!preOpenGatePauseActive) return 0
+        preOpenGatePauseActive = false
+        var resumed = 0
+        snapshot(gatePausedPlatformPlayers).forEach { player ->
+            if (runCatching { player.start() }.isSuccess) resumed++
+            gatePausedPlatformPlayers.remove(player)
+        }
+        snapshot(gatePausedExoPlayers).forEach { player ->
+            if (resumeExoPlayer(player)) resumed++
+            gatePausedExoPlayers.remove(player)
+        }
+        snapshot(gatePausedWebViews).forEach { webView ->
+            if (runCatching { webView.evaluateJavascript(RESUME_WEB_MEDIA_SCRIPT, null) }.isSuccess) resumed++
+            gatePausedWebViews.remove(webView)
+        }
+        preOpenGatePauseResult = MediaPauseResult(0, 0, 0)
+        return resumed
+    }
+
     private fun pauseExoPlayer(player: Any): Boolean {
         val playerClass = player.javaClass
         val isPlaying = runCatching {
@@ -96,6 +157,35 @@ internal class MediaPauseController(
         return runCatching { setPlayWhenReady.invoke(player, false) }.isSuccess
     }
 
+    private fun isExoPlayerPlaying(player: Any): Boolean {
+        val playerClass = player.javaClass
+        return runCatching {
+            playerClass.methods.firstOrNull {
+                it.name == "isPlaying" && it.parameterTypes.isEmpty()
+            }?.invoke(player) as? Boolean
+        }.getOrNull() ?: runCatching {
+            playerClass.methods.firstOrNull {
+                it.name == "getPlayWhenReady" && it.parameterTypes.isEmpty()
+            }?.invoke(player) as? Boolean
+        }.getOrNull() ?: false
+    }
+
+    private fun resumeExoPlayer(player: Any): Boolean {
+        val playerClass = player.javaClass
+        val setPlayWhenReady = playerClass.methods.firstOrNull {
+            it.name == "setPlayWhenReady" &&
+                it.parameterTypes.size == 1 &&
+                it.parameterTypes[0] == Boolean::class.javaPrimitiveType
+        }
+        if (setPlayWhenReady != null &&
+            runCatching { setPlayWhenReady.invoke(player, true) }.isSuccess
+        ) return true
+        val play = playerClass.methods.firstOrNull {
+            it.name == "play" && it.parameterTypes.isEmpty()
+        } ?: return false
+        return runCatching { play.invoke(player) }.isSuccess
+    }
+
     private fun hookConstructors(
         targetClass: Class<*>,
         onCreated: (Any?) -> Unit,
@@ -111,6 +201,8 @@ internal class MediaPauseController(
             "com.google.android.exoplayer2.SimpleExoPlayer",
         )
         const val PAUSE_WEB_MEDIA_SCRIPT =
-            "javascript:(()=>{document.querySelectorAll('video,audio').forEach(e=>{if(!e.paused)e.pause()})})()"
+            "(()=>{window.__timeStopGateMedia=[...document.querySelectorAll('video,audio')].filter(e=>!e.paused);window.__timeStopGateMedia.forEach(e=>e.pause())})()"
+        const val RESUME_WEB_MEDIA_SCRIPT =
+            "(()=>{(window.__timeStopGateMedia||[]).forEach(e=>{try{e.play()}catch(_){}});window.__timeStopGateMedia=[]})()"
     }
 }

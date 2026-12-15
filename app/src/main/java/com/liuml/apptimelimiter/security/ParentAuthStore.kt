@@ -45,6 +45,9 @@ object ParentAuthStore {
     private const val MAX_RECORDS = 64
     private const val PREFS_NAME = "parent_auth_runtime"
     private const val KEY_OVERRIDES = "temporary_overrides_v1"
+    private const val KEY_REQUEST_DAYS = "unlock_requests_by_day"
+    private const val KEY_REQUEST_START_DAY = "unlock_requests_started_day"
+    private const val KEY_STORAGE_PROBE = "storage_probe_millis"
     private const val JSON_ITEMS = "items"
     private const val JSON_SAVED_WALL_MILLIS = "saved_wall_millis"
     private const val JSON_SAVED_ELAPSED_MILLIS = "saved_elapsed_millis"
@@ -57,6 +60,9 @@ object ParentAuthStore {
     private var dailyDay = ""
     private var dailyCount = 0
     private val quotaByDay = linkedMapOf<String, Int>()
+    // 账本只读统计：申请/批准的按日计数，与配额语义互不影响（见 ParentAuthLedgerPolicy）。
+    private val requestsByDay = linkedMapOf<String, Int>()
+    private var requestsStartDay = ""
     private var bootCount = -1
     private val completedReceipts = linkedSetOf<String>()
 
@@ -132,40 +138,92 @@ object ParentAuthStore {
         dailyDay = day
     }
 
+    /**
+     * 记一次“申请解锁”。只影响只读账本，不参与每日上限。
+     * 起点只在第一次写入（或出现更早日期）时前移，用来区分“确实 0 次”与“这份安装没记录过”。
+     */
+    private fun recordUnlockRequest(day: String) {
+        if (day.isBlank()) return
+        requestsByDay[day] = ((requestsByDay[day] ?: 0).toLong() + 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+        while (requestsByDay.size > 400) requestsByDay.remove(requestsByDay.keys.minOrNull() ?: break)
+        if (requestsStartDay.isBlank() || day < requestsStartDay) requestsStartDay = day
+    }
+
     private fun dayAt(nowMillis: Long): String = java.time.Instant.ofEpochMilli(nowMillis)
         .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
 
     /** Challenges, consumption, receipts and allowances share the runtime SQLite transaction. */
     @Synchronized
     fun initialize(context: Context) {
-        if (persistentPrefs != null) return
-        database = ManagerControlDatabase.get(context)
-        persistentPrefs = database!!.preferences(PREFS_NAME)
-        bootCount = android.provider.Settings.Global.getInt(context.contentResolver,
-            android.provider.Settings.Global.BOOT_COUNT, -1)
-        dailyDay = persistentPrefs!!.getString("quota_day", "").orEmpty()
-        dailyCount = persistentPrefs!!.getInt("quota_count", 0).coerceAtLeast(0)
-        completedReceipts.addAll(persistentPrefs!!.getStringSet("completed_receipts", emptySet()).orEmpty())
-        restoreOverrides()
-        if (!persistentPrefs!!.getBoolean(KEY_NO_AD_MIGRATION, false)) {
-            val history = runCatching {
-                com.liuml.apptimelimiter.statistics.UsageStatsRepository(context)
+        if (persistentPrefs != null) {
+            if (!storageHealthy && reprobeStorage()) return
+            check(storageHealthy) { "parent_auth_storage_unavailable" }
+            return
+        }
+        try {
+            loadAuthority(ManagerControlDatabase.get(context), android.provider.Settings.Global.getInt(
+                context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1))
+            if (!persistentPrefs!!.getBoolean(KEY_NO_AD_MIGRATION, false)) {
+                val history = com.liuml.apptimelimiter.statistics.UsageStatsRepository(context)
                     .allParentUnlocksForDay(java.time.LocalDate.now())
-            }.getOrDefault(0)
-            try { migrateNoAds(System.currentTimeMillis(), history) }
-            catch (_: Exception) { storageHealthy = false }
+                migrateNoAds(System.currentTimeMillis(), history)
+            }
+        } catch (failure: Exception) {
+            discardFailedRestore()
+            throw IllegalStateException("parent_auth_restore_failed", failure)
         }
     }
 
     @Synchronized internal fun initializeForTests(db: ManagerControlDatabase, boot: Int) {
         resetForTests()
+        try { loadAuthority(db, boot) } catch (failure: Exception) {
+            discardFailedRestore()
+            throw IllegalStateException("parent_auth_restore_failed", failure)
+        }
+    }
+
+    private fun loadAuthority(db: ManagerControlDatabase, boot: Int) {
+        challenges.clear(); overrides.clear(); completedReceipts.clear(); quotaByDay.clear()
+        storageHealthy = false
         database = db
         persistentPrefs = db.preferences(PREFS_NAME)
         bootCount = boot
-        dailyDay = persistentPrefs!!.getString("quota_day", "").orEmpty()
-        dailyCount = persistentPrefs!!.getInt("quota_count", 0)
-        completedReceipts.addAll(persistentPrefs!!.getStringSet("completed_receipts", emptySet()).orEmpty())
-        restoreOverrides()
+        db.transaction {
+            dailyDay = persistentPrefs!!.getString("quota_day", "").orEmpty()
+            if (dailyDay.isNotBlank()) check(java.time.LocalDate.parse(dailyDay).toString() == dailyDay) { "invalid_parent_quota_day" }
+            dailyCount = persistentPrefs!!.getInt("quota_count", 0)
+            check(dailyCount >= 0) { "invalid_parent_quota_count" }
+            val receipts = persistentPrefs!!.getStringSet("completed_receipts", emptySet()).orEmpty()
+            check(receipts.size <= MAX_RECORDS && receipts.all { it.matches(Regex("[0-9a-f]{64}")) }) { "invalid_parent_receipts" }
+            completedReceipts.addAll(receipts)
+            restoreOverrides()
+        }
+        storageHealthy = true
+    }
+
+    private fun discardFailedRestore() {
+        challenges.clear(); overrides.clear(); completedReceipts.clear(); quotaByDay.clear()
+        requestsByDay.clear(); requestsStartDay = ""
+        dailyDay = ""; dailyCount = 0
+        persistentPrefs = null // A later initialize must retry, never accept a half-loaded store.
+        storageHealthy = false
+    }
+
+    /**
+     * A single failed commit used to disable the authority for the rest of the process: every
+     * provider call threw `parent_auth_storage_unavailable` and AuthorityStartup.retry() could
+     * never succeed. One probe turns a transient failure (full disk, one rejected commit) back
+     * into a working authority without accepting half-written state: memory was rolled back to
+     * the last successful commit, so a successful probe proves memory and disk agree again.
+     */
+    private fun reprobeStorage(): Boolean {
+        val prefs = persistentPrefs ?: return false
+        val writable = runCatching {
+            prefs.edit().putLong(KEY_STORAGE_PROBE, System.currentTimeMillis()).commit()
+        }.getOrDefault(false)
+        if (!writable) return false
+        storageHealthy = true
+        return true
     }
 
     /** Provider operation boundary: reject/exception rolls back both SQLite and working maps. */
@@ -178,6 +236,8 @@ object ParentAuthStore {
         val oldDay = dailyDay
         val oldCount = dailyCount
         val oldQuotas = quotaByDay.toMap()
+        val oldRequests = requestsByDay.toMap()
+        val oldRequestStart = requestsStartDay
         val oldHealthy = storageHealthy
         var rejected: T? = null
         try {
@@ -190,6 +250,7 @@ object ParentAuthStore {
                 // Values are immutable data classes; snapshots also cover pruning and quota rollover.
                 if (challenges != oldChallenges || overrides != oldOverrides ||
                     completedReceipts != oldReceipts || quotaByDay != oldQuotas ||
+                    requestsByDay != oldRequests || requestsStartDay != oldRequestStart ||
                     dailyDay != oldDay || dailyCount != oldCount) {
                     check(persistOverrides()) { "Parent authority write failed" }
                 }
@@ -201,6 +262,8 @@ object ParentAuthStore {
             completedReceipts.clear(); completedReceipts.addAll(oldReceipts)
             dailyDay = oldDay; dailyCount = oldCount; storageHealthy = oldHealthy
             quotaByDay.clear(); quotaByDay.putAll(oldQuotas)
+            requestsByDay.clear(); requestsByDay.putAll(oldRequests)
+            requestsStartDay = oldRequestStart
             if (failure is RejectedOperation) {
                 @Suppress("UNCHECKED_CAST")
                 return rejected as T
@@ -250,6 +313,7 @@ object ParentAuthStore {
         )
         challenges[token] = challenge
         while (challenges.size > MAX_RECORDS) challenges.remove(challenges.keys.first())
+        recordUnlockRequest(dayAt(nowMillis))
         event(challenge, RuntimeDiagnosticStage.PIN_ISSUED)
         return challenge
     }
@@ -454,6 +518,18 @@ object ParentAuthStore {
             storageHealthy && TemporaryParentOverridePolicy.isValid(it, identity, true, nowElapsedMillis)
         } == true
 
+    /** A background observer has no target session. Unknown storage cannot authorize a stop. */
+    @Synchronized
+    fun hasPackageAllowance(packageName: String, rule: Long, group: Long, mode: Long, now: Long): Boolean? {
+        if (!storageHealthy || database == null) return null
+        return overrides.values.any { override ->
+            val identity = override.identity
+            identity.packageName == packageName && identity.ruleVersion == rule &&
+                identity.groupVersion == group && identity.protectionModeGeneration == mode &&
+                TemporaryParentOverridePolicy.isValid(override, identity, true, now)
+        }
+    }
+
     @Synchronized
     fun revokePackage(packageName: String) {
         if (database?.hasTransaction() == false) return atomicOperation({ true }) { revokePackage(packageName) }
@@ -482,6 +558,8 @@ object ParentAuthStore {
         dailyDay = ""
         dailyCount = 0
         quotaByDay.clear()
+        requestsByDay.clear()
+        requestsStartDay = ""
         persistentPrefs = null
         database = null
         storageHealthy = true
@@ -516,15 +594,44 @@ object ParentAuthStore {
     private fun overrideKey(identity: TemporaryOverrideIdentity): String =
         "${identity.packageName}|${identity.ruleVersion}|${identity.groupVersion}|${identity.protectionModeGeneration}"
 
+    /**
+     * 账本是可重算的只读统计：读坏时按“未知”处理，绝不让它把授权存储判成不健康。
+     * （`quota_by_day` 坏数据仍按原逻辑 fail-closed；账本不参与放行，容忍度更高。）
+     */
+    private fun restoreRequestLedger() {
+        requestsByDay.clear()
+        requestsStartDay = persistentPrefs?.getString(KEY_REQUEST_START_DAY, "").orEmpty()
+        val raw = persistentPrefs?.getString(KEY_REQUEST_DAYS, null) ?: return
+        if (raw.length > 32 * 1024) return
+        runCatching {
+            val days = JSONObject(raw)
+            days.keys().asSequence().forEach { key ->
+                if (ParentAuthLedgerPolicy.parseDay(key) != null) {
+                    val count = days.optInt(key, 0)
+                    if (count > 0) requestsByDay[key] = count
+                }
+            }
+        }.onFailure { requestsByDay.clear() }
+        while (requestsByDay.size > 400) requestsByDay.remove(requestsByDay.keys.minOrNull() ?: break)
+    }
+
+    /** 最近 31 天账本（只读、供设置页展示）。不触发额外 I/O：两个计数器都已在内存里。 */
+    @Synchronized
+    fun ledgerReport(today: java.time.LocalDate = java.time.LocalDate.now()): ParentAuthLedgerPolicy.Report =
+        ParentAuthLedgerPolicy.report(today, requestsByDay, requestsStartDay, quotaByDay)
+
     private fun restoreOverrides() {
         quotaByDay.clear()
         if (dailyDay.isNotBlank()) quotaByDay[dailyDay] = dailyCount
         persistentPrefs?.getString("quota_by_day", null)?.let { raw ->
-            val days = JSONObject(raw)
-            days.keys().forEach { day -> quotaByDay[day] = days.getInt(day).coerceAtLeast(0) }
+            quotaByDay.putAll(ParentQuotaRestorePolicy.decode(raw))
         }
+        if (dailyDay.isNotBlank()) quotaByDay[dailyDay] = maxOf(dailyCount, quotaByDay[dailyDay] ?: 0)
+        check(quotaByDay.size <= 400) { "invalid_parent_quotas" }
+        restoreRequestLedger()
         val raw = persistentPrefs?.getString(KEY_OVERRIDES, null).orEmpty()
         if (raw.isBlank()) return
+        check(raw.length <= 256 * 1024) { "invalid_parent_overrides" }
         val restored: List<TemporaryParentOverride> = runCatching {
             val root = JSONObject(raw)
             if (bootCount < 0 || root.optInt("boot_count", -2) != bootCount) return@runCatching emptyList<TemporaryParentOverride>()
@@ -540,6 +647,7 @@ object ParentAuthStore {
                 return@runCatching emptyList<TemporaryParentOverride>()
             }
             if (bootCount >= 0) root.optJSONArray("challenges")?.let { entries ->
+                check(entries.length() <= MAX_RECORDS) { "invalid_parent_challenges" }
                 for (index in 0 until entries.length()) {
                     val c = entries.getJSONObject(index)
                     val identity = TemporaryOverrideIdentity(c.getString("package"), c.getString("session"),
@@ -557,6 +665,7 @@ object ParentAuthStore {
                 }
             }
             root.optJSONArray(JSON_ITEMS)?.let { encoded ->
+                check(encoded.length() <= MAX_RECORDS) { "invalid_parent_overrides" }
                 buildList<TemporaryParentOverride> {
                     for (index in 0 until encoded.length()) {
                         val value = encoded.optJSONObject(index) ?: continue
@@ -584,11 +693,7 @@ object ParentAuthStore {
                     }
                 }
             } ?: emptyList<TemporaryParentOverride>()
-        }.getOrElse {
-            storageHealthy = false
-            challenges.clear()
-            emptyList()
-        }
+        }.getOrThrow()
         restored.takeLast(MAX_RECORDS).forEach { override ->
             overrides[overrideKey(override.identity)] = override
         }
@@ -630,6 +735,8 @@ object ParentAuthStore {
         }
         val saved = prefs.edit().putString(KEY_OVERRIDES, root.toString())
             .putString("quota_by_day", JSONObject(quotaByDay.toMap()).toString())
+            .putString(KEY_REQUEST_DAYS, JSONObject(requestsByDay.toMap()).toString())
+            .putString(KEY_REQUEST_START_DAY, requestsStartDay)
             .putStringSet("completed_receipts", completedReceipts.toSet())
             .putString("quota_day", dailyDay).putInt("quota_count", dailyCount).commit()
         if (!saved) storageHealthy = false
@@ -638,4 +745,20 @@ object ParentAuthStore {
 
     private fun safeAdd(left: Long, right: Long): Long =
         if (Long.MAX_VALUE - left < right) Long.MAX_VALUE else left + right
+}
+
+/** Parse all quota entries before publishing any of them to the authorization authority. */
+internal object ParentQuotaRestorePolicy {
+    fun decode(raw: String): Map<String, Int> {
+        require(raw.length <= 32 * 1024) { "invalid_parent_quotas" }
+        val days = JSONObject(raw)
+        require(days.length() <= 400) { "invalid_parent_quotas" }
+        return days.keys().asSequence().associateWith { day ->
+            require(java.time.LocalDate.parse(day).toString() == day) { "invalid_parent_quota_day" }
+            val count = days.get(day)
+            require(count is Number && count.toLong() in 0..Int.MAX_VALUE.toLong() &&
+                count.toDouble() == count.toLong().toDouble()) { "invalid_parent_quota_count" }
+            count.toInt()
+        }
+    }
 }

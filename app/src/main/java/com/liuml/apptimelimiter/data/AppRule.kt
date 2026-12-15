@@ -81,6 +81,12 @@ data class AppRule(
     val packageName: String,
     val enabled: Boolean = false,
     val sessionPlanningEnabled: Boolean = false,
+    val preOpenWaitEnabled: Boolean = false,
+    val preOpenWaitSeconds: Long = 0L,
+    val preOpenWaitEscalationEnabled: Boolean = false,
+    val preOpenWaitStepSeconds: Long = 5L,
+    val preOpenWaitMaxSeconds: Long = 60L,
+    val preOpenSkipAllowed: Boolean = true,
     val dailyEnabled: Boolean = false,
     val dailyLimitSeconds: Long = 30 * 60,
     val perLaunchEnabled: Boolean = false,
@@ -91,15 +97,31 @@ data class AppRule(
     val cooldownEnabled: Boolean = false,
     val cooldownSeconds: Long = 5 * 60L,
     val version: Long = 0,
-)
+    val dailyReductionPlan: com.liuml.apptimelimiter.core.DailyReductionPlan? = null,
+    val allowOrdinaryExtension: Boolean = true,
+    val dailyLaunchLimitEnabled: Boolean = false,
+    val dailyLaunchLimit: Int = 5,
+    /**
+     * Fingerprint of the control-semantic fields, see
+     * [com.liuml.apptimelimiter.core.RuleRuntimeIdentity]. Zero when the stored value is missing.
+     */
+    val runtimeRevision: Long = 0L,
+) {
+    val preOpenGateEnabled: Boolean get() = sessionPlanningEnabled || preOpenWaitEnabled
+    val effectiveDailyLimitSeconds: Long get() = dailyReductionPlan?.let {
+        runCatching { com.liuml.apptimelimiter.core.DailyReductionPolicy.view(it).limitSeconds }.getOrNull()
+    } ?: dailyLimitSeconds
+}
 
 fun AppRule.hasPersonalConfiguration(): Boolean =
     enabled ||
         sessionPlanningEnabled ||
+        preOpenWaitEnabled ||
         dailyEnabled ||
         perLaunchEnabled ||
         scheduleEnabled ||
-        cooldownEnabled
+        cooldownEnabled || dailyReductionPlan != null || !allowOrdinaryExtension
+        || dailyLaunchLimitEnabled
 
 data class InstalledApp(
     val label: String,
@@ -111,6 +133,13 @@ data class AppGroup(
     val id: String,
     val name: String,
     val enabled: Boolean = true,
+    val sessionPlanningEnabled: Boolean = false,
+    val preOpenWaitEnabled: Boolean = false,
+    val preOpenWaitSeconds: Long = 0L,
+    val preOpenWaitEscalationEnabled: Boolean = false,
+    val preOpenWaitStepSeconds: Long = 5L,
+    val preOpenWaitMaxSeconds: Long = 60L,
+    val preOpenSkipAllowed: Boolean = true,
     val dailyEnabled: Boolean = true,
     val dailyLimitSeconds: Long = 60L * 60L,
     val perLaunchEnabled: Boolean = false,
@@ -122,11 +151,15 @@ data class AppGroup(
     val cooldownSeconds: Long = 5L * 60L,
     val packageNames: Set<String> = emptySet(),
     val version: Long = 0L,
-)
+) {
+    val preOpenGateEnabled: Boolean get() = sessionPlanningEnabled || preOpenWaitEnabled
+}
 
 data class GlobalSettings(
     val childLockEnabled: Boolean = false,
     val exitWarningEnabled: Boolean = true,
+    val sessionReplan: com.liuml.apptimelimiter.core.SessionReplanPolicy.Setting =
+        com.liuml.apptimelimiter.core.SessionReplanPolicy.Setting(),
     val fullScreenExitWarningEnabled: Boolean = false,
     val exitWarningVibrationEnabled: Boolean = false,
     val usageMilestoneReminderEnabled: Boolean = false,
@@ -156,4 +189,6 @@ data class GlobalSettings(
     val xposedRootEnhancementEnabled: Boolean = false,
     /** Device-local; only applies while [protectionMode] is [ProtectionMode.ACCESSIBILITY]. */
     val accessibilityForceStopEnhancement: ForceStopEnhancement = ForceStopEnhancement.NONE,
+    val pomodoroConfig: com.liuml.apptimelimiter.core.PomodoroConfig =
+        com.liuml.apptimelimiter.core.PomodoroConfig(),
 )

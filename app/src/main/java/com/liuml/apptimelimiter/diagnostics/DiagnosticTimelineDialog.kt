@@ -20,6 +20,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -35,6 +36,8 @@ import java.util.Locale
 fun DiagnosticTimelineDialog(repository: DiagnosticsRepository, english: Boolean,
                              onFeedback: () -> Unit, onClear: (() -> Unit) -> Unit, onDismiss: () -> Unit) {
     fun text(zh: String, en: String) = if (english) en else zh
+    val scope = rememberCoroutineScope()
+    var clearing by remember { mutableStateOf(false) }
     var raw by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf<DiagnosticIncident?>(null) }
     var incidents by remember { mutableStateOf(emptyList<DiagnosticIncident>()) }
@@ -116,10 +119,13 @@ fun DiagnosticTimelineDialog(repository: DiagnosticsRepository, english: Boolean
         confirmButton = { TextButton(onClick = { back() }) { Text(if (selected != null) text("返回", "Back") else text("关闭", "Close")) } },
         dismissButton = { Row {
             TextButton(onClick = onFeedback) { Text(text("文件反馈", "Share file")) }
-            TextButton(onClick = { onClear { kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                try { repository.clear(); withContext(Dispatchers.Main) { incidents = emptyList(); events = emptyList(); logs = emptyList(); selected = null; cursor = 0L; revision++ } }
+            TextButton(enabled = !clearing, onClick = { onClear {
+                if (!clearing) scope.launch {
+                clearing = true
+                try { withContext(Dispatchers.IO) { repository.clear() }; run { incidents = emptyList(); events = emptyList(); logs = emptyList(); selected = null; cursor = 0L; revision++ } }
                 catch (cancelled: CancellationException) { throw cancelled }
-                catch (_: Exception) { withContext(Dispatchers.Main) { error = true } }
+                catch (_: Exception) { error = true }
+                finally { clearing = false }
             } } }) { Text(text("清空", "Clear")) }
         } },
     )

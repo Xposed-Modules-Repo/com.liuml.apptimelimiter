@@ -8,21 +8,24 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.SystemClock
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.core.TimeQuotePolicy
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
-import com.liuml.apptimelimiter.ui.SessionPlanPanelCopy
+import com.liuml.apptimelimiter.ui.PreOpenPanelFactory
 import com.liuml.apptimelimiter.ui.TargetUiColors
 import com.liuml.apptimelimiter.ui.TargetUiPalette
 
 class NonRootSessionPlanOverlay(
     private val service: AccessibilityService,
+    private val onControlVisibility: (String, Boolean) -> Unit = { _, _ -> },
     private val diagnostic: (
         level: String,
         packageName: String,
@@ -32,15 +35,43 @@ class NonRootSessionPlanOverlay(
 ) {
     private val windowManager = service.getSystemService(WindowManager::class.java)
     private var attachedView: View? = null
+    private var surfacePulse: Runnable? = null
+    private fun stopSurfacePulse(view: View?, packageName: String) {
+        surfacePulse?.let { view?.removeCallbacks(it) }
+        surfacePulse = null
+        if (packageName.isNotBlank()) onControlVisibility(packageName, false)
+    }
+    private fun startSurfacePulse(view: View, packageName: String, kind: String) {
+        if (kind !in setOf("WINDOW_RESTRICTION", "SESSION_PLAN", "MANUAL_EXIT_BLOCK")) return
+        val pulse = object : Runnable {
+            override fun run() {
+                if (attachedView !== view) return
+                onControlVisibility(packageName, view.isAttachedToWindow && view.isShown && view.width > 0 && view.height > 0)
+                view.postDelayed(this, 2_000L)
+            }
+        }
+        surfacePulse = pulse
+        view.post(pulse)
+    }
     private var attachedPackageName = ""
     private var attachedKind = ""
     private var ignoreOwnWindowEventsUntilElapsedMillis = 0L
 
     val isShowing: Boolean get() = attachedView != null
+    fun isShowing(packageName: String, kind: String): Boolean =
+        attachedView != null && attachedPackageName == packageName && attachedKind == kind
     val isWindowRestrictionShowing: Boolean get() = attachedKind == "WINDOW_RESTRICTION"
     fun dismissWindowRestriction(packageName: String, reason: String) {
         if (isWindowRestrictionShowing && attachedPackageName == packageName) dismiss(reason)
     }
+
+    fun showExtensionChoice(packageName: String, panel: com.liuml.apptimelimiter.ui.WindowRestrictionPanel,
+        onDetach: () -> Unit): Boolean =
+        attach(packageName, "WARNING_EXTENSION", panel, WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT,
+        ), onShown = {}, onUnexpectedDetach = onDetach)
 
     fun showWindowRestriction(packageName: String, bounds: com.liuml.apptimelimiter.core.TargetWindowBounds,
         panel: com.liuml.apptimelimiter.ui.WindowRestrictionPanel): Boolean {
@@ -64,24 +95,15 @@ class NonRootSessionPlanOverlay(
         if (attachedPackageName == packageName && attachedKind == "MANUAL_EXIT_BLOCK") return true
         dismiss()
         val settings = RuleRepository(service).getGlobalSettings()
-        val ui = OverlayUi(service, english, TargetUiPalette.resolve(service, settings.themeMode, settings.themeColor))
-        val root = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            isClickable = true
-            setPadding(ui.dp(24), ui.dp(24), ui.dp(24), ui.dp(24))
-            setBackgroundColor(ui.colors.background)
-        }
-        root.addView(TextView(service).apply {
-            text = ui.text("请手动关闭受限应用窗口", "Close the restricted app window manually")
-            setTextColor(ui.colors.textPrimary); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
-        })
-        root.addView(TextView(service).apply {
-            text = ui.text("无法确认并关闭目标任务。请通过小窗关闭按钮或最近任务关闭 $packageName；时停不会将其他应用退回桌面。若限制页被拦截，请检查后台弹出权限。",
-                "The target task could not be closed safely. Close $packageName using the floating-window control or Recents. Other apps will stay open. Check background pop-up permission if the restriction page was blocked.")
-            setTextColor(ui.colors.textSecondary); textSize = 15f
-            setPadding(0, ui.dp(16), 0, 0)
-        })
+        val root = com.liuml.apptimelimiter.ui.ControlPanelView(service,
+            TargetUiPalette.resolve(service, settings.themeMode, settings.themeColor), english)
+        root.setAppIdentity(packageName)
+        root.statusView.text = if (english) "TIME STOP · RESTRICTED" else "时停 · 使用受限"
+        root.titleView.text = if (english) "Close this app window manually" else "请手动关闭受限应用窗口"
+        root.descriptionView.text = if (english)
+            "The target window could not be confirmed. Close it using its window control or Recents."
+            else "暂时无法确认目标窗口，请使用该应用的小窗关闭按钮或最近任务关闭。"
+        root.setFeedback(if (english) "Ordinary restrictions remain active." else "普通管控规则继续生效。")
         return attach(packageName, "MANUAL_EXIT_BLOCK", root, WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -89,7 +111,8 @@ class NonRootSessionPlanOverlay(
         ), onShown = {})
     }
 
-    fun showUsageTip(packageName: String, message: String, english: Boolean): Boolean {
+    fun showUsageTip(packageName: String, message: String, english: Boolean, limitTip: Boolean = false): Boolean {
+        if (limitTip && isShowing(packageName, "USAGE_TIP")) dismiss("limit_tip_priority")
         if (isShowing || message.isBlank()) return false
         val settings = RuleRepository(service).getGlobalSettings()
         val ui = OverlayUi(service, english, TargetUiPalette.resolve(service, settings.themeMode, settings.themeColor))
@@ -101,13 +124,17 @@ class NonRootSessionPlanOverlay(
             background = ui.rounded(ui.colors.primaryContainer, 16)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
         }
-        return attach(packageName, "USAGE_TIP", view, WindowManager.LayoutParams(
+        return attach(packageName, if (limitTip) "LIMIT_TIP" else "USAGE_TIP", view, WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
             PixelFormat.TRANSLUCENT,
         ).apply { gravity = Gravity.TOP; y = ui.dp(32) }, onShown = {
-            view.postDelayed({ if (attachedView === view) dismiss("usage_tip_expired") }, 3_000L)
+            view.postDelayed(
+                { if (attachedView === view) dismiss("usage_tip_expired") },
+                if (limitTip) com.liuml.apptimelimiter.core.LimitTipPolicy.DISPLAY_MILLIS
+                else com.liuml.apptimelimiter.core.OpenUsageTipPolicy.DISPLAY_MILLIS,
+            )
         })
     }
 
@@ -116,6 +143,10 @@ class NonRootSessionPlanOverlay(
         english: Boolean,
         quoteSeed: String,
         maxAllowedMillis: Long?,
+        waitSeconds: Long = 0L,
+        allowSkip: Boolean = true,
+        planningEnabled: Boolean = true,
+        replan: Boolean = false,
         onShown: () -> Unit,
         onSelected: (Long) -> Unit,
         onSkipped: () -> Unit,
@@ -129,26 +160,64 @@ class NonRootSessionPlanOverlay(
             english,
             TargetUiPalette.resolve(service, settings.themeMode, settings.themeColor),
         )
-        val root = LinearLayout(service).apply {
+        val root = object : LinearLayout(service) {
+            private var unregisterBack: (() -> Unit)? = null
+
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                if (Build.VERSION.SDK_INT >= 33) {
+                    findOnBackInvokedDispatcher()?.let { dispatcher ->
+                        val callback = OnBackInvokedCallback { handlePlanBack() }
+                        dispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback)
+                        unregisterBack = { dispatcher.unregisterOnBackInvokedCallback(callback) }
+                    }
+                }
+            }
+
+            override fun onDetachedFromWindow() {
+                unregisterBack?.invoke()
+                unregisterBack = null
+                super.onDetachedFromWindow()
+            }
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
+                if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) handlePlanBack()
+                return true
+            }
+
+            private fun handlePlanBack() { (getChildAt(0) as? SessionPlanPanel)?.handleBack() }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(ui.dp(16), ui.dp(18), ui.dp(16), ui.dp(18))
+            setPadding(0, 0, 0, 0)
             setBackgroundColor(ui.colors.scrim)
             isClickable = true
+            isFocusable = true
+            isFocusableInTouchMode = true
         }
         val panel = SessionPlanPanel(
             context = service,
             colors = ui.colors,
             english = english,
-            copy = SessionPlanPanelCopy(
-                eyebrow = ui.text("时停 · 普通保护", "TIME STOP · STANDARD PROTECTION"),
-                title = ui.text("制定本次使用计划", "Plan this session"),
-                description = ui.text(
-                    "仅计算前台时间；离开应用超过30秒后视为新一次使用。",
-                    "Only foreground time counts. Leaving for more than 30 seconds starts a new session.",
+            copy = PreOpenPanelFactory.copy(
+                english = english,
+                planning = planningEnabled,
+                appLabel = runCatching {
+                    val pm = service.packageManager
+                    pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString()
+                }.getOrDefault(packageName),
+                targetPackageName = packageName,
+                usageLines = listOfNotNull(
+                    maxAllowedMillis?.let {
+                        val minutes = ((it.coerceAtLeast(0L) + 59_999L) / 60_000L)
+                        ui.text("当前可计划上限 $minutes 分钟", "Plan allowance up to $minutes min")
+                    },
                 ),
-                skipLabel = ui.text("本次不计划", "Skip this time"),
-            ),
+            ).let { copy -> if (replan) copy.copy(
+                eyebrow = ui.text("本次使用计划", "Session plan"),
+                skipLabel = ui.text("保留原计划", "Keep original plan"),
+            ) else copy },
             quote = TimeQuotePolicy.select(
                 enabled = settings.timeQuotesEnabled,
                 builtInEnabled = settings.builtInTimeQuotesEnabled,
@@ -156,8 +225,11 @@ class NonRootSessionPlanOverlay(
                 english = english,
                 seed = quoteSeed,
             ),
-            includeDebugChoice = BuildConfig.DEBUG,
+            includeDebugChoice = false,
             maxAllowedMillis = maxAllowedMillis,
+            waitSeconds = waitSeconds,
+            allowSkip = allowSkip,
+            planningEnabled = planningEnabled,
             onStart = {
                 dismiss()
                 onSelected(it)
@@ -172,13 +244,13 @@ class NonRootSessionPlanOverlay(
             },
             onClose = {
                 dismiss()
-                onSkipped()
+                if (replan) onSkipped() else onExit()
             },
         )
         root.addView(
             panel,
             LinearLayout.LayoutParams(
-                (service.resources.displayMetrics.widthPixels - ui.dp(32)).coerceAtMost(ui.dp(430)),
+                minOf((service.resources.displayMetrics.widthPixels * 0.90f).toInt(), ui.dp(480)),
                 ViewGroup.LayoutParams.WRAP_CONTENT,
             ),
         )
@@ -201,8 +273,12 @@ class NonRootSessionPlanOverlay(
     fun showExpiryWarning(
         packageName: String,
         english: Boolean,
-        onReplan: () -> Unit,
+        onReplan: (() -> Unit)?,
         onExit: () -> Unit,
+        title: String? = null,
+        extension: Boolean = false,
+        fullScreen: Boolean = false,
+        onShown: () -> Unit = {},
     ): Boolean {
         dismiss()
         val settings = RuleRepository(service).getGlobalSettings()
@@ -219,7 +295,7 @@ class NonRootSessionPlanOverlay(
         }
         root.addView(
             TextView(service).apply {
-                text = ui.text("本次计划时间即将结束", "This session plan is about to end")
+                text = title ?: ui.text("本次计划时间即将结束", "This session plan is about to end")
                 setTextColor(ui.colors.onPrimaryContainer)
                 textSize = 14f
                 typeface = Typeface.DEFAULT_BOLD
@@ -232,8 +308,8 @@ class NonRootSessionPlanOverlay(
                 onExit()
             },
         )
-        root.addView(
-            ui.compactAction(ui.text("重新计划", "Replan"), filled = true) {
+        if (onReplan != null) root.addView(
+            ui.compactAction(if (extension) ui.text("延时", "Extend") else ui.text("重计划", "Replan"), filled = true) {
                 dismiss()
                 onReplan()
             },
@@ -245,10 +321,16 @@ class NonRootSessionPlanOverlay(
         return attach(
             packageName = packageName,
             kind = "EXPIRY_WARNING",
-            view = root,
+            view = if (fullScreen) android.widget.FrameLayout(service).apply {
+                setBackgroundColor(ui.colors.scrim)
+                isClickable = true
+                addView(root, android.widget.FrameLayout.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, Gravity.CENTER,
+                ))
+            } else root,
             params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
-                WindowManager.LayoutParams.WRAP_CONTENT,
+                if (fullScreen) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                     WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -258,7 +340,7 @@ class NonRootSessionPlanOverlay(
                 x = ui.dp(12)
                 y = ui.dp(12)
             },
-            onShown = {},
+            onShown = onShown,
         )
     }
 
@@ -333,6 +415,7 @@ class NonRootSessionPlanOverlay(
         val view = attachedView ?: return
         val packageName = attachedPackageName
         val kind = attachedKind
+        stopSurfacePulse(view, packageName)
         attachedView = null
         attachedPackageName = ""
         attachedKind = ""
@@ -370,6 +453,7 @@ class NonRootSessionPlanOverlay(
 
                     override fun onViewDetachedFromWindow(detached: View) {
                         if (attachedView !== detached) return
+                        stopSurfacePulse(detached, packageName)
                         attachedView = null
                         attachedPackageName = ""
                         attachedKind = ""
@@ -389,6 +473,7 @@ class NonRootSessionPlanOverlay(
             attachedView = view
             attachedPackageName = packageName
             attachedKind = kind
+            if (kind == "SESSION_PLAN") view.requestFocus()
             diagnostic("INFO", packageName, "NON_ROOT_OVERLAY_ADD_ACCEPTED", windowSummary(kind, params))
             view.post {
                 if (attachedView === view) {
@@ -411,6 +496,7 @@ class NonRootSessionPlanOverlay(
                     try {
                         shownNotified = true
                         onShown()
+                        startSurfacePulse(view, packageName, kind)
                     } catch (callbackError: Throwable) {
                         attachedView = null
                         attachedPackageName = ""

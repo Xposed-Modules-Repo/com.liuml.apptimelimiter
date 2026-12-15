@@ -4,13 +4,14 @@ import android.content.Context
 import android.util.Base64
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.data.RuleRepository
+import com.liuml.apptimelimiter.migration.PrivateRecoveryJournal
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.io.ByteArrayOutputStream
-import java.util.UUID
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
 data class WebDavConfig(
@@ -29,66 +30,63 @@ sealed interface WebDavResult {
 /** Network work is intentionally explicit and must be called off the UI thread. */
 class WebDavRepository(context: Context) {
     private val appContext = context.applicationContext
-    private val rules = RuleRepository(appContext)
+    private val rules by lazy { RuleRepository(appContext) }
+    private val baselinePrefs by lazy { appContext.getSharedPreferences("webdav_sync_baseline", Context.MODE_PRIVATE) }
 
     fun upload(config: WebDavConfig): WebDavResult = synchronized(UPLOAD_LOCK) {
         runCatching {
-            val backup = rules.exportPortableBackup(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+            val backup = rules.withAuthoritativeWriteLock {
+                check(!PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION).exists()) { "recovery_required" }
+                PortableBackupRepository.recoverPendingImport(appContext)
+                rules.exportPortableBackup(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
+            }
             val plaintext = PortableBackupCodec.encode(backup)
             val encrypted = WebDavCrypto.encrypt(plaintext, config.syncPassword)
                 .toByteArray(StandardCharsets.UTF_8)
-            val temporaryEndpoint = temporaryEndpoint(config.endpoint)
-            putPayload(config, temporaryEndpoint, encrypted)
-            try {
-                move(config, temporaryEndpoint)
-            } catch (moveFailure: Throwable) {
-                // Some Android HttpURLConnection implementations reject MOVE. Keep the
-                // compatible final PUT fallback, while never exposing a partial final file.
-                delete(config, temporaryEndpoint)
-                putPayload(config, config.endpoint, encrypted)
+            val local = PortableBackupDiffPolicy.fingerprint(backup)
+            val remote = readRemote(config)
+            when (val decision = WebDavWritePolicy.decide(local, remote?.version, baseline(config))) {
+                is WebDavWritePolicy.Decision.Reject -> error(decision.reason)
+                WebDavWritePolicy.Decision.Unchanged -> saveBaseline(config, checkNotNull(remote).version)
+                is WebDavWritePolicy.Decision.Put -> {
+                    putPayload(config, encrypted, decision)
+                    // A successful status alone is insufficient (e.g. async acceptance or a proxy).
+                    val verified = readRemote(config) ?: error("webdav_verify_failed")
+                    check(verified.version.fingerprint == local) { "webdav_conflict" }
+                    check(WebDavWritePolicy.strongEtag(verified.version.etag) != null) { "webdav_strong_etag_required" }
+                    saveBaseline(config, verified.version)
+                }
             }
             WebDavResult.Success(backup.createdAtMillis)
-        }.getOrElse { WebDavResult.Failure(it.message ?: "webdav_upload_failed") }
+        }.getOrElse { WebDavResult.Failure(safeFailure(it, "webdav_upload_failed")) }
     }
 
-    private fun putPayload(config: WebDavConfig, endpoint: String, payload: ByteArray) {
-        val connection = open(config, endpoint, "PUT")
+    private fun putPayload(config: WebDavConfig, payload: ByteArray, condition: WebDavWritePolicy.Decision.Put) {
+        val connection = open(config, config.endpoint, "PUT")
         try {
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "application/octet-stream")
+            connection.setRequestProperty(condition.header, condition.value)
+            connection.setFixedLengthStreamingMode(payload.size)
             connection.outputStream.use { it.write(payload) }
-            check(connection.responseCode in 200..299) { "webdav_http_${connection.responseCode}" }
+            WebDavWritePolicy.requireWriteSuccess(connection.responseCode)
         } finally {
             connection.disconnect()
-        }
-    }
-
-    private fun move(config: WebDavConfig, temporaryEndpoint: String) {
-        val connection = open(config, temporaryEndpoint, "MOVE")
-        try {
-            connection.setRequestProperty("Destination", config.endpoint)
-            connection.setRequestProperty("Overwrite", "T")
-            check(connection.responseCode in 200..299) { "webdav_move_http_${connection.responseCode}" }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun delete(config: WebDavConfig, endpoint: String) {
-        runCatching {
-            val connection = open(config, endpoint, "DELETE")
-            try {
-                connection.responseCode
-            } finally {
-                connection.disconnect()
-            }
         }
     }
 
     fun download(config: WebDavConfig): Result<PortableBackupV1> = runCatching {
+        // Merely previewing a download must not authorize overwriting that remote revision.
+        readRemote(config)?.backup ?: error("webdav_http_404")
+    }.recoverCatching { throw IllegalStateException(safeFailure(it, "webdav_download_failed")) }
+
+    private data class Remote(val backup: PortableBackupV1, val version: WebDavWritePolicy.Version)
+
+    private fun readRemote(config: WebDavConfig): Remote? {
         val connection = open(config, config.endpoint, "GET")
         try {
-            check(connection.responseCode in 200..299) { "webdav_http_${connection.responseCode}" }
+            if (connection.responseCode == 404) return null
+            check(connection.responseCode == 200) { "webdav_http_${connection.responseCode}" }
             val text = connection.inputStream.use { input ->
                 val maxBytes = WebDavCrypto.MAX_PLAINTEXT_BYTES * 2
                 val bytes = ByteArrayOutputStream()
@@ -105,7 +103,9 @@ class WebDavRepository(context: Context) {
             }
             val decoded = PortableBackupCodec.decode(WebDavCrypto.decrypt(text, config.syncPassword))
             when (val validation = PortableBackupPolicy.validate(decoded, appContext.packageName)) {
-                is PortableBackupValidationResult.Valid -> validation.backup
+                is PortableBackupValidationResult.Valid -> return Remote(validation.backup,
+                    WebDavWritePolicy.Version(connection.getHeaderField("ETag").orEmpty(),
+                        PortableBackupDiffPolicy.fingerprint(validation.backup)))
                 is PortableBackupValidationResult.Invalid -> error(validation.reason)
             }
         } finally {
@@ -116,7 +116,7 @@ class WebDavRepository(context: Context) {
     private fun open(config: WebDavConfig, endpoint: String, method: String): HttpURLConnection {
         val uri = URI(endpoint.trim())
         require(uri.scheme.equals("https", true)) { "webdav_https_required" }
-        require(uri.userInfo == null && uri.host.isNullOrBlank().not()) { "invalid_webdav_url" }
+        require(uri.userInfo == null && uri.rawFragment == null && uri.host.isNullOrBlank().not()) { "invalid_webdav_url" }
         return (URL(uri.toString()).openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = TimeUnit.SECONDS.toMillis(10).toInt()
@@ -131,10 +131,29 @@ class WebDavRepository(context: Context) {
         }
     }
 
-    private fun temporaryEndpoint(endpoint: String): String {
-        val uri = URI(endpoint.trim())
-        val path = (uri.path ?: "") + ".timestop-${UUID.randomUUID()}"
-        return URI(uri.scheme, uri.rawAuthority, path, uri.rawQuery, uri.rawFragment).toString()
+    private fun endpointKey(config: WebDavConfig) = webDavDigest(config.endpoint.trim() + "\n" + config.username)
+
+    private fun baseline(config: WebDavConfig): WebDavWritePolicy.Version? = runCatching {
+        val value = JSONObject(baselinePrefs.getString("last_verified", null) ?: return null)
+        if (value.getString("endpoint") != endpointKey(config)) return null
+        WebDavWritePolicy.Version(value.getString("etag"), value.getString("fingerprint"))
+    }.getOrNull()
+
+    private fun saveBaseline(config: WebDavConfig, version: WebDavWritePolicy.Version) {
+        // One slot, even when the user changes endpoints; no credentials or endpoint URLs stored.
+        check(baselinePrefs.edit().putString("last_verified", JSONObject()
+            .put("endpoint", endpointKey(config)).put("etag", version.etag)
+            .put("fingerprint", version.fingerprint).toString()).commit()) { "webdav_baseline_persist_failed" }
+    }
+
+    private fun safeFailure(error: Throwable, fallback: String): String {
+        val code = error.message.orEmpty()
+        return code.takeIf { it.matches(Regex("webdav_http_[0-9]{3}")) || it in setOf(
+            "webdav_conflict", "webdav_strong_etag_required", "webdav_verify_failed", "webdav_https_required",
+            "webdav_baseline_persist_failed", "webdav_backup_auth_failed", "invalid_webdav_url",
+            "invalid_webdav_backup", "empty_sync_password", "backup_too_large", "integrity_mismatch",
+            "unsupported_format", "unsupported_schema", "recovery_required") }
+            ?: fallback
     }
 
     private companion object {

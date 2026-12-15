@@ -14,5 +14,6 @@ Important review notes:
 - The app includes an optional Accessibility protection mode. It declares that the service does not retrieve window content and is used only for package-level foreground changes.
 - The app includes optional Shizuku support as an execution enhancement. It is not a timing engine and falls back to the normal restriction page when unavailable.
 - The app checks GitHub Releases for updates. F-Droid maintainers may request a F-Droid-specific build flavor or patch that disables the in-app updater for F-Droid builds.
-- Current tag format is `<versionCode>-<versionName>`, for example `37-0.10.14`.
+- Current tag format is `<versionCode>-<versionName>`, for example `64-0.11.25`.
+- The draft metadata build block must be refreshed to the intended F-Droid release before submission; do not copy the historical `0.11.13` build entry into a newer submission unchanged.
 

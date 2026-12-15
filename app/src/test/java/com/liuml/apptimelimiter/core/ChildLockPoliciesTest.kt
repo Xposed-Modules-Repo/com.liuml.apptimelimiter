@@ -7,6 +7,84 @@ import org.junit.Test
 
 class ChildLockPoliciesTest {
 
+    @Test fun sameBootWallJumpsCannotShortenOrExtendPinLockout() {
+        val start = PinAttemptClock(10_000, 1_000_000, 1)
+        val fifth = PinAttemptPolicy.evaluate(PinAttemptState(4), false, start).state
+        for (wall in listOf(60_000L, 1_060_000L, 86_400_000L)) {
+            val now = PinAttemptClock(10_001, wall, 1)
+            for (matches in listOf(false, true)) {
+                val attempted = PinAttemptPolicy.evaluate(fifth, matches, now)
+                assertTrue(attempted.locked)
+                assertFalse(attempted.accepted)
+                assertEquals(5, attempted.state.failedAttempts)
+                assertEquals(29_999L, attempted.remainingMillis)
+                assertEquals(40_000L, attempted.state.lockoutUntilElapsedMillis)
+            }
+            val deadline = now.copy(elapsedMillis = 40_000)
+            assertTrue(PinAttemptPolicy.evaluate(fifth, true, deadline).accepted)
+        }
+    }
+
+    @Test fun monotonicLockoutKeepsEveryExistingPenaltyAndExactExpiry() {
+        var state = PinAttemptState(4)
+        var clock = PinAttemptClock(10_000, 1_000_000, 2)
+        for (delay in listOf(30_000L, 60_000L, 300_000L, 900_000L)) {
+            val failed = PinAttemptPolicy.evaluate(state, false, clock)
+            assertEquals(delay, failed.remainingMillis)
+            val justBefore = clock.copy(elapsedMillis = clock.elapsedMillis + delay - 1, wallMillis = clock.wallMillis + delay - 1)
+            assertEquals(1L, PinAttemptPolicy.remainingMillis(failed.state, justBefore))
+            state = failed.state
+            clock = justBefore.copy(elapsedMillis = justBefore.elapsedMillis + 1, wallMillis = justBefore.wallMillis + 1)
+            assertEquals(0L, PinAttemptPolicy.remainingMillis(state, clock))
+        }
+        assertEquals(PinAttemptState(), PinAttemptPolicy.evaluate(state, true, clock).state)
+    }
+
+    @Test fun legacyWallStateIsRebasedOnceThenResistsWallChanges() {
+        val legacy = PinAttemptState(5, 1_030_000)
+        val clock = PinAttemptClock(100, 1_010_000, 7)
+        val migrated = PinAttemptPolicy.normalize(legacy, clock)
+        assertEquals(20_100L, migrated.lockoutUntilElapsedMillis)
+        assertEquals(7, migrated.lockoutBootCount)
+        assertEquals(19_999L, PinAttemptPolicy.remainingMillis(migrated, PinAttemptClock(101, 5_000_000, 7)))
+        assertEquals(0L, PinAttemptPolicy.remainingMillis(migrated, PinAttemptClock(20_100, 1, 7)))
+    }
+
+    @Test fun rebootIgnoresOldElapsedEvenWhenNewUptimeIsLarger() {
+        val fifth = PinAttemptPolicy.evaluate(PinAttemptState(4), false, PinAttemptClock(100, 1_000_000, 1)).state
+        val boot = PinAttemptClock(100_000, 1_010_000, 2)
+        val restored = PinAttemptPolicy.normalize(fifth, boot)
+        assertEquals(120_000L, restored.lockoutUntilElapsedMillis)
+        assertEquals(20_000L, PinAttemptPolicy.remainingMillis(restored, boot))
+        assertEquals(19_000L, PinAttemptPolicy.remainingMillis(restored, PinAttemptClock(101_000, 9_000_000, 2)))
+        assertEquals(0L, PinAttemptPolicy.remainingMillis(fifth, boot.copy(wallMillis = 1_030_000)))
+    }
+
+    @Test fun rebootRollbackIsBoundedAndDoesNotRenewOnSameBootReads() {
+        val fifth = PinAttemptPolicy.evaluate(PinAttemptState(4), false, PinAttemptClock(100, 1_000_000, 1)).state
+        val boot = PinAttemptClock(10, 500_000, 2)
+        val restored = PinAttemptPolicy.normalize(fifth, boot)
+        assertEquals(30_000L, PinAttemptPolicy.remainingMillis(restored, boot))
+        val next = PinAttemptClock(20_010, 400_000, 2)
+        val persisted = PinAttemptPolicy.normalize(restored, next)
+        assertEquals(10_000L, PinAttemptPolicy.remainingMillis(persisted, next))
+        assertEquals(0L, PinAttemptPolicy.remainingMillis(persisted, next.copy(elapsedMillis = 30_010)))
+    }
+
+    @Test fun unknownBootAndElapsedRollbackCannotReuseStaleMonotonicDeadline() {
+        val state = PinAttemptPolicy.evaluate(PinAttemptState(4), false, PinAttemptClock(10_000, 1_000_000, 1)).state
+        assertEquals(20_000L, PinAttemptPolicy.remainingMillis(state, PinAttemptClock(100_000, 1_010_000, -1)))
+        assertEquals(20_000L, PinAttemptPolicy.remainingMillis(state, PinAttemptClock(100, 1_010_000, 1)))
+        val unknown = state.copy(lockoutBootCount = -1)
+        assertEquals(20_000L, PinAttemptPolicy.remainingMillis(unknown, PinAttemptClock(100_000, 1_010_000, -1)))
+    }
+
+    @Test fun legacyExcessiveWallDeadlineIsBoundedByItsOriginalPenalty() {
+        val restored = PinAttemptPolicy.normalize(PinAttemptState(5, Long.MAX_VALUE), PinAttemptClock(100, 1_000_000, 1))
+        assertEquals(30_000L, PinAttemptPolicy.remainingMillis(restored, PinAttemptClock(100, 1_000_000, 1)))
+        assertEquals(0L, PinAttemptPolicy.remainingMillis(restored, PinAttemptClock(30_100, 1_000_000, 1)))
+    }
+
     @Test
     fun `parent authentication and override exclusively own temporary session ui`() {
         assertFalse(ParentControlSessionPolicy.ownsSessionUi(false, false, false))

@@ -1,5 +1,6 @@
 package com.liuml.apptimelimiter.xposed
 
+import android.animation.LayoutTransition
 import android.app.Activity
 import android.annotation.SuppressLint
 import android.content.res.ColorStateList
@@ -8,6 +9,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,8 +25,10 @@ import android.widget.TextView
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 import com.liuml.apptimelimiter.core.WarningBannerLayoutPolicy
+import com.liuml.apptimelimiter.core.WindowVisibilitySnapshot
 import com.liuml.apptimelimiter.ui.TargetUiColors
 import com.liuml.apptimelimiter.ui.TargetUiPalette
+import java.lang.ref.WeakReference
 import kotlin.math.max
 
 internal enum class WarningBannerKind {
@@ -31,18 +36,201 @@ internal enum class WarningBannerKind {
     SCHEDULE,
     SESSION_PLAN,
     USAGE_MILESTONE,
+    LIMIT_TIP,
+}
+
+internal data class BannerVisibilitySnapshot(
+    val rootAttached: Boolean,
+    val rootShown: Boolean,
+    val rootLaidOut: Boolean,
+    val rootWidth: Int,
+    val rootHeight: Int,
+    val rootAlpha: Float,
+    val rootTransitionAlpha: Float,
+    val rootTranslationX: Float,
+    val rootTranslationY: Float,
+    val rootScaleX: Float,
+    val rootScaleY: Float,
+    val rootLayoutParams: String,
+    val rootVisibility: Int,
+    val rootWindowVisibility: Int,
+    val rootParent: String,
+    val rootIndex: Int,
+    val decorAttached: Boolean,
+    val decorShown: Boolean,
+    val decorWidth: Int,
+    val decorHeight: Int,
+    val decorAlpha: Float,
+    val decorVisibility: Int,
+    val decorWindowVisibility: Int,
+    val decorParent: String,
+    val decorChildCount: Int,
+    val decorHasLayoutTransition: Boolean,
+    val decorAppearingTransitionEnabled: Boolean,
+    val rootHasWindowFocus: Boolean = true,
+    val decorHasWindowFocus: Boolean = true,
+) {
+    val isVisible: Boolean
+        get() = WindowVisibilitySnapshot(
+            hasWindowFocus = rootHasWindowFocus,
+            attachedToWindow = rootAttached,
+            shown = rootShown,
+            width = rootWidth,
+            height = rootHeight,
+            alpha = minOf(rootAlpha, rootTransitionAlpha),
+        ).isActuallyVisible() && WindowVisibilitySnapshot(
+            hasWindowFocus = decorHasWindowFocus,
+            attachedToWindow = decorAttached,
+            shown = decorShown,
+            width = decorWidth,
+            height = decorHeight,
+            alpha = decorAlpha,
+        ).isActuallyVisible()
+
+    fun describe(): String = buildString {
+        append("root(attached=$rootAttached,shown=$rootShown,laidOut=$rootLaidOut,")
+        append("size=${rootWidth}x$rootHeight,alpha=$rootAlpha,transitionAlpha=$rootTransitionAlpha,")
+        append("translation=($rootTranslationX,$rootTranslationY),scale=($rootScaleX,$rootScaleY),")
+        append("layoutParams=$rootLayoutParams,visibility=$rootVisibility,")
+        append("windowVisibility=$rootWindowVisibility,parent=$rootParent,index=$rootIndex);")
+        append("decor(attached=$decorAttached,shown=$decorShown,")
+        append("size=${decorWidth}x$decorHeight,alpha=$decorAlpha,visibility=$decorVisibility,")
+        append("windowVisibility=$decorWindowVisibility,parent=$decorParent,")
+        append("children=$decorChildCount,layoutTransition=$decorHasLayoutTransition,")
+        append("appearingTransition=$decorAppearingTransitionEnabled,")
+        append("rootFocus=$rootHasWindowFocus,decorFocus=$decorHasWindowFocus);visible=$isVisible")
+    }
 }
 
 internal class TopWarningBanner private constructor(
     val kind: WarningBannerKind,
+    private val hostActivity: WeakReference<Activity>,
     private val root: FrameLayout,
     private val titleView: TextView,
     private val messageView: TextView,
     private val progressView: ProgressBar,
     private val maxProgressMillis: Long,
+    private val primaryAction: View?,
 ) {
+    fun revealPrimaryAction() {
+        primaryAction?.visibility = View.VISIBLE
+    }
+    private val visibilityHandler = Handler(Looper.getMainLooper())
+    private var visibilityWaitCheck: Runnable? = null
+    private var visibilityWaitPending = false
+    private var visibilityWaitGeneration = 0L
+    private var removed = false
+
     val isAttached: Boolean
         get() = root.isAttachedToWindow
+
+    fun hostActivityOrNull(): Activity? = hostActivity.get()
+
+    /**
+     * Some hosts run a parent LayoutTransition when a child is added. That transition can
+     * temporarily force our overlay alpha to zero even though it is attached and laid out.
+     * The banner has no authored entrance animation, so keep its effective alpha opaque while
+     * waiting for the host window to become genuinely visible.
+     */
+    private fun ensureBannerDrawnOpaque() {
+        if (!root.isAttachedToWindow || !root.isShown()) return
+        val transitionAlphaHidden = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            root.transitionAlpha < 1f
+        if (root.alpha >= 1f && !transitionAlphaHidden) return
+        root.animate().cancel()
+        root.alpha = 1f
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            root.transitionAlpha = 1f
+        }
+    }
+
+    fun visibilitySnapshot(): BannerVisibilitySnapshot {
+        val activityDecor = hostActivity.get()?.window?.decorView as? ViewGroup
+        val decor = activityDecor ?: root.parent as? ViewGroup
+        return BannerVisibilitySnapshot(
+            rootAttached = root.isAttachedToWindow,
+            rootShown = root.isShown,
+            rootLaidOut = root.isLaidOut,
+            rootWidth = root.width,
+            rootHeight = root.height,
+            rootAlpha = root.alpha,
+            rootTransitionAlpha = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                root.transitionAlpha
+            } else {
+                root.alpha
+            },
+            rootTranslationX = root.translationX,
+            rootTranslationY = root.translationY,
+            rootScaleX = root.scaleX,
+            rootScaleY = root.scaleY,
+            rootLayoutParams = root.layoutParams?.toString() ?: "null",
+            rootVisibility = root.visibility,
+            rootWindowVisibility = root.windowVisibility,
+            rootParent = root.parent?.javaClass?.name ?: "null",
+            rootIndex = decor?.indexOfChild(root) ?: -1,
+            decorAttached = decor?.isAttachedToWindow == true,
+            decorShown = decor?.isShown == true,
+            decorWidth = decor?.width ?: 0,
+            decorHeight = decor?.height ?: 0,
+            decorAlpha = decor?.alpha ?: 0f,
+            decorVisibility = decor?.visibility ?: View.GONE,
+            decorWindowVisibility = decor?.windowVisibility ?: View.GONE,
+            decorParent = decor?.parent?.javaClass?.name ?: "null",
+            decorChildCount = decor?.childCount ?: 0,
+            decorHasLayoutTransition = decor?.layoutTransition != null,
+            decorAppearingTransitionEnabled = decor?.layoutTransition
+                ?.isTransitionTypeEnabled(LayoutTransition.APPEARING) == true,
+            rootHasWindowFocus = root.hasWindowFocus(),
+            decorHasWindowFocus = decor?.hasWindowFocus() == true,
+        )
+    }
+
+    fun isActuallyVisible(): Boolean = visibilitySnapshot().isVisible
+
+    fun isVisibilityPending(): Boolean = !removed && visibilityWaitPending
+
+    fun awaitVisible(
+        timeoutMillis: Long,
+        onSample: ((BannerVisibilitySnapshot) -> Unit)? = null,
+        callback: (Boolean) -> Unit,
+    ): Boolean {
+        if (removed) return false
+        val generation = ++visibilityWaitGeneration
+        visibilityWaitPending = true
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        val poll = object : Runnable {
+            override fun run() {
+                if (removed || generation != visibilityWaitGeneration) return
+                ensureBannerDrawnOpaque()
+                val snapshot = visibilitySnapshot()
+                onSample?.invoke(snapshot)
+                if (snapshot.isVisible) {
+                    finishVisibilityWait(generation, callback, true)
+                    return
+                }
+                if (android.os.SystemClock.elapsedRealtime() - startedAt >= timeoutMillis) {
+                    finishVisibilityWait(generation, callback, false)
+                    return
+                }
+                visibilityHandler.postDelayed(this, VISIBILITY_POLL_INTERVAL_MS)
+            }
+        }
+        visibilityWaitCheck = poll
+        visibilityHandler.post(poll)
+        return true
+    }
+
+    private fun finishVisibilityWait(
+        generation: Long,
+        callback: (Boolean) -> Unit,
+        visible: Boolean,
+    ) {
+        if (generation != visibilityWaitGeneration) return
+        visibilityWaitGeneration++
+        visibilityWaitPending = false
+        visibilityWaitCheck = null
+        callback(visible)
+    }
 
     fun update(title: String, message: String, remainingMillis: Long) {
         if (kind == WarningBannerKind.USAGE_MILESTONE) {
@@ -59,6 +247,11 @@ internal class TopWarningBanner private constructor(
     }
 
     fun remove() {
+        removed = true
+        visibilityWaitGeneration++
+        visibilityWaitPending = false
+        visibilityWaitCheck?.let(visibilityHandler::removeCallbacks)
+        visibilityWaitCheck = null
         (root.parent as? ViewGroup)?.removeView(root)
     }
 
@@ -75,6 +268,7 @@ internal class TopWarningBanner private constructor(
             themeColor: AppThemeColor = AppThemeColor.GREEN,
             quote: String? = null,
             actionLabel: String? = null,
+            deferPrimaryAction: Boolean = false,
             actionContentDescription: String? = null,
             onAction: (() -> Unit)? = null,
             secondaryActionLabel: String? = null,
@@ -89,7 +283,9 @@ internal class TopWarningBanner private constructor(
             val density = activity.resources.displayMetrics.density
             fun dp(value: Int): Int = (value * density + 0.5f).toInt()
             val availableWidthDp = (windowWidth(activity) / density).toInt()
-            val passiveReminder = kind == WarningBannerKind.USAGE_MILESTONE && !fullScreen
+            val passiveReminder = kind == WarningBannerKind.LIMIT_TIP ||
+                kind == WarningBannerKind.USAGE_MILESTONE && !fullScreen
+            var primaryAction: View? = null
             val actionCount = listOf(
                 exitLabel to onExit,
                 actionLabel to onAction,
@@ -271,6 +467,8 @@ internal class TopWarningBanner private constructor(
                         actionTextView(activity, actionLabel, prominent = true, colors = colors, dp = ::dp).apply {
                             contentDescription = actionContentDescription ?: actionLabel
                             setOnClickListener { onAction() }
+                            primaryAction = this
+                            if (deferPrimaryAction) visibility = View.GONE
                         },
                         compactActionParams(hasPreviousAction),
                     )
@@ -352,6 +550,8 @@ internal class TopWarningBanner private constructor(
                     isFocusable = true
                     contentDescription = actionContentDescription ?: actionLabel
                     setOnClickListener { onAction() }
+                    primaryAction = this
+                    if (deferPrimaryAction) visibility = View.GONE
                 }
                 actionHitTarget.addView(
                     actionTextView(activity, actionLabel, prominent = false, colors = colors, dp = ::dp),
@@ -470,16 +670,45 @@ internal class TopWarningBanner private constructor(
                 }
                 insets
             }
-            decor.addView(root, layoutParams)
+            addBannerWithoutAppearingTransition(decor, root, layoutParams)
             root.requestApplyInsets()
             return TopWarningBanner(
                 kind,
+                WeakReference(activity),
                 root,
                 titleView,
                 messageView,
                 progressView,
                 maxProgressMillis,
+                primaryAction,
             ).also { it.update(title, message, remainingMillis) }
+        }
+
+        /**
+         * The overlay must be visible immediately. Suppress only the host parent's one-shot
+         * APPEARING transition while attaching it, then restore the parent's exact prior setting.
+         */
+        private fun addBannerWithoutAppearingTransition(
+            decor: ViewGroup,
+            root: View,
+            layoutParams: ViewGroup.LayoutParams,
+        ) {
+            val transition = decor.layoutTransition
+            val restoreAppearing = transition?.isTransitionTypeEnabled(
+                LayoutTransition.APPEARING,
+            ) == true
+            if (restoreAppearing) {
+                transition?.disableTransitionType(LayoutTransition.APPEARING)
+            }
+            try {
+                root.alpha = 1f
+                decor.addView(root, layoutParams)
+                root.alpha = 1f
+            } finally {
+                if (restoreAppearing) {
+                    transition?.enableTransitionType(LayoutTransition.APPEARING)
+                }
+            }
         }
 
         private fun actionTextView(
@@ -631,5 +860,6 @@ internal class TopWarningBanner private constructor(
         private const val MAX_LANDSCAPE_WIDTH_DP = 520
         private const val FULL_SCREEN_PADDING_DP = 20
         private const val FULL_SCREEN_ACTION_TOUCH_DP = 48
+        private const val VISIBILITY_POLL_INTERVAL_MS = 25L
     }
 }

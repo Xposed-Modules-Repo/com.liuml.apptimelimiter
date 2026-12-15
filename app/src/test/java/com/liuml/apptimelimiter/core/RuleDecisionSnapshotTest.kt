@@ -7,6 +7,17 @@ import org.junit.Test
 import java.time.ZonedDateTime
 
 class RuleDecisionSnapshotTest {
+    @Test
+    fun `daily exhaustion remains visible while cooldown also blocks`() {
+        val app = RuleDecisionSnapshot(cooldownRemainingMillis = 300_000L, appDailyRemainingMillis = 0L)
+        assertEquals(RestrictionReason.APP_DAILY, app.displayReason)
+        assertEquals(LimitBlockReason.COOLDOWN, app.gate.blockingReason)
+        val group = app.copy(grouped = true, groupDailyRemainingMillis = 0L)
+        assertEquals(RestrictionReason.GROUP_DAILY, group.displayReason)
+        assertEquals(RestrictionReason.SCHEDULE, group.copy(scheduleBlocked = true).displayReason)
+        assertEquals(RestrictionReason.COOLDOWN, app.copy(appDailyRemainingMillis = 1L).displayReason)
+    }
+
     private val now = ZonedDateTime.parse("2026-09-17T10:00:00+08:00[Asia/Shanghai]")
     private fun dailyWindow(start: Int, end: Int) = listOf(
         ScheduleConstraint(ScheduleMode.ALLOW_ONLY, listOf(ScheduleWindow((1..7).toSet(), start, end))),
@@ -24,21 +35,46 @@ class RuleDecisionSnapshotTest {
     @Test fun groupMembershipSuspendsPersonalQuotas() {
         val snapshot = RuleDecisionSnapshot(appDailyRemainingMillis = 0, appPerLaunchRemainingMillis = 0,
             groupDailyRemainingMillis = 20_000, groupPerLaunchRemainingMillis = 30_000, grouped = true)
-        assertNull(snapshot.primaryReason)
+        assertNull(snapshot.firstReason)
         assertEquals(20_000L, snapshot.nextThresholdMillis)
         assertTrue(snapshot.reachedKinds.isEmpty())
     }
 
+    @Test fun groupedSuppressesDailyLaunchReason() {
+        val personal = RuleDecisionSnapshot(dailyLaunchLimitReached = true, dailyLaunchUsed = 5, dailyLaunchLimit = 5)
+        assertEquals(listOf(RestrictionReason.APP_DAILY_LAUNCH_LIMIT), personal.reasons)
+        assertEquals(setOf(QuotaKind.APP_DAILY_LAUNCH), personal.reachedKinds)
+        assertEquals(LimitBlockReason.DAILY_LAUNCH_LIMIT, personal.gate.blockingReason)
+
+        // A group member runs only the group rule, so the paused personal counter cannot block,
+        // be attributed, or be shown as evidence.
+        val member = personal.copy(grouped = true)
+        assertTrue(member.reasons.isEmpty())
+        assertNull(member.displayReason)
+        assertTrue(member.reachedKinds.isEmpty())
+        assertNull(member.gate.blockingReason)
+        assertTrue(member.gate.sessionPlanAllowed)
+        assertFalse(RestrictionReasonText.details(member, true).contains("Daily open limit reached"))
+        assertFalse(RestrictionReasonText.details(member, false).contains("今日启动次数已达到上限"))
+        assertFalse(RestrictionReasonText.details(member, false).contains("今日启动次数："))
+
+        val groupBlocked = member.copy(groupDailyRemainingMillis = 0)
+        assertEquals(listOf(RestrictionReason.GROUP_DAILY), groupBlocked.reasons)
+        assertEquals(RestrictionReason.GROUP_DAILY, groupBlocked.displayReason)
+        assertEquals(LimitBlockReason.QUOTA, groupBlocked.gate.blockingReason)
+    }
+
     @Test fun groupDailyAndSessionRemainDistinct() {
         val snapshot = RuleDecisionSnapshot(groupDailyRemainingMillis = 0, groupPerLaunchRemainingMillis = 0, grouped = true)
-        assertEquals(RestrictionReason.GROUP_DAILY, snapshot.primaryReason)
+        assertEquals(RestrictionReason.GROUP_DAILY, snapshot.firstReason)
+        assertEquals(RestrictionReason.GROUP_DAILY, snapshot.displayReason)
         assertEquals(setOf(QuotaKind.GROUP_DAILY, QuotaKind.GROUP_PER_LAUNCH), snapshot.reachedKinds)
         assertTrue(snapshot.gate.startsCooldownWhenNewlyBlocked)
     }
 
     @Test fun planNeverStartsCooldown() {
         val snapshot = RuleDecisionSnapshot(planRemainingMillis = 0)
-        assertEquals(RestrictionReason.SESSION_PLAN, snapshot.primaryReason)
+        assertEquals(RestrictionReason.SESSION_PLAN, snapshot.firstReason)
         assertFalse(snapshot.gate.startsCooldownWhenNewlyBlocked)
         assertNull(RuleAvailabilityPolicy.nextAvailable(snapshot, now, emptyList()))
     }
@@ -47,7 +83,7 @@ class RuleDecisionSnapshotTest {
         val snapshot = RuleDecisionSnapshot(appDailyRemainingMillis = 5_000, planRemainingMillis = 5_000)
         assertFalse(snapshot.planIsNextThreshold)
         assertTrue(snapshot.copy(planRemainingMillis = 4_000).planIsNextThreshold)
-        assertEquals(RestrictionReason.APP_DAILY, snapshot.copy(appDailyRemainingMillis = 0, planRemainingMillis = 0).primaryReason)
+        assertEquals(RestrictionReason.APP_DAILY, snapshot.copy(appDailyRemainingMillis = 0, planRemainingMillis = 0).firstReason)
     }
 
     @Test fun cooldownEndingOutsideWindowWaitsForNextOpening() {
@@ -99,8 +135,12 @@ class RuleDecisionSnapshotTest {
 
     @Test fun bilingualDetailsContainPrimaryAndOtherRestrictions() {
         val snapshot = RuleDecisionSnapshot(cooldownRemainingMillis = 1, groupDailyRemainingMillis = 0, grouped = true)
-        assertTrue(RestrictionReasonText.details(snapshot, false).contains("其他限制：分组每日"))
-        assertTrue(RestrictionReasonText.details(snapshot, true).contains("Main reason: Cooldown"))
+        // T08: the detail headline follows displayReason (daily allowance first), and every other
+        // blocking reason is appended as "also active" instead of the old "other restrictions".
+        assertTrue(RestrictionReasonText.details(snapshot, false).contains("主要原因：分组每日共享额度已耗尽"))
+        assertTrue(RestrictionReasonText.details(snapshot, false).contains("同时生效：冷却尚未结束"))
+        assertTrue(RestrictionReasonText.details(snapshot, true).contains("Main reason: Group daily allowance exhausted"))
+        assertTrue(RestrictionReasonText.details(snapshot, true).contains("Also active: Cooldown is active"))
         RestrictionReason.values().forEach {
             assertTrue(RestrictionReasonText.label(it, true).isNotBlank())
             assertTrue(RestrictionReasonText.label(it, false).isNotBlank())
@@ -142,6 +182,26 @@ class RuleDecisionSnapshotTest {
         assertFalse(text.contains("App daily"))
         assertTrue(text.contains("Group daily"))
         assertTrue(text.contains("used 2m 0s / allowance 15m 0s"))
-        assertNull(snapshot.primaryReason)
+        assertNull(snapshot.firstReason)
+    }
+
+    @Test fun unknownDailyOpenCountDropsTheLineInsteadOfSayingUnavailable() {
+        val snapshot = RuleDecisionSnapshot(dailyLaunchLimit = 5, dailyLaunchUsed = null)
+        val chinese = RestrictionReasonText.details(snapshot, false)
+        val english = RestrictionReasonText.details(snapshot, true)
+        assertFalse(chinese.contains("今日启动次数"))
+        assertFalse(chinese.contains("暂不可用"))
+        assertFalse(english.contains("Daily opens"))
+        assertFalse(english.contains("Unavailable"))
+        // The cap alone must never be presented as a half-known fraction.
+        assertFalse(chinese.contains("/5"))
+    }
+
+    @Test fun zeroDailyOpensIsStillEvidenceAndKeepsItsZero() {
+        val snapshot = RuleDecisionSnapshot(dailyLaunchLimit = 5, dailyLaunchUsed = 0)
+        assertTrue(RestrictionReasonText.details(snapshot, false).contains("今日启动次数：0/5 次"))
+        assertTrue(RestrictionReasonText.details(snapshot, true).contains("Daily opens: 0/5"))
+        val disabled = snapshot.copy(dailyLaunchLimit = null)
+        assertFalse(RestrictionReasonText.details(disabled, true).contains("Daily opens"))
     }
 }

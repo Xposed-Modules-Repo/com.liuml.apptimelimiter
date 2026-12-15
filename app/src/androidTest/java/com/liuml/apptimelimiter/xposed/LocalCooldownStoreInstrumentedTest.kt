@@ -3,6 +3,7 @@ package com.liuml.apptimelimiter.xposed
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import androidx.test.platform.app.InstrumentationRegistry
+import com.liuml.apptimelimiter.core.SharedCooldownClaimStatus
 import com.liuml.apptimelimiter.core.SharedCooldownPolicy
 import com.liuml.apptimelimiter.core.SharedCooldownRecord
 import org.junit.After
@@ -156,15 +157,36 @@ class LocalCooldownStoreInstrumentedTest {
         assertFalse(store().claim("app:1:60000", 60_000, "legacy", "test.app", 10_000).isNewIncident)
     }
 
-    @Test fun unknownBootAndUnwritablePathNeverReturnSuccessfulClaim() {
-        assertTrue(runCatching {
-            store(initial.copy(boot = -1)).claim("app:1:60000", 60_000, "first", "test.app", 10_000)
-        }.isFailure)
-        assertTrue(runCatching {
+    /**
+     * Contract after the "cooldown stays at five minutes forever" P0:
+     * 1. an unknown boot identity must NOT throw -- it degrades to the wall clock, otherwise the
+     *    exception is translated into a full-length cooldown and never decreases;
+     * 2. storage that cannot be written must never fake a successful claim -- it may throw or report
+     *    "no cooldown started", but `cooldownStarted = true` would unblock the target silently
+     *    (the Hook's fallback anchor plus COOLDOWN_STORE_FAILED carries the user-visible behaviour);
+     * 3. a healthy store still claims a brand-new incident.
+     */
+    @Test fun unknownBootDegradesToWallClockAndUnwritablePathNeverClaimsSuccess() {
+        val unknownBoot = store(initial.copy(boot = -1))
+            .claim("app:1:60000", 60_000, "first", "test.app", 10_000)
+        assertTrue("unknown boot must still start the cooldown", unknownBoot.cooldownStarted)
+        assertEquals(
+            "the deadline is derived from the wall clock, not left at 0 or MAX",
+            61_000L,
+            unknownBoot.record.endsAtElapsedMillis,
+        )
+        assertEquals(70_000L, unknownBoot.record.endsAtMillis)
+
+        val unwritable = runCatching {
             LocalCooldownStore(context, context.noBackupFilesDir, name) { initial }
-                .claim("app:1:60000", 60_000, "first", "test.app", 10_000)
-        }.isFailure)
-        assertTrue(store().claim("app:1:60000", 60_000, "first", "test.app", 10_000).isNewIncident)
+                .claim("app:2:60000", 60_000, "second", "test.app", 10_000)
+        }
+        assertFalse(
+            "an unwritable store must never report a started cooldown",
+            unwritable.getOrNull()?.cooldownStarted == true,
+        )
+
+        assertTrue(store().claim("app:3:60000", 60_000, "third", "test.app", 10_000).isNewIncident)
     }
 
     @Test fun fullLedgerRejectsNewClaimsWithoutEvictingOldRetryIdentity() {
@@ -362,5 +384,42 @@ class LocalCooldownStoreInstrumentedTest {
         SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
             db.rawQuery("SELECT count(*) FROM handled", null).use { it.moveToFirst(); assertEquals(1, it.getInt(0)) }
         }
+    }
+
+    /** A zero-duration claim used to REPLACE a live deadline, unblocking the app minutes early. */
+    @Test fun aZeroDurationClaimNeverWipesALiveCooldown() {
+        val started = store().claim("app:1:60000", 60_000, "first", "test.app", 10_000)
+        assertTrue(started.cooldownStarted)
+        val later = initial.copy(wall = 11_000, elapsed = 2_000)
+        val ignored = store(later).claim("app:1:60000", 0L, "second", "test.app", 11_000)
+        assertEquals(SharedCooldownClaimStatus.HANDLED_WITHOUT_COOLDOWN, ignored.status)
+        val remaining = SharedCooldownPolicy.remainingMillisDual(
+            store(later).read("app:1:60000", 60_000), 11_000, 2_000, 7,
+        )
+        assertEquals("the live deadline must survive a zero-duration claim", 59_000L, remaining)
+    }
+
+    @Test fun aZeroDurationClaimOnAnEmptySlotStaysEmpty() {
+        val claimed = store().claim("app:1:0", 0L, "zero", "test.app", 10_000)
+        assertEquals(SharedCooldownClaimStatus.HANDLED_WITHOUT_COOLDOWN, claimed.status)
+        assertTrue(store().read("app:1:0", 0L).endsAtMillis <= 0L)
+    }
+
+    /** The unknown-count hold is a persisted daily cap, not a process-local free pass. */
+    @Test fun aHeldCounterSurvivesReopeningTheStore() {
+        val key = "cooldown_held.2026-07-24.app"
+        assertEquals(0, store().heldCount(key))
+        assertEquals(1, store().recordHeld(key))
+        assertEquals(1, store().heldCount(key))
+        assertEquals(2, store().recordHeld(key))
+        assertEquals("a fresh store instance must see the persisted counter", 2, store().heldCount(key))
+    }
+
+    /** The zero-duration guard covers deadlines only; it must never erase the hold counter. */
+    @Test fun aZeroDurationClaimDoesNotTouchHeldCounters() {
+        val key = "cooldown_held.2026-07-24.app"
+        store().recordHeld(key)
+        store().claim("app:1:0", 0L, "zero", "test.app", 10_000)
+        assertEquals(1, store().heldCount(key))
     }
 }

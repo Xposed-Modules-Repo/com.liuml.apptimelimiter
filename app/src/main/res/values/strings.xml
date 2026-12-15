@@ -1,7 +1,99 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_allow_session_replan">Allow replanning</string>
+    <string name="pre_open_decision_unavailable">The decision expired. Reopen the app to try again.</string>
+    <string name="pre_open_target_exit_failed">Could not close the target app. Keep this page open and try again.</string>
+    <string name="pomodoro_notification_channel">Pomodoro phase reminders</string>
     <string name="app_name">Time Stop</string>
     <string name="module_description">Limit foreground app usage and exit when a limit is reached</string>
     <string name="non_root_accessibility_label">Time Stop basic protection</string>
     <string name="non_root_accessibility_description">Detects only the current foreground app package and applies your time rules by returning Home or showing a restriction message. It does not read page text or input.</string>
+
+    <!-- Control Lock recovery. The PIN record can go missing while the intent to keep the lock stays on. -->
+    <string name="child_lock_inconsistent_title">Control Lock state is inconsistent</string>
+    <string name="child_lock_inconsistent_body">Control Lock is still required, but its PIN record is missing (possibly from clearing data, a restore, or a failed migration). Control Lock stays on and rule and settings changes are blocked.</string>
+    <string name="child_lock_inconsistent_banner_body">Control Lock is still required, but its PIN record is missing (possibly from clearing data, a restore, or a failed migration). Control Lock stays on, and settings and rule changes stay blocked until the PIN is rebuilt.</string>
+    <string name="child_lock_inconsistent_verify_hint">Verify your screen lock or a strong biometric to set a new parent PIN.</string>
+    <string name="child_lock_inconsistent_no_credential">This device has no screen lock or strong biometric to verify with. Contact the device administrator.</string>
+    <string name="child_lock_rebuild_action">Verify and rebuild PIN</string>
+    <string name="child_lock_rebuild_banner_action">Verify device credentials and rebuild PIN</string>
+    <string name="child_lock_rebuild_unavailable">No screen lock or strong biometric is available. Contact the device administrator to restore Control Lock.</string>
+    <string name="child_lock_disable_failed">Failed to disable Control Lock. Nothing was changed; try again.</string>
+    <string name="child_lock_credential_title">Verify device credentials</string>
+    <string name="child_lock_credential_subtitle">Verify to set a new parent PIN</string>
+    <string name="action_cancel">Cancel</string>
+
+    <!-- Decision-page usage rows. labelKey comes from core/SessionPlanUsagePolicy; the numbers are locale neutral. -->
+    <string name="usage_line_target">Target: %1$s</string>
+    <string name="usage_line_approval">Approval: %1$s</string>
+    <string name="usage_line_daily">Today: %1$s used of %2$s, %3$s left</string>
+    <string name="usage_line_group_daily">Group today: %1$s used of %2$s, %3$s left</string>
+    <string name="usage_line_per_launch">This opening: %1$s used of %2$s, %3$s left</string>
+    <string name="usage_line_group_per_launch">Group this opening: %1$s used of %2$s, %3$s left</string>
+    <string name="usage_line_daily_launch">Opens today: %1$s of %2$s</string>
+    <string name="usage_line_cooldown">Cool-down left: %1$s</string>
+    <string name="usage_line_schedule">Outside an allowed time window</string>
+    <string name="usage_line_next_window">Next window: %1$s</string>
+    <string name="usage_line_unavailable">Usage data unavailable</string>
+    <string name="usage_line_no_allowance">No allowance applies right now</string>
+    <string name="usage_line_gate_success">Successful entries today: %1$s</string>
+    <string name="usage_line_gate_wait">Wait before opening: %1$ss</string>
+    <string name="usage_line_quota_remaining">%1$s left</string>
+    <string name="usage_line_unavailable_missing">Usage data unavailable (not read)</string>
+    <string name="usage_line_quota_remaining_missing">Usage data unavailable (not read)</string>
+    <string name="usage_line_daily_missing">Today: usage data unavailable</string>
+    <string name="usage_line_group_daily_missing">Group today: usage data unavailable</string>
+    <string name="usage_line_per_launch_missing">This opening: usage data unavailable</string>
+    <string name="usage_line_group_per_launch_missing">Group this opening: usage data unavailable</string>
+    <string name="usage_line_daily_launch_missing">Opens today: count unavailable</string>
+    <string name="usage_line_next_window_missing">Next window: unavailable</string>
+    <string name="usage_line_target_missing">Target: unavailable</string>
+    <string name="usage_line_approval_missing">Approval: unavailable</string>
+    <string name="usage_line_schedule_missing">Time window: unavailable</string>
+    <string name="usage_line_cooldown_missing">Cool-down: unavailable</string>
+
+
+    <!-- Rule simulation: the factory substitutes 0 for unread inputs, so the preview must say which ones. -->
+    <string name="simulation_assumption_zero_usage">Simulated with zero usage: %1$s</string>
+    <string name="simulation_unknown_daily_usage">daily allowance</string>
+    <string name="simulation_unknown_group_daily_usage">group daily allowance</string>
+    <string name="simulation_unknown_session_usage">opening allowance</string>
+    <string name="simulation_unknown_group_session_usage">group opening allowance</string>
+    <string name="simulation_unknown_daily_launch_usage">daily opens</string>
+    <string name="simulation_unknown_cooldown">cool-down</string>
+    <string name="simulation_label_separator">,\u0020</string>
+
+    <!-- Rule/group editor wording that used to be Chinese-only literals (REV-C3 / A-27). -->
+    <string name="group_name_label">Group name</string>
+    <string name="group_name_required">Enter a group name</string>
+    <string name="group_name_max_length">Up to %1$d characters</string>
+    <string name="group_daily_total_title">Daily total</string>
+    <string name="group_daily_total_description">Group members share one daily allowance</string>
+    <string name="group_allow_skip_once">Allow skipping the plan once</string>
+    <string name="group_delete_action">Delete group</string>
+    <string name="rule_current_title">Current rule</string>
+    <string name="action_refresh">Refresh</string>
+    <string name="editor_change_not_persisted">%1$s did not finish. Your draft is kept; try again.</string>
+    <string name="editor_change_not_synced">%1$s was written, but reading it back or syncing did not finish. Your draft is kept; try again.</string>
+    <string name="editor_action_disable_rule">Disabling the rule</string>
+    <string name="editor_action_save_rule">Saving the rule</string>
+    <string name="editor_action_save_group">Saving the group</string>
+    <string name="editor_action_delete_group">Deleting the group</string>
+    <string name="spoken_duration_hours_minutes">%1$d h %2$d min</string>
+    <string name="spoken_duration_hours">%1$d h</string>
+    <string name="spoken_duration_minutes">%1$d min</string>
+    <string name="availability_cooldown">Cooling down, usable after %1$s</string>
+    <string name="availability_daily_reset">Resets at %1$s</string>
+    <string name="availability_session_reset">A new round can start after %1$s</string>
+    <string name="availability_schedule">Usable window starts at %1$s</string>
+    <string name="webdav_error_strong_etag">The server does not provide a strong ETag, so a safe conditional upload is impossible. Enable or fix ETag support on the server.</string>
+    <string name="webdav_error_conflict">The cloud copy changed after your last download. Download it again and review the differences.</string>
+    <string name="webdav_error_verify_failed">The uploaded file did not read back identically. Nothing was replaced; try again.</string>
+    <string name="webdav_error_https_required">This endpoint requires HTTPS. Change the address to https:// and try again.</string>
+    <string name="webdav_error_busy">A sync is already running. Try again later.</string>
+    <string name="webdav_error_generic">WebDAV failed. Check the address, credentials and network, then retry.</string>
+    <!-- 家长验证账本（只读统计，见 ParentAuthLedgerPolicy）：未知用 ≥N，不得写成 0。 -->
+    <string name="parent_auth_ledger_title">Parent verification record</string>
+    <string name="parent_auth_ledger_summary">Last 31 days: %1$s unlock requests, %2$s approved</string>
+    <string name="parent_auth_ledger_lower_bound">Some early days predate this record; numbers shown with ≥ are lower bounds, not zero.</string>
 </resources>

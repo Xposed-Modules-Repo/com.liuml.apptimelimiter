@@ -1,6 +1,7 @@
 package com.liuml.apptimelimiter.core
 
 import com.liuml.apptimelimiter.data.AppRule
+import com.liuml.apptimelimiter.data.AppGroup
 import com.liuml.apptimelimiter.data.ScheduleMode
 import com.liuml.apptimelimiter.data.ScheduleWindow
 import org.junit.Assert.assertEquals
@@ -35,5 +36,43 @@ class RuleSimulationPolicyTest {
         val cooldown = RuleSimulationPolicy.evaluate(RuleSimulationInput(rule, cooldownRemainingMillis = 3_000, now = now.withHour(15)))
         assertFalse(cooldown.allowed)
         assertEquals(RuleSimulationReason.COOLDOWN, cooldown.reason)
+    }
+
+    @Test fun `daily launch quota is reflected in the settings preview`() {
+        val rule = AppRule(packageName = "demo")
+        val result = RuleSimulationPolicy.evaluate(
+            RuleSimulationInput(
+                rule = rule,
+                dailyLaunchLimitEnabled = true,
+                dailyLaunchUsed = 5,
+                dailyLaunchLimit = 5,
+                now = now,
+            ),
+        )
+        assertFalse(result.allowed)
+        assertEquals(RuleSimulationReason.DAILY_LAUNCH_QUOTA, result.reason)
+    }
+
+    @Test fun `group member ignores its personal quota in the preview`() {
+        val rule = AppRule(packageName = "demo", dailyEnabled = true, dailyLimitSeconds = 600)
+        val group = AppGroup(
+            id = "g",
+            name = "Group",
+            dailyEnabled = true,
+            dailyLimitSeconds = 1_200,
+            packageNames = setOf("demo"),
+        )
+        val result = RuleSimulationPolicy.evaluate(
+            RuleSimulationInput(
+                rule = rule,
+                group = group,
+                dailyUsedMillis = 600_000,
+                groupDailyUsedMillis = 60_000,
+                now = now,
+            ),
+        )
+
+        assertTrue(result.allowed)
+        assertEquals(1_140_000L, result.remainingMillis)
     }
 }

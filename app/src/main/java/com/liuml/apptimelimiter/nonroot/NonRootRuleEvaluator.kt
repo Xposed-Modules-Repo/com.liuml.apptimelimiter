@@ -1,5 +1,8 @@
 package com.liuml.apptimelimiter.nonroot
 
+import com.liuml.apptimelimiter.core.GateDecision
+import com.liuml.apptimelimiter.core.GateOutcomePolicy
+import com.liuml.apptimelimiter.core.GateRequest
 import com.liuml.apptimelimiter.core.LimitBlockReason
 import com.liuml.apptimelimiter.core.QuotaBoundaryPolicy
 import com.liuml.apptimelimiter.core.QuotaKind
@@ -9,6 +12,7 @@ enum class NonRootBlockReason {
     SCHEDULE,
     COOLDOWN,
     QUOTA,
+    DAILY_LAUNCH_LIMIT,
     SESSION_PLAN,
 }
 
@@ -30,6 +34,10 @@ data class NonRootRuleSnapshot(
     val planActive: Boolean,
     val planRemainingMillis: Long,
     val grouped: Boolean = false,
+    val dailyLaunchLimitReached: Boolean = false,
+    val dailyLaunchUsed: Int? = null,
+    val dailyLaunchLimit: Int? = null,
+    val activeExtensionRemainingMillis: Long = 0L,
 )
 
 data class NonRootRuleDecision(
@@ -45,6 +53,7 @@ data class NonRootRuleDecision(
             NonRootBlockReason.SCHEDULE -> LimitBlockReason.SCHEDULE
             NonRootBlockReason.COOLDOWN -> LimitBlockReason.COOLDOWN
             NonRootBlockReason.QUOTA -> LimitBlockReason.QUOTA
+            NonRootBlockReason.DAILY_LAUNCH_LIMIT -> LimitBlockReason.DAILY_LAUNCH_LIMIT
             NonRootBlockReason.SESSION_PLAN, null -> null
         }
 }
@@ -57,18 +66,38 @@ object NonRootRuleEvaluator {
             appDailyRemainingMillis = remaining(snapshot.appDailyLimitMillis, snapshot.appDailyUsedMillis)
                 .takeIf { snapshot.appDailyEnabled },
             appPerLaunchRemainingMillis = remaining(snapshot.appPerSessionLimitMillis, snapshot.sessionUsedMillis)
+                .let { maxOf(it, snapshot.activeExtensionRemainingMillis.takeUnless { snapshot.grouped } ?: 0L) }
                 .takeIf { snapshot.appPerSessionEnabled },
             groupDailyRemainingMillis = remaining(snapshot.groupDailyLimitMillis, snapshot.groupDailyUsedMillis)
                 .takeIf { snapshot.groupDailyEnabled },
             groupPerLaunchRemainingMillis = remaining(snapshot.groupPerSessionLimitMillis, snapshot.groupSessionUsedMillis)
+                .let { maxOf(it, snapshot.activeExtensionRemainingMillis.takeIf { snapshot.grouped } ?: 0L) }
                 .takeIf { snapshot.groupPerSessionEnabled },
             planRemainingMillis = snapshot.planRemainingMillis.takeIf { snapshot.planActive },
             grouped = snapshot.grouped,
+            dailyLaunchLimitReached = snapshot.dailyLaunchLimitReached,
+            dailyLaunchUsed = snapshot.dailyLaunchUsed,
+            dailyLaunchLimit = snapshot.dailyLaunchLimit,
         )
-        val blockingReason = when (unified.gate.blockingReason) {
+        // S01–S17 come from one policy; this evaluator only maps the verdict.
+        val gateDecision = GateOutcomePolicy.decide(
+            GateRequest(
+                ruleLoaded = true,
+                scheduleBlocked = unified.scheduleBlocked,
+                cooldownRemainingMillis = unified.cooldownRemainingMillis,
+                reachedKinds = unified.reachedKinds,
+                grouped = unified.grouped,
+                dailyLaunchLimitReached = unified.dailyLaunchLimitReached,
+                dailyLaunchUsed = unified.dailyLaunchUsed,
+                dailyLaunchLimit = unified.dailyLaunchLimit,
+                planRemainingMillis = unified.planRemainingMillis ?: 0L,
+            )
+        )
+        val blockingReason = when ((gateDecision as? GateDecision.Block)?.reason) {
             LimitBlockReason.SCHEDULE -> NonRootBlockReason.SCHEDULE
             LimitBlockReason.COOLDOWN -> NonRootBlockReason.COOLDOWN
             LimitBlockReason.QUOTA -> NonRootBlockReason.QUOTA
+            LimitBlockReason.DAILY_LAUNCH_LIMIT -> NonRootBlockReason.DAILY_LAUNCH_LIMIT
             null -> if (unified.primaryReason != null) NonRootBlockReason.SESSION_PLAN else null
         }
         return NonRootRuleDecision(
@@ -96,5 +125,6 @@ object NonRootLimitHitPolicy {
         NonRootBlockReason.COOLDOWN,
         NonRootBlockReason.SESSION_PLAN,
         -> false
+        NonRootBlockReason.DAILY_LAUNCH_LIMIT -> quotaIncidentIsNew
     }
 }

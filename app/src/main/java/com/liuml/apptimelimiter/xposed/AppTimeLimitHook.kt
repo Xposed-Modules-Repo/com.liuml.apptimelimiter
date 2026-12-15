@@ -2,8 +2,10 @@ package com.liuml.apptimelimiter.xposed
 
 import android.app.Activity
 import android.content.ComponentName
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.content.pm.ApplicationInfo
 import android.os.Bundle
@@ -13,6 +15,7 @@ import android.os.Looper
 import android.os.IBinder
 import android.os.Parcel
 import android.os.Process
+import android.os.ResultReceiver
 import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
@@ -21,14 +24,24 @@ import android.os.VibratorManager
 import android.widget.Toast
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.LimitBlockActivity
+import com.liuml.apptimelimiter.FocusBlockActivity
+import com.liuml.apptimelimiter.PreOpenDecisionActivity
 import com.liuml.apptimelimiter.ParentAuthBootstrapActivity
 import com.liuml.apptimelimiter.ParentUnlockActivity
 import com.liuml.apptimelimiter.core.ActivityCallbackPolicy
 import com.liuml.apptimelimiter.core.ExitActivityResumeAction
 import com.liuml.apptimelimiter.core.ExitRecoveryAction
 import com.liuml.apptimelimiter.core.ExitReentryPolicy
+import com.liuml.apptimelimiter.core.ForceExitCooldown
+import com.liuml.apptimelimiter.core.ForceExitReasonPolicy
+import com.liuml.apptimelimiter.core.GateDecision
+import com.liuml.apptimelimiter.core.GateOutcomePolicy
+import com.liuml.apptimelimiter.core.GateRequest
+import com.liuml.apptimelimiter.core.GateStage
 import com.liuml.apptimelimiter.core.GroupRulePolicy
 import com.liuml.apptimelimiter.core.HookProcessOwnershipPolicy
+import com.liuml.apptimelimiter.core.RuntimeChangePolicy
+import com.liuml.apptimelimiter.core.SegmentSettlementPolicy
 import com.liuml.apptimelimiter.core.LimitBlockReason
 import com.liuml.apptimelimiter.core.LimitEnforcementPolicy
 import com.liuml.apptimelimiter.core.RuleDecisionSnapshot
@@ -44,6 +57,7 @@ import com.liuml.apptimelimiter.core.SharedCooldownPolicy
 import com.liuml.apptimelimiter.core.SharedCooldownRecord
 import com.liuml.apptimelimiter.core.CooldownClock
 import com.liuml.apptimelimiter.core.SharedGroupSessionAction
+import com.liuml.apptimelimiter.core.MirrorUsagePolicy
 import com.liuml.apptimelimiter.core.UsageMath
 import com.liuml.apptimelimiter.core.UsageReportingPolicy
 import com.liuml.apptimelimiter.core.UsageMilestonePolicy
@@ -55,7 +69,15 @@ import com.liuml.apptimelimiter.core.ScheduleDecision
 import com.liuml.apptimelimiter.core.ScheduleBlockPolicy
 import com.liuml.apptimelimiter.core.ScheduleConstraint
 import com.liuml.apptimelimiter.core.ScheduleEvaluator
+import com.liuml.apptimelimiter.core.RestrictionEvidenceResetPolicy
+import com.liuml.apptimelimiter.core.RestrictionIncidentDeduplicator
+import com.liuml.apptimelimiter.core.RestrictionUsageDisplay
+import com.liuml.apptimelimiter.core.RuntimeChangeOrderingPolicy
+import com.liuml.apptimelimiter.core.RuntimeEvent
+import com.liuml.apptimelimiter.core.RuntimeStep
 import com.liuml.apptimelimiter.core.SessionPlanPolicy
+import com.liuml.apptimelimiter.core.SessionReplanPolicy
+import com.liuml.apptimelimiter.core.PreOpenDecisionGatePolicy
 import com.liuml.apptimelimiter.core.SessionPlanInterruptionAction
 import com.liuml.apptimelimiter.core.SessionPlanInterruptionPolicy
 import com.liuml.apptimelimiter.core.SessionPlanPromptPolicy
@@ -87,6 +109,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
+import java.util.UUID
 
 class AppTimeLimitHook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
@@ -127,6 +150,7 @@ class AppTimeLimitHook : IXposedHookLoadPackage {
             LimitEnforcementPolicy.parseMode(
                 preferences.getString(RuleRepository.KEY_LIMIT_ENFORCEMENT_MODE, null),
             ),
+            preferences.hasPreOpenGate(lpparam.packageName),
         )
         val logger = HookLogger { message, error ->
             XposedBridge.log(message)
@@ -249,6 +273,7 @@ class AppTimeLimitHook : IXposedHookLoadPackage {
 
     private companion object {
         const val MODULE_PACKAGE = "com.liuml.apptimelimiter"
+
     }
 }
 
@@ -260,6 +285,30 @@ internal class RuntimeLimiter(
     private val logger: HookLogger,
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Diagnostic history only. Claims and restriction rendering still run on every evaluation.
+    private val duplicateQuotaDiagnostics = RestrictionIncidentDeduplicator()
+    private var controlSurfaceReporter: ControlSurfaceUsageReporter? = null
+    private val controlHost = EmbeddedControlHost(mainHandler, { message ->
+        activeActivity.get()?.let { diagnostic(it, event = "CONTROL_SURFACE", message = message) }
+    }, ::reportControlSurface)
+    private var focusPanel: com.liuml.apptimelimiter.ui.WindowRestrictionPanel? = null
+    private var focusPanelActivity = WeakReference<Activity>(null)
+    private var focusSessionKey = ""
+    private var focusUnavailableLoggedAt = Long.MIN_VALUE
+    private var unifiedGate: TargetPreOpenController? = null
+    private val pomodoroDeadline = Runnable {
+        val activity = currentResumedActivity()
+        if (activity != null && activity.getSystemService(PowerManager::class.java)?.isInteractive != false && !exitScheduled) {
+            processResumedActivity(activity, true, activity, false)
+        }
+    }
+    private var pomodoroObserverRegistered = false
+    private val pomodoroObserver = object : android.database.ContentObserver(mainHandler) {
+        override fun onChange(selfChange: Boolean) {
+            mainHandler.removeCallbacks(pomodoroDeadline)
+            mainHandler.post(pomodoroDeadline)
+        }
+    }
     private val processSessionId =
         "${Process.myPid()}-${SystemClock.elapsedRealtime()}-${processName.hashCode()}"
     private val resumedActivities = ResumedActivityRegistry<Activity>()
@@ -269,7 +318,12 @@ internal class RuntimeLimiter(
     private var foregroundStartedAt = NOT_RUNNING
     private var foregroundDayToken = -1
     private var processBackgroundedAtElapsedMillis = NOT_RUNNING
+    private var lastForegroundPauseElapsedMillis = NOT_RUNNING
+    private var recoveredPersonalRestGapMillis = 0L
+    private var extensionGrantedWhileBackgrounded = false
     private var perLaunchCommittedMs = 0L
+    private var personalCycleLoaded = false
+    private var personalCycleOrigin = processSessionId
     private var sharedGroupSessionId = ""
     private var sharedGroupSessionUsedMs = 0L
     private var sharedGroupSessionSequence = 0L
@@ -277,27 +331,121 @@ internal class RuntimeLimiter(
     private var sharedGroupSessionHandoffRefreshPending = false
     private var loadedRuleVersion = Long.MIN_VALUE
     private var loadedGroupVersion = Long.MIN_VALUE
+    /** Control-semantic fingerprints of the rule that is currently applied in this process. */
+    private var loadedRuntimeRevision = RuntimeChangePolicy.UNKNOWN_REVISION
+    private var loadedGroupRuntimeRevision = 0L
+    private var loadedGroupMembershipRevision = 0L
+    private var loadedGroupId = ""
+    private var runtimeRevisionFallbackLogged = false
+    /** One `DAILY_LAUNCH_UNKNOWN` per package per process; the count refreshes on every launch. */
+    private val dailyLaunchUnknownLoggedPackages = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private var exitScheduled = false
     private var hookReadyLogged = false
     private var lastRuleSummary = ""
     private var providerFailureLogged = false
+    private var restrictionHostProbeAt = Long.MIN_VALUE
+    /** Most recently resumed Activity: the window that owns input focus when a splash covers ours. */
+    private var lastResumedActivity: WeakReference<Activity>? = null
+    /** Bounded retries while the rule authority cold-starts before it can mint a break token. */
+    private var breakPageTokenAttempts = 0
     private var diagnosticsEnabled = true
     private var grantedExtensionMs = 0L
+    /**
+     * An extension means "you may keep using it for this long", not "the daily cap is a little
+     * higher". The two differ once usage already passed the cap: a 15 minute grant on top of an
+     * 85 minute cap still leaves the app blocked when 160 minutes were used, so the user taps
+     * again and again while the page keeps coming back.
+     */
+    private var extensionGraceUntilElapsedMillis = 0L
+    // Previous control state of the cooldown switches, kept separately from the rule cache:
+    // readRule overwrites lastLoadedRule with the new rule before applyRuntimeChange sees it.
+    private var appliedCooldownEnabled: Boolean? = null
+    private var appliedGroupCooldownEnabled: Boolean? = null
     private var extensionsUsedThisProcess = 0
     private var warningShownForExtensionMs = Long.MIN_VALUE
+    /** Stored day token already reported as a clock rollback, so the warning logs once. */
+    private var clockRollbackReportedDay = Int.MIN_VALUE
+    /**
+     * Wall-clock changes invalidate the daily bucket and the schedule window. Re-reading the rule
+     * once per broadcast keeps that correct without adding a polling loop.
+     */
+    private var timeEnvironmentReceiverRegistered = false
+    private val timeEnvironmentReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            onTimeEnvironmentChanged(intent.action.orEmpty())
+        }
+    }
     private var warningVibratedForExtensionMs = Long.MIN_VALUE
     private var warningBanner: TopWarningBanner? = null
+    private var limitTipsDay: LocalDate? = null
+    private val shownLimitTips = linkedSetOf<String>()
+    private var limitTipPlanGeneration = 0L
+    private data class OpenUsageTip(val message: String, var visibleUntil: Long? = null)
+    private var openUsageTip: OpenUsageTip? = null
+    private var openUsageBanner: TopWarningBanner? = null
+    private var lastOpenUsageTipAt: Long? = null
+    private val showPendingOpenUsageTip = Runnable {
+        val activity = currentResumedActivity() ?: return@Runnable
+        val rule = lastLoadedRule ?: return@Runnable
+        val tip = openUsageTip ?: return@Runnable
+        if (!rule.enabled || rule.protectionMode != ProtectionMode.XPOSED ||
+            exitScheduled || blockingState != null || unifiedGate?.active == true ||
+            sessionPlanDialog?.isShowing == true || parentAuthPending || warningBanner != null
+        ) {
+            openUsageTip = null
+            return@Runnable
+        }
+        showOpenUsageTip(activity, rule, tip)
+    }
     private var warningCountdown: Runnable? = null
     private var usageMilestoneDismiss: Runnable? = null
+    private var usageMilestoneCancel: (() -> Unit)? = null
+    private val usageMilestones = UsageMilestonePolicy.Tracker()
+    private var usageMilestoneStartedAt = NOT_RUNNING
     private var extensionActionGeneration = 0L
+    private var extensionChoiceFlow: com.liuml.apptimelimiter.ui.ExtensionChoiceFlow? = null
+    private var endedExtensionRound = ""
+    private var localExtensionRound = ""
+    private var groupRestrictionReservationRound = ""
+    private class GroupEntryAttempt(val round: String)
+    private var groupEntryAttempt: GroupEntryAttempt? = null
+    private var localExtensionChoice: com.liuml.apptimelimiter.ui.LocalExtensionChoice? = null
+    @Volatile private var existingRuleClient: android.content.ContentProviderClient? = null
+    private var warningRuleClientPending = false
+    private var onWarningRuleReady: ((Bundle) -> Unit)? = null
+    private var lastWarningRuleClientAttempt = Long.MIN_VALUE
+
+    private fun callConnected(method: String, extras: Bundle?): Bundle? {
+        val client = existingRuleClient ?: return null
+        return try {
+            client.call(method, packageName, extras)
+        } catch (_: android.os.RemoteException) {
+            if (existingRuleClient === client) existingRuleClient = null
+            runCatching { client.close() }
+            null
+        }
+    }
+
+    private fun automaticRuleCall(context: Context, method: String, extras: Bundle?): Bundle? =
+        if (BuildConfig.MODERN_XPOSED_ENABLED) callConnected(method, extras)
+        else context.contentResolver.call(RuleContract.CONTENT_URI, method, packageName, extras)
+    private var pendingExtensionChoice: com.liuml.apptimelimiter.ui.ExtensionConfirmation? = null
     private var extensionActionInFlight = false
     private var sessionLaunchReported = false
+    private var dailyLaunchEntryGeneration = 0L
+    private var dailyLaunchEntryPending = false
+    private var dailyLaunchAdmission: com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission? = null
+    private var dailyLaunchAdmissionRequest: String? = null
+    private var activePreOpenGateToken: String? = null
+    private var preOpenGateHandoffActive = false
     private var lastHookHeartbeatAtElapsedMillis = Long.MIN_VALUE
     private var lastHookStatusReportAtElapsedMillis = Long.MIN_VALUE
     private var lastReportedModeGeneration = Long.MIN_VALUE
     private var lastYieldedModeGeneration = Long.MIN_VALUE
     private var lastUiCancelledModeGeneration = Long.MIN_VALUE
     private var statsContext: Context? = null
+    private var statsProviderClient: android.content.ContentProviderClient? = null
+    private var statsProviderConnecting = false
     private val pendingStatsByDay = linkedMapOf<String, PendingUsageBatch>()
     private val pendingLimitHitsByIncident = linkedMapOf<String, PendingLimitHitEvent>()
     private var statsRetryCount = 0
@@ -310,25 +458,53 @@ internal class RuntimeLimiter(
     private var loadedGroupIdentity = ""
     private var lastLoadedRule: HookRule? = null
     private var sessionPlanPromptHandled = false
+    private var foregroundAdmitted = false
+    private data class OpeningAdmission(val identity: String, val launchRequestId: String?)
+    private var openingAdmission: OpeningAdmission? = null
+    private var openingGroupRoundConfirmed = false
     private var sessionPlanRemainingMs = NOT_RUNNING
     private var sessionPlanForegroundStartedAt = NOT_RUNNING
     private var sessionPlanWarningShown = false
     private var sessionPlanWarningVibrated = false
     private var sessionPlanDialog: SessionPlanDialog? = null
+    private var degradedSessionPlanDialog: android.app.Dialog? = null
+    private var degradedSessionPlanHost = WeakReference<Activity>(null)
     private var activeSessionPlanDialogMode: SessionPlanDialogMode? = null
     private var activeSessionPlanPromptId: String? = null
     private var sessionPlanPromptSequence = 0L
+    private var completedPreOpenDecisionCount = 0L
     private var restoreReplanWarningOnResume = false
+    private var sessionPlanWarningEpoch = 0L
+    private var replanDraftMillis: Long? = null
     private var sessionPlanWaitingForUsage = false
     private var sessionPlanPromptAttempts = 0
+    /** Last local-dialog construction failure; surfaced so "prompt failed" is never cause-less. */
+    private var lastSessionPlanDialogFailure = ""
     private var activityGeneration = 0L
     private var sessionPlanPromptRunnable: Runnable? = null
     private var blockingState: BlockingState? = null
     private var blockingOverlayFallback = false
+    /** Per-process fallback deadlines; created once per identity so the remaining time decays. */
+    private val cooldownFallbackAnchors = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private val cooldownFailureLogged = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val diagnosticsLock = Any()
+    private var diagnosticsBuffer = com.liuml.apptimelimiter.core.HookDiagnosticsBuffer()
     private var windowRestrictionPanel: com.liuml.apptimelimiter.ui.WindowRestrictionPanel? = null
     private var windowRestrictionActivity = WeakReference<Activity>(null)
     private var windowRestrictionBusy = false
     private var windowRestrictionRefresh: Runnable? = null
+    private var windowRestrictionVisibilityConfirmed = false
+    private data class VerifiedDailyUsage(val millis: Long, val measuredAtMillis: Long?)
+    private val restrictionDailyUsage = RestrictionUsageDisplay<VerifiedDailyUsage>()
+    private val restrictionRemainingUsage = RestrictionUsageDisplay<Long>()
+    private var externalBreakPageVisibilityTimeout: Runnable? = null
+    private var externalBreakPageVisibilityReceiver: ResultReceiver? = null
+    private var externalBreakPageVisibilityAttemptId = ""
+    private var safeExitWithoutVisibleUiToken = ""
+    // Token of the break page that really reached the screen; a silent exit is only legitimate
+    // for that same restriction, never for a fresh one whose page failed to appear.
+    private var visibleBreakPageToken = ""
+    private var blindExitFallbackToken = ""
     private val incidentOccurredAtMillis = mutableMapOf<String, LocalCooldownStore.Time>()
     private var perLaunchCycleGeneration = 0L
     private var temporaryParentOverrideActive = false
@@ -344,6 +520,8 @@ internal class RuntimeLimiter(
     private var parentAuthReason = ""
     private var parentUnlockOffered = false
     private var parentAuthGeneration = 0L
+    /** Generation whose cold start already spent its single "provider not ready" retry. */
+    private var parentAuthProviderRetryGeneration = -1L
     private var parentUnlockCountdownGeneration = 0L
     private var parentAuthPoll: Runnable? = null
     private var parentAuthBootstrapPoll: Runnable? = null
@@ -356,6 +534,9 @@ internal class RuntimeLimiter(
     private var providerBridgeConnection: ServiceConnection? = null
     private var providerBootstrapTimeout: Runnable? = null
     private val providerBootstrapCallbacks = mutableListOf<(Boolean, String) -> Unit>()
+    private val providerBootstrapIo = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+        Thread(task, "TimeStop-RuleAccess").apply { isDaemon = true }
+    }
 
     private val deadline = Runnable { checkDeadline() }
     private val warningDeadline = Runnable { showExitWarning() }
@@ -371,6 +552,8 @@ internal class RuntimeLimiter(
     private val sessionPlanWarningDeadline = Runnable { showSessionPlanWarning() }
     private val activityHandoffFinalize = Runnable {
         if (!activityHandoffPending || !resumedActivities.isEmpty) return@Runnable
+        if (extensionBootstrapPoll != null && extensionActionInFlight &&
+            windowRestrictionActivity.get() === lastPausedActivity.get()) return@Runnable
         activityHandoffPending = false
         val activity = lastPausedActivity.get() ?: activeActivity.get() ?: return@Runnable
         finalizeProcessBackground(activity)
@@ -387,6 +570,15 @@ internal class RuntimeLimiter(
     fun onActivityResumed(activity: Activity) {
         val processWasForeground = !resumedActivities.isEmpty
         val newlyRegistered = resumedActivities.markResumed(activity)
+        lastResumedActivity = WeakReference(activity)
+        ensureTimeEnvironmentReceiver(activity.applicationContext)
+        if (!pomodoroObserverRegistered) {
+            pomodoroObserverRegistered = runCatching {
+                activity.applicationContext.contentResolver.registerContentObserver(
+                    RuleContract.POMODORO_STATE_URI, false, pomodoroObserver,
+                )
+            }.isSuccess
+        }
         when (ExitReentryPolicy.onActivityResumed(exitScheduled, newlyRegistered)) {
             ExitActivityResumeAction.IGNORE_DUPLICATE -> return
             ExitActivityResumeAction.REJECT_REENTRY -> {
@@ -396,12 +588,32 @@ internal class RuntimeLimiter(
             }
             ExitActivityResumeAction.CONTINUE -> Unit
         }
+        if (!statsOutboxLoaded) {
+            val context = activity.applicationContext
+            loadStatsOutbox(context)
+            if (hasPendingUsageIncrements()) {
+                statsContext = context
+                mainHandler.post(statsRetry)
+            }
+        }
         val previousActivity = activeActivity.get()
         val resumedDuringHandoff = activityHandoffPending
+        if (!processWasForeground && !resumedDuringHandoff && sessionPlanDialog == null) {
+            foregroundAdmitted = false
+            sessionPlanPromptHandled = false
+            sessionPlanPromptAttempts = 0
+            sessionPlanWaitingForUsage = false
+            dailyLaunchEntryGeneration++
+            dailyLaunchEntryPending = true
+            dailyLaunchAdmission = null
+            dailyLaunchAdmissionRequest = null
+            openingGroupRoundConfirmed = false
+        }
         activityGeneration++
         mainHandler.removeCallbacks(activityHandoffFinalize)
         activityHandoffPending = false
         lastPausedActivity.clear()
+        lastForegroundPauseElapsedMillis = NOT_RUNNING
         cancelPendingSessionPlanPrompt()
         if (previousActivity != null && previousActivity !== activity) {
             transferSessionPlanUiForActivityHandoff(previousActivity, activity)
@@ -409,6 +621,8 @@ internal class RuntimeLimiter(
             recoverDetachedSessionPlanDialog(activity)
         }
         activeActivity = WeakReference(activity)
+        if (windowRestrictionActivity.get() === activity) controlHost.onResumed(activity)
+        if (openUsageTip != null && openUsageBanner == null) scheduleOpenUsageTip()
         if (parentOverrideAwaitingTargetResume) {
             activateParentOverrideAfterTargetResume(activity)
         }
@@ -428,7 +642,6 @@ internal class RuntimeLimiter(
     ) {
         val rule = readRule(activity, reloadFallback = true)
         refreshTemporaryParentOverride(activity, rule)
-        if (rule.protectionMode == ProtectionMode.XPOSED) syncFreePageExtension(activity)
         if ((processWasForeground || resumedDuringHandoff) && previousActivity !== activity) {
             diagnostic(
                 activity,
@@ -443,7 +656,7 @@ internal class RuntimeLimiter(
             diagnostic(
                 activity,
                 event = "HOOK_READY",
-                message = "生命周期 Hook 已运行；version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})；process=$processName；bits=${if (Process.is64Bit()) 64 else 32}；abi=${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()}；规则来源=${rule.source}",
+                message = "生命周期 Hook 已运行；build=${BuildConfig.LOCAL_BUILD_ID}；version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE})；process=$processName；bits=${if (Process.is64Bit()) 64 else 32}；abi=${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()}；规则来源=${rule.source}",
             )
         }
 
@@ -457,10 +670,111 @@ internal class RuntimeLimiter(
                     message = "已选择${rule.protectionMode}；LSPosed Hook 已停止计时与限制；modeGeneration=${rule.protectionModeGeneration}",
                 )
             }
+            unifiedGate?.cancel()
+            unifiedGate = null
+            controlHost.clear()
+            focusSessionKey = ""
             cancelSessionPlan(dismissDialog = true, resetPrompt = true)
             if (blockingState != null) removeBlockingOverlay(activity, "保护模式已切换")
             stopTiming()
             return
+        }
+
+        // Only a fresh, same-boot snapshot may impose the temporary focus overlay.
+        val nowFocus = SystemClock.elapsedRealtime()
+        val boot = runCatching { android.provider.Settings.Global.getInt(activity.contentResolver,
+            android.provider.Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)
+        val rawFocus = rule.pomodoroSnapshot
+        val focusState = rawFocus?.takeIf {
+            com.liuml.apptimelimiter.core.PomodoroSnapshotLeasePolicy.valid(nowFocus,
+                it.snapshotConfirmedElapsed, it.snapshotConfirmedBoot, boot, it.phaseEndElapsed)
+        }
+        val managedForFocus = rule.enabled || rule.groupEnabled
+        if (rawFocus?.active == true && focusState == null && focusUnavailableLoggedAt != rawFocus.snapshotConfirmedElapsed) {
+            focusUnavailableLoggedAt = rawFocus.snapshotConfirmedElapsed
+            diagnostic(activity, event = "POMODORO_STATE_UNCONFIRMED",
+                message = "snapshot_expired;ordinary_rules_continue=true")
+        }
+        mainHandler.removeCallbacks(pomodoroDeadline)
+        if (managedForFocus && focusState?.active == true) {
+            val leaseEnd = com.liuml.apptimelimiter.core.PomodoroSnapshotLeasePolicy.deadline(
+                focusState.snapshotConfirmedElapsed, focusState.phaseEndElapsed)
+            mainHandler.postDelayed(pomodoroDeadline, (leaseEnd - nowFocus).coerceIn(1L, 5_000L))
+        }
+        if (focusState?.let {
+                com.liuml.apptimelimiter.core.PomodoroPolicy.blocksApps(it, packageName, managedForFocus)
+            } == true) {
+            unifiedGate?.cancel()
+            unifiedGate = null
+            interruptSessionPlanDialog(activity, "pomodoro_focus_active")
+            cancelPendingSessionPlanPrompt()
+            removeBlockingOverlay(activity, "pomodoro_focus_active")
+            freezeForegroundForOverlay(activity, rule)
+            showFocusControl(activity, rule, focusState)
+            return
+        }
+        if (focusSessionKey.isNotEmpty()) {
+            controlHost.clear()
+            focusPanel = null
+            focusPanelActivity.clear()
+            focusSessionKey = ""
+        }
+        sessionPlanDialog?.let { replan ->
+            if (activeSessionPlanDialogMode == SessionPlanDialogMode.REPLAN) {
+                if (rule.sessionReplan?.enabled == true) {
+                    freezeForegroundForOverlay(activity, rule)
+                    if (replan.resume(activity)) {
+                        watchReplanSetting(activeSessionPlanPromptId)
+                        return
+                    }
+                }
+                sessionPlanDialog = null
+                activeSessionPlanDialogMode = null
+                activeSessionPlanPromptId = null
+                replanDraftMillis = null
+                restoreReplanWarningOnResume = sessionPlanRemainingMs != NOT_RUNNING
+                replan.dismiss()
+            }
+        }
+        val departedDuringGate = processBackgroundedAtElapsedMillis != NOT_RUNNING
+        unifiedGate?.takeIf { it.active }?.let { gate ->
+            val cooldownMillis = rule.configuredCooldownMillis()
+            val withinOriginalRound = !departedDuringGate ||
+                com.liuml.apptimelimiter.core.PreOpenProviderWait.recoverSubmittedDecision(
+                    gate.hasSubmittedDecision(), processBackgroundedAtElapsedMillis, SystemClock.elapsedRealtime(),
+                    com.liuml.apptimelimiter.core.SessionRestPolicy.intervalMillis(cooldownMillis > 0L, cooldownMillis),
+                )
+            if (!rule.enabled || !withinOriginalRound ||
+                !gate.matches(rule.version, rule.groupId, rule.groupVersion, rule.protectionModeGeneration)
+            ) {
+                gate.cancel()
+                unifiedGate = null
+                sessionPlanPromptHandled = false
+                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "old_gate_invalidated;withinOriginalRound=$withinOriginalRound")
+            } else if (departedDuringGate && rule.groupPerLaunchEnabled) {
+                val priorRound = sharedGroupSessionId
+                openingGroupRoundConfirmed = syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.ENTER)
+                if (!openingGroupRoundConfirmed || priorRound.isBlank() || sharedGroupSessionId != priorRound) {
+                    gate.cancel()
+                    unifiedGate = null
+                    sessionPlanPromptHandled = false
+                }
+            }
+        }
+        if (unifiedGate?.active == true) {
+            freezeForegroundForOverlay(activity, rule)
+            if (departedDuringGate) {
+                processBackgroundedAtElapsedMillis = NOT_RUNNING
+                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "submitted_decision_lookup_after_background")
+            }
+            unifiedGate?.resume(activity, recoverSubmittedDecision = departedDuringGate)
+            return
+        }
+        degradedSessionPlanDialog?.let { dialog ->
+            if (degradedSessionPlanHost.get() === activity && dialog.isShowing &&
+                rule.preOpenGateEnabled && !foregroundAdmitted
+            ) return
+            cancelSessionPlan(dismissDialog = true, resetPrompt = true)
         }
 
         val ruleSummary = "${rule.protectionMode}/${rule.protectionModeGeneration}/${rule.enabled}/${rule.sessionPlanningEnabled}/${rule.dailyEnabled}/${rule.dailyLimitMillis}/${rule.systemTodayUsedMillis}/${rule.systemUsageMeasuredAtElapsedMillis}/${rule.systemUsagePending}/${rule.perLaunchEnabled}/${rule.perLaunchLimitMillis}/${rule.groupEnabled}/${rule.groupId}/${rule.groupDailyEnabled}/${rule.groupDailyLimitMillis}/${rule.groupTodayUsedMillis}/${rule.groupPerLaunchEnabled}/${rule.groupPerLaunchLimitMillis}/${rule.groupScheduleEnabled}/${rule.groupScheduleMode}/${ScheduleCodec.encode(rule.groupScheduleWindows)}/${rule.groupCooldownEnabled}/${rule.groupCooldownMillis}/${rule.groupVersion}/${rule.scheduleEnabled}/${rule.scheduleMode}/${ScheduleCodec.encode(rule.scheduleWindows)}/${rule.cooldownEnabled}/${rule.cooldownMillis}/${rule.version}/${rule.exitWarningEnabled}/${rule.fullScreenExitWarningEnabled}/${rule.exitWarningVibrationEnabled}/${rule.languageMode}/${rule.themeMode}/${rule.themeColor}/${rule.timeQuotesEnabled}/${rule.builtInTimeQuotesEnabled}/${TimeQuotePolicy.encode(rule.customTimeQuotes)}/${rule.extensionMillis}/${rule.limitEnforcementMode}/${rule.diagnosticsEnabled}/${rule.source}"
@@ -473,7 +787,7 @@ internal class RuntimeLimiter(
             )
         }
 
-        if (!rule.enabled && !rule.sessionPlanningEnabled) {
+        if (!rule.enabled) {
             processBackgroundedAtElapsedMillis = NOT_RUNNING
             cancelSessionPlan(dismissDialog = true, resetPrompt = true)
             if (blockingState != null) {
@@ -483,10 +797,23 @@ internal class RuntimeLimiter(
             return
         }
 
-        applyRuleVersionChange(rule)
-        startNewPerLaunchCycleAfterRestIfNeeded(activity, rule)
-        if (rule.groupPerLaunchEnabled && (!processWasForeground || sharedGroupSessionId.isBlank())) {
-            syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.ENTER)
+        applyRuntimeChange(activity, rule)
+        restorePersonalCycle(activity, rule)
+        recoverPersonalExtensionReceipt(activity, rule)
+        val gateReturn = completePreOpenGateOnResume(activity, rule)
+        if (gateReturn && !foregroundAdmitted && rule.preOpenGateEnabled) return
+        if (!gateReturn) {
+            val wasBackgrounded = processBackgroundedAtElapsedMillis != NOT_RUNNING
+            startNewPerLaunchCycleAfterRestIfNeeded(activity, rule)
+            if (wasBackgrounded) savePersonalCycle(activity, rule)
+        }
+        if (rule.groupPerLaunchEnabled &&
+            (!processWasForeground || sharedGroupSessionId.isBlank() || !openingGroupRoundConfirmed)) {
+            openingGroupRoundConfirmed = syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.ENTER)
+        }
+        if (!gateReturn) restoreOpeningAdmission(activity, rule, !rule.groupPerLaunchEnabled || openingGroupRoundConfirmed)
+        if (!restoreRoundExtension(activity, rule) && extensionRound(rule).isBlank()) {
+            syncFreePageExtension(activity)
         }
 
         var launchStatsPersisted = true
@@ -535,6 +862,24 @@ internal class RuntimeLimiter(
             ) return
         }
 
+        if (!parentControlActive && dailyLaunchEntryPending && rule.enabled &&
+            rule.dailyLaunchLimitEnabled && !rule.preOpenGateEnabled && !rule.groupEnabled) {
+            dailyLaunchEntryPending = false
+            val requestId = "$processSessionId:$dailyLaunchEntryGeneration"
+            val launchResult = recordDailyLaunch(activity, rule, requestId)
+            if (!launchResult.first) {
+                val blockedRule = rule.copy(
+                    dailyLaunchLimitReached = true,
+                    dailyLaunchUsed = launchResult.second,
+                )
+                val blockedStatus = thresholdStatus(activity, blockedRule)
+                // Daily-launch exhaustion is a limit, not an overrun: no cooldown (S14).
+                forceExit(activity, blockedRule, blockedStatus, cooldownDurationMillis = 0L)
+                return
+            }
+            rememberOpeningAdmission(rule)
+        }
+
         if (!rule.enabled) {
             stopTimingCallbacks()
             dismissWarning(resetForCurrentLimit = true)
@@ -543,9 +888,18 @@ internal class RuntimeLimiter(
             groupSegmentBaselineDay = ""
             groupSegmentBaselineUsedMs = 0L
         }
+        if (!parentControlActive && rule.preOpenGateEnabled && !foregroundAdmitted) {
+            // Hold the opening before a foreground timer or in-app Activity handoff can admit it.
+            if (!sessionPlanPromptHandled && sessionPlanPromptRunnable == null) {
+                showSessionPlanPrompt(activity, rule, SessionPlanDialogMode.INITIAL)
+            }
+            return
+        }
+        foregroundAdmitted = true
         val startedNow = rule.enabled && foregroundStartedAt == NOT_RUNNING
         if (startedNow) {
             foregroundStartedAt = SystemClock.elapsedRealtime()
+            usageMilestoneStartedAt = foregroundStartedAt
             foregroundDayToken = dayToken()
         }
         val remainingMs = if (rule.enabled) {
@@ -592,6 +946,7 @@ internal class RuntimeLimiter(
             )
         }
         if (!processWasForeground && !resumedDuringHandoff && !parentAuthPending && !parentOverrideAwaitingTargetResume && !skipOpenUsageTipOnResume) {
+            if (!temporaryParentOverrideActive) maybeShowReductionReminder(activity, rule)
             maybeShowOpenUsageTip(activity, rule, if (temporaryParentOverrideActive)
                 temporaryParentOverrideExpiresAtElapsedMillis - SystemClock.elapsedRealtime() else remainingMs)
         }
@@ -603,26 +958,95 @@ internal class RuntimeLimiter(
         if (!exitScheduled) resumeSessionPlan(activity, rule)
     }
 
-    private fun maybeShowOpenUsageTip(activity: Activity, rule: HookRule, remaining: Long?) {
-        if (!rule.enabled || warningBanner != null) return
+    private fun maybeShowReductionReminder(activity: Activity, rule: HookRule) {
+        val p = rule.dailyReductionPlan ?: return
+        if (!rule.dailyEnabled || !rule.enabled || rule.groupId.isNotEmpty() || warningBanner != null ||
+            sessionPlanDialog?.isShowing == true || blockingState != null || exitScheduled || !p.notifyChanges) return
         val claimed = runCatching {
-            activity.contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_CLAIM_OPEN_USAGE_TIP,
-                packageName, null)?.getBoolean(RuleContract.KEY_OK, false) == true
+            val response = runCatching { automaticRuleCall(activity, "claim_daily_reduction_reminder", null) }.getOrNull()
+            if (response != null && !response.getBoolean(RuleContract.KEY_OK, false)) false
+            else LocalDailyReductionStore(activity).use { it.claimReminder(p) }
         }.getOrDefault(false)
         if (!claimed) return
+        val banner = runCatching { TopWarningBanner.attach(activity,
+            WarningBannerKind.USAGE_MILESTONE, hookText(activity, rule, "额度已递减", "Allowance reduced"),
+            com.liuml.apptimelimiter.core.DailyReductionPolicy.reminder(p, isEnglish(activity, rule)),
+            1L, 1L, themeMode = rule.themeMode, themeColor = rule.themeColor) }.getOrNull() ?: return
+        warningBanner = banner
+        mainHandler.postDelayed({ if (warningBanner === banner) dismissBanner(WarningBannerKind.USAGE_MILESTONE) }, 5_000L)
+    }
+
+    private fun maybeShowOpenUsageTip(activity: Activity, rule: HookRule, remaining: Long?) {
+        if (!rule.enabled || warningBanner != null) return
+        if (!com.liuml.apptimelimiter.core.OpenUsageTipPolicy.mayShow(SystemClock.elapsedRealtime(), lastOpenUsageTipAt)) return
         val label = runCatching { activity.packageManager.getApplicationLabel(activity.applicationInfo).toString() }
             .getOrDefault(packageName)
         val message = com.liuml.apptimelimiter.core.OpenUsageTipPolicy.message(label,
             if (rule.systemUsagePending) null else authoritativeDailyTotalMillis(activity, rule, activeSegmentMillisForToday()), remaining,
             temporaryParentOverrideActive, isEnglish(activity, rule))
         if (message.isBlank()) return
+        openUsageTip = OpenUsageTip(message)
+        scheduleOpenUsageTip()
+    }
+
+    private fun scheduleOpenUsageTip() {
+        mainHandler.removeCallbacks(showPendingOpenUsageTip)
+        mainHandler.postDelayed(showPendingOpenUsageTip, com.liuml.apptimelimiter.core.OpenUsageTipPolicy.HOST_SETTLE_MILLIS)
+    }
+
+    private fun showOpenUsageTip(activity: Activity, rule: HookRule, tip: OpenUsageTip) {
+        if (tip.visibleUntil?.let { it <= SystemClock.elapsedRealtime() } == true) {
+            openUsageTip = null
+            return
+        }
+        val started = foregroundStartedAt
+        val day = LocalDate.now()
+        if (tip.visibleUntil == null) {
+            providerBootstrapIo.execute {
+                val claimed = runCatching {
+                    automaticRuleCall(activity, RuleContract.METHOD_CLAIM_OPEN_USAGE_TIP, null)
+                        ?.getBoolean(RuleContract.KEY_OK, false) == true
+                }.getOrDefault(false)
+                mainHandler.post {
+                    if (openUsageTip !== tip) return@post
+                    if (!claimed || started != foregroundStartedAt || day != LocalDate.now() ||
+                        !canShowUsageBanner(activity)) {
+                        openUsageTip = null
+                        return@post
+                    }
+                    val now = SystemClock.elapsedRealtime()
+                    lastOpenUsageTipAt = now
+                    tip.visibleUntil = now + com.liuml.apptimelimiter.core.OpenUsageTipPolicy.DISPLAY_MILLIS
+                    showOpenUsageTip(activity, rule, tip)
+                }
+            }
+            return
+        }
         val banner = runCatching { TopWarningBanner.attach(activity = activity,
             kind = WarningBannerKind.USAGE_MILESTONE,
-            title = hookText(activity, rule, "使用时间", "Usage time"), message = message,
+            title = hookText(activity, rule, "使用时间", "Usage time"), message = tip.message,
             remainingMillis = 1L, maxProgressMillis = 1L, fullScreen = false,
-            themeMode = rule.themeMode, themeColor = rule.themeColor, quote = null) }.getOrNull() ?: return
+            themeMode = rule.themeMode, themeColor = rule.themeColor, quote = null) }.getOrNull()
+        if (banner == null) {
+            openUsageTip = null
+            return
+        }
         warningBanner = banner
-        mainHandler.postDelayed({ if (warningBanner === banner) dismissBanner(WarningBannerKind.USAGE_MILESTONE) }, 3_000L)
+        openUsageBanner = banner
+        awaitBannerVisibility(
+            activity,
+            banner,
+            WarningBannerKind.USAGE_MILESTONE,
+            notVisibleEvent = "OPEN_USAGE_TIP_NOT_VISIBLE",
+            onVisible = {
+                val now = SystemClock.elapsedRealtime()
+                val deadline = tip.visibleUntil ?: return@awaitBannerVisibility
+                diagnostic(activity, event = "OPEN_USAGE_TIP_SHOWN", message = "visible=true")
+                usageMilestoneDismiss = Runnable {
+                    if (warningBanner === banner) dismissBanner(WarningBannerKind.USAGE_MILESTONE)
+                }.also { mainHandler.postDelayed(it, (deadline - now).coerceAtLeast(0L)) }
+            },
+        )
     }
 
     private fun registerActivityDuringPendingExit(activity: Activity) {
@@ -647,8 +1071,22 @@ internal class RuntimeLimiter(
     }
 
     fun onActivityPaused(activity: Activity) {
+        val pausedAt = SystemClock.elapsedRealtime()
+        controlHost.onPaused(activity)
+        unifiedGate?.pause(activity)
+        sessionPlanDialog?.pause(activity)
         if (!resumedActivities.markPaused(activity)) return
-        if (windowRestrictionActivity.get() === activity) detachBlockingOverlay()
+        if (resumedActivities.isEmpty) lastForegroundPauseElapsedMillis = pausedAt
+        if (windowRestrictionActivity.get() === activity) {
+            // Keep the active opportunity through the handoff grace. Finalization closes an
+            // opened choice only if the whole target process actually went to the background.
+            if (!resumedActivities.isEmpty) {
+                detachBlockingOverlay()
+            } else if (extensionActionInFlight) {
+                diagnostic(activity, event = "EXTENSION_SURFACE_RETAINED",
+                    message = "token=${blockingState?.token}; providerRecovery=${extensionBootstrapPoll != null}")
+            }
+        }
         if (!resumedActivities.isEmpty) {
             if (activeActivity.get() === activity) {
                 resumedActivities.anyOrNull()?.let { activeActivity = WeakReference(it) }
@@ -662,6 +1100,7 @@ internal class RuntimeLimiter(
             return
         }
         lastPausedActivity = WeakReference(activity)
+        mainHandler.removeCallbacks(pomodoroDeadline)
         activityHandoffPending = true
         mainHandler.removeCallbacks(activityHandoffFinalize)
         mainHandler.postDelayed(activityHandoffFinalize, ACTIVITY_HANDOFF_GRACE_MS)
@@ -669,6 +1108,24 @@ internal class RuntimeLimiter(
 
     private fun finalizeProcessBackground(activity: Activity) {
         if (!resumedActivities.isEmpty) return
+        unifiedGate?.takeIf { it.active }?.let {
+            if (it.hasSubmittedDecision()) {
+                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "submitted_decision_retained_on_background")
+            } else {
+                it.cancel()
+                unifiedGate = null
+                sessionPlanPromptHandled = false
+            }
+        }
+        if (sessionPlanDialog != null && activeSessionPlanDialogMode == SessionPlanDialogMode.REPLAN) {
+            // Replanning owns the same frozen plan across Home, rotation and manager handoff.
+            // Do not treat time spent choosing as a new launch/rested usage cycle.
+            sessionPlanDialog?.pause(activity)
+            return
+        }
+        if (sessionPlanDialog != null || degradedSessionPlanDialog != null) {
+            cancelSessionPlan(dismissDialog = true, resetPrompt = true)
+        }
         if (parentAuthPending || parentOverrideAwaitingTargetResume) {
             diagnostic(
                 activity,
@@ -693,15 +1150,24 @@ internal class RuntimeLimiter(
         }
         parentUnlockOffered = false
         pauseSessionPlan(activity)
+        val extensionWasOpen = extensionChoiceFlow?.ended == false
+        extensionChoiceFlow?.closeOnDeparture()
+        val endedRound = extensionChoiceFlow?.takeIf { extensionWasOpen && it.ended }?.session
         detachBlockingOverlay()
         val rule = readRule(activity, reloadFallback = true)
+        if (endedRound != null) claimEndedExtensionCooldown(activity, rule, endedRound)
         val segmentMs = if (foregroundStartedAt == NOT_RUNNING) 0L else activeSegmentMillis()
         if (foregroundStartedAt != NOT_RUNNING) {
             commitActiveSegment(activity, rule, leaveGroupSession = true)
         } else if (rule.groupPerLaunchEnabled && sharedGroupSessionId.isNotBlank()) {
             syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.LEAVE)
         }
-        processBackgroundedAtElapsedMillis = SystemClock.elapsedRealtime()
+        processBackgroundedAtElapsedMillis = lastForegroundPauseElapsedMillis.takeIf { it > 0L }
+            ?: SystemClock.elapsedRealtime()
+        savePersonalCycle(activity, rule, persistDepartedAdmission = true)
+        mainHandler.removeCallbacks(showPendingOpenUsageTip)
+        openUsageTip = null
+        if (openUsageBanner != null) dismissBanner(WarningBannerKind.USAGE_MILESTONE)
         activeActivity.clear()
         lastPausedActivity.clear()
         mainHandler.removeCallbacks(deadline)
@@ -712,6 +1178,9 @@ internal class RuntimeLimiter(
         mainHandler.removeCallbacks(groupUsageSync)
         mainHandler.removeCallbacks(usageMilestoneDeadline)
         foregroundDayToken = -1
+        usageMilestoneStartedAt = NOT_RUNNING
+        usageMilestones.clear()
+        dismissBanner(WarningBannerKind.USAGE_MILESTONE)
         dismissWarning(resetForCurrentLimit = false)
         dismissScheduleWarning()
         warningShownForExtensionMs = Long.MIN_VALUE
@@ -746,7 +1215,7 @@ internal class RuntimeLimiter(
             suppressSessionPlanForBlock(activity, blockingState?.reason)
             return
         }
-        if (!rule.sessionPlanningEnabled) {
+        if (!rule.preOpenGateEnabled) {
             cancelSessionPlan(dismissDialog = true, resetPrompt = true)
             return
         }
@@ -773,25 +1242,18 @@ internal class RuntimeLimiter(
             scheduleSessionPlan(activity, rule)
             return
         }
-        if (
-            !sessionPlanPromptHandled &&
-            rule.systemUsagePending &&
-            (rule.dailyEnabled || rule.groupDailyEnabled)
-        ) {
-            if (!sessionPlanWaitingForUsage) {
-                sessionPlanWaitingForUsage = true
-                diagnostic(
-                    activity,
-                    event = "SESSION_PLAN_WAITING_USAGE",
-                    message = "等待系统用量快照完成后再判断是否可制定计划",
-                )
-            }
-            return
+        // The pre-open gate is the single entry point.  A pending UsageStats
+        // refresh may hide an unreliable balance, but it must never suppress
+        // the gate itself or leave the target app without its decision page.
+        if (rule.systemUsagePending && !sessionPlanWaitingForUsage) {
+            sessionPlanWaitingForUsage = true
+            diagnostic(
+                activity,
+                event = "SESSION_PLAN_USAGE_PENDING_AT_GATE",
+                message = "统计快照仍在刷新；先显示统一打开前决策页，余额稍后补齐",
+            )
         }
         sessionPlanWaitingForUsage = false
-        if (SessionPlanPromptPolicy.shouldShowInitialPrompt(sessionPlanPromptHandled)) {
-            scheduleInitialSessionPlanPrompt(activity)
-        }
     }
 
     /**
@@ -830,7 +1292,21 @@ internal class RuntimeLimiter(
     }
 
     private fun transferSessionPlanUiForActivityHandoff(from: Activity, to: Activity) {
-        interruptSessionPlanDialog(
+        if (openUsageBanner != null) {
+            val tip = openUsageTip
+            dismissBanner(WarningBannerKind.USAGE_MILESTONE)
+            openUsageTip = tip
+        }
+        warningBanner?.let { banner ->
+            diagnostic(
+                to,
+                level = "DEBUG",
+                event = "BANNER_HANDOFF_BEGIN",
+                message = "kind=${banner.kind}；from=${from.javaClass.name}；to=${to.javaClass.name}；snapshot=${banner.visibilitySnapshot().describe()}",
+            )
+        }
+        if (sessionPlanDialog != null) sessionPlanDialog?.pause(from)
+        else interruptSessionPlanDialog(
             activity = to,
             reason = "activity_handoff:${from.javaClass.name}->${to.javaClass.name}",
         )
@@ -860,6 +1336,7 @@ internal class RuntimeLimiter(
     private fun interruptSessionPlanDialog(activity: Activity, reason: String) {
         val interruptedMode = activeSessionPlanDialogMode ?: return
         val promptId = activeSessionPlanPromptId.orEmpty()
+        if (interruptedMode == SessionPlanDialogMode.REPLAN) replanDraftMillis = sessionPlanDialog?.draftMillis()
         sessionPlanDialog?.dismiss()
         sessionPlanDialog = null
         activeSessionPlanDialogMode = null
@@ -879,6 +1356,7 @@ internal class RuntimeLimiter(
 
     private fun pauseSessionPlan(activity: Activity) {
         cancelPendingSessionPlanPrompt()
+        sessionPlanDialog?.let { it.pause(activity); return }
         interruptSessionPlanDialog(activity, reason = "process_background")
         if (sessionPlanRemainingMs == NOT_RUNNING || sessionPlanForegroundStartedAt == NOT_RUNNING) {
             return
@@ -900,9 +1378,10 @@ internal class RuntimeLimiter(
         rule: HookRule,
         mode: SessionPlanDialogMode,
         allowHandledInitialRetry: Boolean = false,
+        replanFeedback: String? = null,
     ) {
         if (!guardXposedUiMode(activity, rule, "session_plan_prompt")) return
-        if (exitScheduled || blockingState != null || sessionPlanDialog?.isShowing == true) return
+        if (exitScheduled || blockingState != null || sessionPlanDialog?.isShowing == true || unifiedGate?.active == true) return
         if (
             activity !== activeActivity.get() ||
             !resumedActivities.contains(activity) ||
@@ -913,11 +1392,343 @@ internal class RuntimeLimiter(
             return
         }
         if (mode == SessionPlanDialogMode.INITIAL) {
-            if (sessionPlanPromptHandled && !allowHandledInitialRetry) return
+            if (foregroundAdmitted || (sessionPlanPromptHandled && !allowHandledInitialRetry)) return
         }
         val promptId = "$processSessionId:${++sessionPlanPromptSequence}:$mode"
         activeSessionPlanDialogMode = mode
         activeSessionPlanPromptId = promptId
+        val gateWaitSeconds = PreOpenDecisionGatePolicy.waitSeconds(
+            PreOpenDecisionGatePolicy.Config(
+                sessionPlanningEnabled = rule.sessionPlanningEnabled,
+                preOpenWaitEnabled = rule.preOpenWaitEnabled,
+                preOpenWaitSeconds = rule.preOpenWaitSeconds,
+                escalationEnabled = rule.preOpenWaitEscalationEnabled,
+                stepSeconds = rule.preOpenWaitStepSeconds,
+                maxWaitSeconds = rule.preOpenWaitMaxSeconds,
+                allowSkip = rule.preOpenSkipAllowed,
+            ),
+            // Only the provider escalates the wait; a local copy would be a shadow policy that
+            // grows every time the user reopens the app even if the provider disagrees.
+            priorOpenCount = 0L,
+        )
+        val gateQuota = thresholdStatus(activity, rule)
+        if (mode == SessionPlanDialogMode.INITIAL) {
+            val mediaResult = runCatching { mediaPauseController.pauseForPreOpenGate() }.getOrNull()
+            diagnostic(
+                activity,
+                event = "PRE_OPEN_GATE_MEDIA_PAUSED",
+                message = mediaResult?.let {
+                    "tracked=${it.trackedPlayers};paused=${it.pausedPlayers};webViews=${it.webViewsSignaled}"
+                } ?: "pause_failed",
+            )
+        }
+        val gateUsageLines = controlUsageLines(activity, rule)
+        if (mode == SessionPlanDialogMode.INITIAL) {
+            diagnostic(activity, event = "PRE_OPEN_WAIT_SOURCE",
+                message = "source=local;waitedMs=${gateWaitSeconds * 1_000L};promptId=$promptId")
+        }
+        if (mode == SessionPlanDialogMode.INITIAL) {
+            freezeForegroundForOverlay(activity, rule)
+            if (!requiresPreOpenAuthority(activity, rule, trace = true)) {
+                sessionPlanPromptHandled = true
+                sessionPlanPromptAttempts = 0
+                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "presentation=local_plan")
+                if (!showLocalSessionPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, gateUsageLines,
+                        degradedReason = null)) failClosedSessionPlanPrompt(activity, rule)
+                return
+            }
+            val identity = com.liuml.apptimelimiter.core.ControlSessionIdentity(packageName, "$processSessionId:gate:$sessionPlanPromptSequence",
+                rule.version, rule.groupId, rule.groupVersion, rule.protectionModeGeneration)
+            lateinit var gate: TargetPreOpenController
+            fun callbackIsCurrent(current: Activity) =
+                unifiedGate === gate && current === currentResumedActivity() && !exitScheduled && !foregroundAdmitted
+            fun abandonStaleCallback() {
+                if (unifiedGate !== gate || exitScheduled || foregroundAdmitted) return
+                unifiedGate = null
+                sessionPlanPromptHandled = false
+                currentResumedActivity()?.let { processResumedActivity(it, true, it, false) }
+            }
+            gate = TargetPreOpenController(activity, identity,
+                com.liuml.apptimelimiter.core.ControlPresentation.EMBEDDED_FIRST,
+                rule.themeMode, rule.themeColor, isEnglish(activity, rule), gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold },
+                legacy = { current -> launchPreOpenDecisionActivity(current, rule, mode, promptId, gateWaitSeconds,
+                    gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold }, gateUsageLines) },
+                onComplete = complete@{ current, result ->
+                    if (!callbackIsCurrent(current)) {
+                        abandonStaleCallback()
+                        return@complete
+                    }
+                    unifiedGate = null
+                    val latest = readRule(current, true)
+                    if (!latest.enabled || latest.protectionMode != ProtectionMode.XPOSED ||
+                        latest.version != identity.ruleVersion || latest.groupId != identity.groupId || latest.groupVersion != identity.groupVersion ||
+                        latest.protectionModeGeneration != identity.modeGeneration) {
+                        sessionPlanPromptHandled = false
+                        processResumedActivity(current, true, current, false)
+                    } else {
+                        sessionPlanPromptHandled = true
+                        sessionPlanPromptAttempts = 0
+                        rememberDailyLaunchAdmission(latest,
+                            result.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN)?.let { "$it-launch" })
+                        if (result.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION) == "CONFIRM") {
+                            if (!requestSessionPlan(current, result.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS),
+                                    authorityConfirmed = true, expectedRule = latest)) return@complete
+                        } else {
+                            if (enforceBlockingConditions(current, latest, openedDuringBlockedTime = true,
+                                    launchStatsPersisted = true)) return@complete
+                            resumeAfterInitialGateSkip(current, latest)
+                        }
+                        resumePreOpenGateMediaIfAllowed(current, latest, SessionPlanDialogMode.INITIAL)
+                    }
+                }, onExit = exit@{ current ->
+                    if (!callbackIsCurrent(current)) {
+                        abandonStaleCallback()
+                        return@exit
+                    }
+                    unifiedGate = null
+                    sessionPlanPromptHandled = false
+                    leaveTargetByUser(current, "pre_open_control_exit")
+                }, trace = { message ->
+                    // Gate timing must not depend on a diagnostics IPC to the unavailable Provider.
+                    if (diagnosticsEnabled) logger.log("AppTimeLimiter: PRE_OPEN_CONTROL package=$packageName process=$processName $message")
+                },
+                providerKnownUnavailable = rule.source != "provider",
+                recoverInBackground = { current, done ->
+                    requestProviderAccessRecovery(current, force = true) { recovered, _ -> done(recovered) }
+                },
+                recheckAuthority = recheck@{ current ->
+                    if (!callbackIsCurrent(current)) return@recheck false
+                    val latest = readRule(current, reloadFallback = true, requireProvider = true)
+                    if (latest.source != "provider") return@recheck false
+                    if (!latest.enabled || latest.protectionMode != ProtectionMode.XPOSED ||
+                        !gate.matches(latest.version, latest.groupId, latest.groupVersion, latest.protectionModeGeneration)
+                    ) {
+                        gate.cancel()
+                        abandonStaleCallback()
+                        return@recheck false
+                    }
+                    if (enforceBlockingConditions(current, latest, openedDuringBlockedTime = true, launchStatsPersisted = true)) {
+                        gate.cancel()
+                        if (unifiedGate === gate) unifiedGate = null
+                        return@recheck false
+                    }
+                    true
+                },
+                onVisibility = ::reportControlSurface)
+            unifiedGate = gate
+            sessionPlanPromptHandled = true
+            activeSessionPlanDialogMode = null
+            activeSessionPlanPromptId = null
+            gate.start()
+            return
+        }
+        showLocalSessionPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, gateUsageLines,
+            degradedReason = null, replanFeedback = replanFeedback)
+    }
+
+    private fun requiresPreOpenAuthority(activity: Activity, rule: HookRule, trace: Boolean = false): Boolean {
+        val provider = rule.source == "provider"
+        val currentLocalRule = rule.source in setOf("xsharedpreferences", "local_cache") &&
+            !rule.isDegradedSnapshot() && rule.version > 0L && readXSharedRule()?.let { mirror ->
+                mirror.enabled && !mirror.isDegradedSnapshot() && mirror.sameReplanRule(rule) &&
+                    mirror.protectionMode == rule.protectionMode
+            } == true
+        val canReadDailyUsage = !rule.dailyEnabled ||
+            (provider && !rule.systemUsagePending && rule.systemTodayUsedMillis >= 0L) ||
+            mirrorUsage(activity, packageName, System.currentTimeMillis()).state == MirrorUsagePolicy.STATE_FRESH
+        val dynamicWait = rule.preOpenWaitEnabled && rule.preOpenWaitEscalationEnabled
+        val required = com.liuml.apptimelimiter.core.LocalPreOpenAuthorityPolicy.requiresAuthority(
+            currentRuleEvidence = provider || currentLocalRule,
+            dailyLaunchLimit = rule.dailyLaunchLimitEnabled,
+            grouped = rule.groupEnabled,
+            dynamicWait = dynamicWait,
+            dailyQuota = rule.dailyEnabled,
+            freshDailyUsage = canReadDailyUsage,
+        )
+        if (trace && diagnosticsEnabled) {
+            val reasons = buildList {
+                if (!provider && !currentLocalRule) add("rule_evidence")
+                if (rule.dailyLaunchLimitEnabled) add("daily_launch")
+                if (rule.groupEnabled) add("group")
+                if (dynamicWait) add("dynamic_wait")
+                if (rule.dailyEnabled && !canReadDailyUsage) add("daily_usage")
+            }
+            logger.log("AppTimeLimiter: PRE_OPEN_AUTHORITY_DECISION package=$packageName source=${rule.source}; " +
+                "version=${rule.version}; generation=${rule.rulesetGeneration}; localEvidence=$currentLocalRule; " +
+                "daily=${rule.dailyEnabled}; dailyUsage=$canReadDailyUsage; required=$required; reasons=${reasons.joinToString(",")}")
+        }
+        return required
+    }
+
+    /**
+     * Provider could not issue a ticket: hand off to the local dialog instead of exiting.
+     *
+     * @return true when the fallback panel was rendered. A false result is the only situation in
+     * which the pre-open prompt may be reported as skipped, because the user then saw nothing.
+     */
+    private fun degradeToLocalDialog(
+        activity: Activity,
+        rule: HookRule,
+        mode: SessionPlanDialogMode,
+        gateWaitSeconds: Long,
+        promptId: String,
+        gateUsageLines: List<String>,
+        reason: String,
+    ): Boolean {
+        if (mode == SessionPlanDialogMode.INITIAL &&
+            (requiresPreOpenAuthority(activity, rule) || !rule.enabled || rule.protectionMode != ProtectionMode.XPOSED)
+        ) {
+            diagnostic(activity, level = "WARN", event = "PRE_OPEN_LOCAL_AUTHORITY_REQUIRED",
+                message = "source=${rule.source}; reason=$reason")
+            return false
+        }
+        unifiedGate = null
+        sessionPlanPromptHandled = true
+        sessionPlanPromptAttempts = 0
+        activeSessionPlanDialogMode = mode
+        activeSessionPlanPromptId = promptId
+        return runCatching {
+            showLocalSessionPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, gateUsageLines, degradedReason = reason)
+        }.getOrElse { failure ->
+            lastSessionPlanDialogFailure = failure.javaClass.simpleName + ":" + failure.message?.take(160)
+            false
+        }
+    }
+
+    /**
+     * Bridge-free plan prompt used when the provider is unreachable.
+     *
+     * Deliberately avoids LocalPlanBridge, module resources, package lookup and binder calls: the
+     * degraded path runs exactly when none of those are available. Launch counting stays
+     * "unknown" (A-13 semantics: neither charged nor treated as exhausted).
+     */
+    private fun showDegradedPlanDialog(
+        activity: Activity,
+        rule: HookRule,
+        mode: SessionPlanDialogMode,
+        gateWaitSeconds: Long,
+        promptId: String,
+        feedback: String? = null,
+    ): Boolean {
+        val english = isEnglish(activity, rule)
+        diagnostic(activity, event = "PRE_OPEN_WAIT_SOURCE",
+            message = "source=local;waitedMs=${gateWaitSeconds * 1_000L};promptId=$promptId;presentation=degraded_local_dialog")
+        diagnostic(activity, level = "WARN", event = "DEGRADED_LAUNCH_COUNT_UNKNOWN",
+            message = "promptId=$promptId;mode=$mode;source=xsharedpreferences;daily_launch_count=unknown")
+        val mirror = mirrorUsage(activity, packageName, System.currentTimeMillis())
+        diagnostic(activity, event = "USAGE_FROM_MIRROR",
+            message = "state=${mirror.state};age_ms=${mirror.ageMillis};day=${mirror.day};usedMs=${mirror.usedMillis};target=$packageName")
+        freezeForegroundForOverlay(activity, rule)
+        val shownCap = currentPlanCap(activity, rule)
+        val dialog = DegradedSessionPlanDialog.show(
+            activity = activity,
+            colors = com.liuml.apptimelimiter.ui.TargetUiPalette.resolve(activity, rule.themeMode, rule.themeColor),
+            english = english,
+            maxAllowedMillis = shownCap.millis,
+            usageState = mirror.state,
+            usedMillis = mirror.usedMillis,
+            dailyLimitMillis = rule.dailyLimitMillis.takeIf { rule.dailyEnabled && !rule.groupEnabled },
+            waitSeconds = if (mode == SessionPlanDialogMode.INITIAL) gateWaitSeconds else 0L,
+            planningEnabled = rule.sessionPlanningEnabled,
+            allowSkip = rule.preOpenSkipAllowed || !rule.sessionPlanningEnabled,
+            feedback = feedback,
+            onStart = { durationMillis ->
+                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
+                if (host != null) {
+                    degradedSessionPlanDialog = null
+                    activeSessionPlanDialogMode = null
+                    activeSessionPlanPromptId = null
+                    restoreReplanWarningOnResume = false
+                    replanDraftMillis = null
+                    if (!requestSessionPlan(host, durationMillis, authorityConfirmed = durationMillis in 1L..59_999L,
+                            localPresentation = "degraded_local_dialog", shownCap = shownCap, expectedRule = rule)) return@show
+                    resumePermanentQuotaEnforcement(host)
+                    resumePreOpenGateMediaIfAllowed(host, rule, mode)
+                    if (mode == SessionPlanDialogMode.INITIAL) {
+                        completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
+                    }
+                    diagnostic(host, event = "PRE_OPEN_GATE_CONFIRMED",
+                        message = "promptId=$promptId;durationMs=$sessionPlanRemainingMs;presentation=degraded_local_dialog")
+                }
+            },
+            onWithoutPlan = {
+                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
+                if (host != null) {
+                    degradedSessionPlanDialog = null
+                    activeSessionPlanDialogMode = null
+                    activeSessionPlanPromptId = null
+                    restoreReplanWarningOnResume = false
+                    val latest = validateInitialSkip(host, rule) ?: return@show
+                    if (latest.dailyLaunchLimitEnabled || latest.groupEnabled) {
+                        failClosedSessionPlanPrompt(host, latest)
+                        return@show
+                    }
+                    resumeAfterInitialGateSkip(host, latest)
+                    resumePreOpenGateMediaIfAllowed(host, rule, mode)
+                    if (mode == SessionPlanDialogMode.INITIAL) {
+                        completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
+                    }
+                    diagnostic(host, event = "PRE_OPEN_GATE_SKIPPED",
+                        message = "promptId=$promptId;reason=user_declined;presentation=degraded_local_dialog")
+                }
+            },
+            onExit = {
+                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
+                if (host != null) {
+                    degradedSessionPlanDialog = null
+                    activeSessionPlanDialogMode = null
+                    activeSessionPlanPromptId = null
+                    restoreReplanWarningOnResume = false
+                    cancelSessionPlan(dismissDialog = false)
+                    leaveTargetByUser(host, "session_plan_dialog")
+                    diagnostic(host, event = "PRE_OPEN_GATE_CANCELLED", message = "promptId=$promptId")
+                }
+            },
+        )
+        degradedSessionPlanDialog = dialog
+        degradedSessionPlanHost = WeakReference(activity)
+        if (dialog != null) {
+            sessionPlanPromptHandled = true
+            sessionPlanPromptAttempts = 0
+            diagnostic(activity, event = "SESSION_PLAN_PROMPT",
+                message = "mode=$mode；promptId=$promptId；pid=${Process.myPid()}；process=$processName；host=${activity.javaClass.name}；presentation=degraded_local_dialog")
+            diagnostic(activity, event = "PRE_OPEN_GATE_SHOWN",
+                message = "promptId=$promptId;mode=$mode;waitSeconds=$gateWaitSeconds;planning=${rule.sessionPlanningEnabled};presentation=degraded_local_dialog")
+        } else {
+            activeSessionPlanDialogMode = null
+            activeSessionPlanPromptId = null
+            lastSessionPlanDialogFailure = lastSessionPlanDialogFailure.ifBlank { "dialog_returned_null" }
+            diagnostic(activity, level = "ERROR", event = "SESSION_PLAN_PROMPT_FAILED",
+                message = "无法显示计划弹窗；mode=$mode；promptId=$promptId；presentation=degraded_local_dialog；cause=${lastSessionPlanDialogFailure}")
+        }
+        return dialog != null
+    }
+
+    /** Renders the local plan dialog when the provider cannot issue a gate ticket. */
+    private fun showLocalSessionPlanDialog(
+        activity: Activity,
+        rule: HookRule,
+        mode: SessionPlanDialogMode,
+        gateWaitSeconds: Long,
+        promptId: String,
+        gateUsageLines: List<String>,
+        degradedReason: String?,
+        replanFeedback: String? = null,
+    ): Boolean {
+        lastSessionPlanDialogFailure = ""
+        if (degradedReason != null) {
+            // The gate ticket could not be issued: render the local dialog instead of closing the
+            // target app. The provider therefore records no launch, so the count stays unknown.
+            diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_DEGRADED",
+                message = "promptId=$promptId;reason=$degradedReason;presentation=local_dialog_degraded;daily_launch_count=unknown")
+        }
+        if (degradedReason != null) {
+            // No provider, no bridge: the degraded prompt must not depend on any cross-process API.
+            return showDegradedPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, replanFeedback)
+        }
+        freezeForegroundForOverlay(activity, rule)
+        val replanCap = if (mode == SessionPlanDialogMode.REPLAN) currentPlanCap(activity, rule) else null
+        val shownCap = replanCap ?: currentPlanCap(activity, rule)
         sessionPlanDialog = SessionPlanDialog.show(
             activity = activity,
             mode = mode,
@@ -932,36 +1743,123 @@ internal class RuntimeLimiter(
                 seed = "hook-plan:$packageName:${Process.myPid()}:$mode:$activityGeneration",
             ),
             includeDebugChoice = BuildConfig.DEBUG,
-            maxAllowedMillis = earliestPermanentRemainingMillis(activity, rule),
+            maxAllowedMillis = shownCap.millis,
+            feedback = replanFeedback,
+            waitSeconds = if (mode == SessionPlanDialogMode.INITIAL) gateWaitSeconds else 0L,
+            allowSkip = mode == SessionPlanDialogMode.REPLAN || rule.preOpenSkipAllowed || !rule.sessionPlanningEnabled,
+            planningEnabled = rule.sessionPlanningEnabled,
+            usageLines = gateUsageLines,
+            preferEmbedded = rule.controlPresentation == com.liuml.apptimelimiter.core.ControlPresentation.EMBEDDED_FIRST,
+            draftMillis = replanDraftMillis,
+            onVisibility = ::reportControlSurface,
+            trace = { message ->
+                if (message.startsWith("session_plan_show_failed=")) {
+                    lastSessionPlanDialogFailure = message.substringAfter('=')
+                }
+                diagnostic(activity, event = "LOCAL_PLAN_CONTROL", message = message)
+            },
+            onPresentationClosed = {
+                mainHandler.post {
+                    if (activeSessionPlanPromptId != promptId) return@post
+                    sessionPlanDialog?.draftMillis()?.takeIf { it > 0L }?.let { replanDraftMillis = it }
+                    sessionPlanDialog = null
+                    activeSessionPlanDialogMode = null
+                    activeSessionPlanPromptId = null
+                    if (mode == SessionPlanDialogMode.INITIAL && !foregroundAdmitted) {
+                        sessionPlanPromptHandled = false
+                    }
+                    restoreReplanWarningOnResume =
+                        mode == SessionPlanDialogMode.REPLAN && sessionPlanRemainingMs != NOT_RUNNING
+                    diagnostic(
+                        activity,
+                        event = "SESSION_PLAN_PRESENTATION_CLOSED",
+                        message = "promptId=$promptId;mode=$mode;remaining=${sessionPlanRemainingMillis()};draftMs=${replanDraftMillis ?: 0L}",
+                    )
+                    currentResumedActivity()?.let {
+                        processResumedActivity(it, true, it, false)
+                    }
+                }
+            },
+            isCurrent = {
+                val latest = lastLoadedRule
+                activeSessionPlanPromptId == promptId && !exitScheduled &&
+                    latest != null && latest.protectionModeGeneration == rule.protectionModeGeneration &&
+                    latest.protectionMode == ProtectionMode.XPOSED &&
+                    latest.enabled && latest.sameReplanRule(rule) &&
+                    (mode != SessionPlanDialogMode.REPLAN || sessionPlanRemainingMs != NOT_RUNNING)
+            },
             onStart = { durationMillis ->
+                val activity = currentResumedActivity() ?: return@show
+                if (activeSessionPlanPromptId != promptId) return@show
+                if (replanCap != null) {
+                    finishReplanAction(activity, durationMillis, replanCap, rule)
+                    return@show
+                }
                 sessionPlanDialog = null
                 activeSessionPlanDialogMode = null
                 activeSessionPlanPromptId = null
                 restoreReplanWarningOnResume = false
-                requestSessionPlan(activity, durationMillis, mode)
+                replanDraftMillis = null
+                if (!requestSessionPlan(activity, durationMillis, authorityConfirmed = durationMillis in 1L..59_999L,
+                        localPresentation = "local_dialog", launchRequestId = promptId,
+                        shownCap = shownCap, expectedRule = rule)) return@show
+                resumePermanentQuotaEnforcement(activity)
+                resumePreOpenGateMediaIfAllowed(activity, rule, mode)
+                if (mode == SessionPlanDialogMode.INITIAL) {
+                    completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
+                }
+                diagnostic(activity, event = "PRE_OPEN_GATE_CONFIRMED", message = "promptId=$promptId;durationMs=$sessionPlanRemainingMs")
             },
             onWithoutPlan = {
+                val activity = currentResumedActivity() ?: return@show
+                if (activeSessionPlanPromptId != promptId) return@show
+                if (replanCap != null) {
+                    finishReplanAction(activity, null, replanCap, rule)
+                    return@show
+                }
+                val latest = validateInitialSkip(activity, rule) ?: return@show
+                if (latest.dailyLaunchLimitEnabled && !latest.groupEnabled && !hasDailyLaunchAdmission(latest)) {
+                    val counted = recordDailyLaunch(activity, latest, promptId)
+                    if (!counted.first) {
+                        sessionPlanDialog = null
+                        activeSessionPlanDialogMode = null
+                        activeSessionPlanPromptId = null
+                        val blockedRule = latest.copy(dailyLaunchLimitReached = true, dailyLaunchUsed = counted.second)
+                        forceExit(activity, blockedRule, thresholdStatus(activity, blockedRule), cooldownDurationMillis = 0L)
+                        return@show
+                    }
+                }
                 sessionPlanDialog = null
                 activeSessionPlanDialogMode = null
                 activeSessionPlanPromptId = null
                 restoreReplanWarningOnResume = false
-                cancelSessionPlan(dismissDialog = false)
-                resumePermanentQuotaEnforcement(activity)
+                resumeAfterInitialGateSkip(activity, latest)
+                resumePreOpenGateMediaIfAllowed(activity, rule, mode)
+                if (mode == SessionPlanDialogMode.INITIAL) {
+                    completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
+                }
                 diagnostic(
                     activity,
                     event = "SESSION_PLAN_SKIPPED",
                     message = if (mode == SessionPlanDialogMode.REPLAN) "用户取消本次计划" else "用户选择本次不计划",
                 )
+                diagnostic(activity, event = "PRE_OPEN_GATE_SKIPPED", message = "promptId=$promptId;reason=user_declined")
             },
             onExit = {
+                val activity = currentResumedActivity() ?: return@show
+                if (activeSessionPlanPromptId != promptId) return@show
                 sessionPlanDialog = null
                 activeSessionPlanDialogMode = null
                 activeSessionPlanPromptId = null
                 restoreReplanWarningOnResume = false
                 cancelSessionPlan(dismissDialog = false)
                 leaveTargetByUser(activity, "session_plan_dialog")
+                diagnostic(activity, event = "PRE_OPEN_GATE_CANCELLED", message = "promptId=$promptId")
             },
         )
+        if (sessionPlanDialog == null && lastSessionPlanDialogFailure.isBlank()) {
+            lastSessionPlanDialogFailure = "dialog_returned_null"
+        }
         if (sessionPlanDialog != null) {
             if (mode == SessionPlanDialogMode.REPLAN) {
                 restoreReplanWarningOnResume = false
@@ -975,13 +1873,21 @@ internal class RuntimeLimiter(
                 event = "SESSION_PLAN_PROMPT",
                 message = "mode=$mode；promptId=$promptId；pid=${Process.myPid()}；process=$processName；host=${activity.javaClass.name}；presentation=1",
             )
+            diagnostic(
+                activity,
+                event = "PRE_OPEN_GATE_SHOWN",
+                message = "promptId=$promptId;mode=$mode;waitSeconds=$gateWaitSeconds;planning=${rule.sessionPlanningEnabled}",
+            )
         } else {
             activeSessionPlanDialogMode = null
             activeSessionPlanPromptId = null
             if (mode == SessionPlanDialogMode.REPLAN && sessionPlanRemainingMs != NOT_RUNNING) {
                 restoreReplanWarningOnResume = false
                 sessionPlanWarningShown = false
+                foregroundStartedAt = SystemClock.elapsedRealtime()
+                foregroundDayToken = dayToken()
                 sessionPlanForegroundStartedAt = SystemClock.elapsedRealtime()
+                resumePermanentQuotaEnforcement(activity)
                 scheduleSessionPlan(activity, rule)
             }
             if (mode == SessionPlanDialogMode.INITIAL) {
@@ -992,7 +1898,7 @@ internal class RuntimeLimiter(
                 activity,
                 level = "ERROR",
                 event = "SESSION_PLAN_PROMPT_FAILED",
-                message = "无法显示计划弹窗；mode=$mode；promptId=$promptId；pid=${Process.myPid()}；process=$processName；host=${activity.javaClass.name}；attempt=$sessionPlanPromptAttempts/${SessionPlanPolicy.MAX_PROMPT_ATTEMPTS}",
+                message = "无法显示计划弹窗；mode=$mode；promptId=$promptId；pid=${Process.myPid()}；process=$processName；host=${activity.javaClass.name}；attempt=$sessionPlanPromptAttempts/${SessionPlanPolicy.MAX_PROMPT_ATTEMPTS}；cause=${lastSessionPlanDialogFailure.ifBlank { "unknown" }}",
             )
             if (mode == SessionPlanDialogMode.INITIAL) {
                 if (SessionPlanPolicy.shouldRetryPrompt(sessionPlanPromptAttempts)) {
@@ -1010,21 +1916,215 @@ internal class RuntimeLimiter(
                 }
             }
         }
+        return sessionPlanDialog != null
+    }
+
+    private fun launchPreOpenDecisionActivity(
+        activity: Activity,
+        rule: HookRule,
+        mode: SessionPlanDialogMode,
+        promptId: String,
+        waitSeconds: Long,
+        maxPlanMillis: Long?,
+        gateUsageLines: List<String>,
+    ): Boolean {
+        val token = java.util.UUID.randomUUID().toString()
+        val extras = Bundle().apply {
+            putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
+            putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, processSessionId)
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS, waitSeconds.coerceIn(0L, 300L))
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, maxPlanMillis ?: -1L)
+        }
+        val issue = runCatching {
+            activity.contentResolver.call(
+                RuleContract.CONTENT_URI,
+                RuleContract.METHOD_CREATE_PRE_OPEN_GATE,
+                packageName,
+                extras,
+            )
+        }
+        val issued = issue.getOrNull()
+        if (issued?.getBoolean(RuleContract.KEY_OK) != true) {
+            val latest = readRule(activity, reloadFallback = true)
+            if (latest.dailyLaunchLimitEnabled && latest.dailyLaunchUsed >= latest.dailyLaunchLimit) {
+                val blocked = latest.copy(dailyLaunchLimitReached = true)
+                forceExit(activity, blocked, thresholdStatus(activity, blocked))
+            }
+            // A ticket we could not obtain is a broken channel, never a declined prompt: the
+            // target keeps running and the fallback panel is rendered from cached rules. Only a
+            // fallback that also fails leaves the user without a page.
+            if (exitScheduled) return true
+            if (issued != null && issued.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 0) >= 2) {
+                diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_DENIED",
+                    message = "code=${issued.getString(RuleContract.KEY_GATE_RESULT_CODE).orEmpty()}")
+                failClosedSessionPlanPrompt(activity, latest)
+                return true
+            }
+            val failureKind = if (issue.exceptionOrNull() != null) {
+                com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.Failure.PROVIDER_UNREACHABLE
+            } else {
+                com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.Failure.TICKET_REJECTED
+            }
+            val failure = com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.decideAfterFailure(failureKind)
+            val error = issue.exceptionOrNull()?.let { "${it.javaClass.simpleName}:${it.message?.take(120)}" }.orEmpty()
+            val degraded = failure.degrade && degradeToLocalDialog(
+                activity, latest, mode, waitSeconds, promptId, gateUsageLines, failure.reason,
+            )
+            if (degraded) return true
+            // No prompt is not the same as no enforcement: the plan step may be skipped, the
+            // quota/schedule/launch limits may not. Hand control back to the normal checks so a
+            // broken provider cannot turn into a free pass.
+            val enforced = runCatching {
+                enforceBlockingConditions(activity, latest, openedDuringBlockedTime = true, launchStatsPersisted = true)
+            }.getOrElse { failureError ->
+                diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_SKIPPED",
+                    message = "promptId=$promptId;reason=degrade_failed;enforcement=error;" +
+                        "cause=${failure.reason};error=${failureError.javaClass.simpleName}")
+                false
+            }
+            diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_SKIPPED",
+                message = "promptId=$promptId;reason=degrade_failed;presentation=none;" +
+                    "enforcement=${if (enforced) "continued" else "none"};cause=${failure.reason};error=$error")
+            return true
+        }
+        val exitBridge = runCatching {
+            com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(
+                activity, ModuleUid.resolve(activity),
+            ) {
+                !activity.isFinishing && !activity.isDestroyed
+            }
+        }.getOrNull() ?: run {
+            runCatching {
+                activity.contentResolver.call(
+                    RuleContract.CONTENT_URI,
+                    RuleContract.METHOD_CANCEL_PRE_OPEN_GATE,
+                    null,
+                    Bundle().apply { putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token) },
+                )
+            }
+            diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_CANCELLED",
+                message = "promptId=$promptId;reason=exit_bridge_unavailable")
+            return false
+        }
+        val bridge = Bundle().apply {
+            putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, exitBridge)
+            putString(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.MODE, exitBridge.windowMode.name)
+            putInt(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.TASK_ID, exitBridge.boundTaskId)
+        }
+        return runCatching {
+            activePreOpenGateToken = token
+            preOpenGateHandoffActive = true
+            activity.startActivity(PreOpenDecisionActivity.createIntent(activity, token, bridge))
+            diagnostic(activity, event = "PRE_OPEN_GATE_ACTIVITY_STARTED",
+                message = "promptId=$promptId;waitSeconds=$waitSeconds;session=${processSessionId.take(48)}")
+            true
+        }.getOrElse { error ->
+            activePreOpenGateToken = null
+            preOpenGateHandoffActive = false
+            runCatching {
+                activity.contentResolver.call(RuleContract.CONTENT_URI,
+                    RuleContract.METHOD_CANCEL_PRE_OPEN_GATE, null, Bundle().apply {
+                        putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
+                    })
+            }
+            diagnostic(activity, level = "ERROR", event = "PRE_OPEN_GATE_ACTIVITY_START_FAILED",
+                message = "exception=${error.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /** Consumes a completed Activity decision only when the original target resumes. */
+    private fun completePreOpenGateOnResume(activity: Activity, rule: HookRule): Boolean {
+        val token = activePreOpenGateToken ?: return false
+        preOpenGateHandoffActive = false
+        processBackgroundedAtElapsedMillis = NOT_RUNNING
+        val result = runCatching {
+            activity.contentResolver.call(
+                RuleContract.CONTENT_URI,
+                RuleContract.METHOD_CONSUME_PRE_OPEN_GATE,
+                packageName,
+                Bundle().apply { putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token) },
+            )
+        }.getOrNull()
+        activePreOpenGateToken = null
+        val valid = result?.getBoolean(RuleContract.KEY_OK) == true &&
+            result.getString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID) == processSessionId &&
+            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_RULE_VERSION) == rule.version &&
+            result.getString(RuleContract.KEY_PRE_OPEN_GATE_GROUP_ID).orEmpty() == rule.groupId &&
+            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_GROUP_VERSION) == rule.groupVersion &&
+            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_MODE_GENERATION) == rule.protectionModeGeneration
+        if (!valid) {
+            sessionPlanPromptHandled = false
+            diagnostic(activity, level = "ERROR", event = "PRE_OPEN_GATE_RESULT_INVALID",
+                message = "session_or_version_mismatch")
+            failClosedSessionPlanPrompt(activity, rule)
+            return true
+        }
+        val action = result?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION)
+        if (action == "CONFIRM" || action == "SKIP") {
+            // Gate completion already committed the launch. The resume only restores this entry.
+            rememberDailyLaunchAdmission(rule, "$token-launch")
+        }
+        when (action) {
+            "CONFIRM" -> {
+                sessionPlanPromptHandled = true
+                sessionPlanPromptAttempts = 0
+                val duration = result.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS)
+                if (!requestSessionPlan(activity, duration, authorityConfirmed = true)) return true
+                completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L)
+                    .coerceAtMost(Int.MAX_VALUE.toLong())
+                resumePreOpenGateMediaIfAllowed(activity, rule, SessionPlanDialogMode.INITIAL)
+                diagnostic(activity, event = "PRE_OPEN_GATE_CONFIRMED",
+                    message = "presentation=fullscreen_activity;durationMs=$sessionPlanRemainingMs")
+            }
+            "SKIP" -> {
+                sessionPlanPromptHandled = true
+                sessionPlanPromptAttempts = 0
+                completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L)
+                    .coerceAtMost(Int.MAX_VALUE.toLong())
+                resumeAfterInitialGateSkip(activity, rule)
+                resumePreOpenGateMediaIfAllowed(activity, rule, SessionPlanDialogMode.INITIAL)
+                diagnostic(activity, event = "PRE_OPEN_GATE_SKIPPED", message = "presentation=fullscreen_activity;reason=user_skip_fullscreen")
+            }
+            "CANCEL" -> {
+                sessionPlanPromptHandled = false
+                sessionPlanPromptAttempts = 0
+                diagnostic(activity, event = "PRE_OPEN_GATE_CANCELLED", message = "presentation=fullscreen_activity")
+            }
+            else -> {
+                sessionPlanPromptHandled = false
+                failClosedSessionPlanPrompt(activity, rule)
+            }
+        }
+        return true
     }
 
     private fun requestSessionPlan(
         activity: Activity,
         requestedDurationMillis: Long,
-        mode: SessionPlanDialogMode,
-    ) {
-        val durationMillis = SessionPlanPolicy.selectedDurationMillis(
+        authorityConfirmed: Boolean = false,
+        localPresentation: String? = null,
+        launchRequestId: String? = null,
+        shownCap: SessionPlanPolicy.ReplanCap? = null,
+        expectedRule: HookRule? = null,
+    ): Boolean {
+        if (foregroundAdmitted || activity !== currentResumedActivity() || activityHandoffPending) return false
+        val rule = readRule(activity, reloadFallback = true)
+        if (!rule.enabled || !rule.sessionPlanningEnabled || !rule.preOpenGateEnabled || exitScheduled ||
+            !guardXposedUiMode(activity, rule, "initial_plan_submit") ||
+            (expectedRule != null && !rule.sameReplanRule(expectedRule)) ||
+            ((!authorityConfirmed || localPresentation != null) && requiresPreOpenAuthority(activity, rule))) {
+            failClosedSessionPlanPrompt(activity, rule)
+            return false
+        }
+        val selected = if (authorityConfirmed) SessionPlanPolicy.authorizedDurationMillis(requestedDurationMillis)
+            else SessionPlanPolicy.selectedDurationMillis(
             requestedDurationMillis = requestedDurationMillis,
             allowDebugShortChoice = BuildConfig.DEBUG,
-        ) ?: return
-        val rule = readRule(activity, reloadFallback = true)
-        if (!rule.sessionPlanningEnabled || exitScheduled) {
-            cancelSessionPlan(dismissDialog = true)
-            return
+        )
+        if (selected == null || requestedDurationMillis <= 0L) {
+            failClosedSessionPlanPrompt(activity, rule)
+            return false
         }
         if (
             enforceBlockingConditions(
@@ -1035,10 +2135,15 @@ internal class RuntimeLimiter(
             )
         ) {
             suppressSessionPlanForBlock(activity, blockingState?.reason)
-            return
+            return false
         }
         val quotaStatus = thresholdStatus(activity, rule)
-        val quotaRemainingMillis = quotaStatus.remainingMillis.takeIf { quotaStatus.hasThreshold }
+        val cap = currentPlanCap(activity, rule)
+        val quotaRemainingMillis = cap.millis
+        val durationMillis = if (shownCap != null && selected in 1L..59_999L &&
+            selected == shownCap.millis && selected == shownCap.untilProhibitionMillis &&
+            !cap.needsConfirmationAgain(shownCap) && quotaRemainingMillis != null
+        ) minOf(selected, quotaRemainingMillis) else selected
         if (!SessionPlanPolicy.canOfferPlan(quotaRemainingMillis)) {
             diagnostic(
                 activity,
@@ -1046,7 +2151,7 @@ internal class RuntimeLimiter(
                 message = "额度已经耗尽，不提供本次计划；reached=${quotaStatus.reachedLabels}",
             )
             forceExit(activity, rule, quotaStatus)
-            return
+            return false
         }
         if (
             quotaRemainingMillis != null &&
@@ -1068,9 +2173,11 @@ internal class RuntimeLimiter(
                 ),
                 Toast.LENGTH_LONG,
             ).show()
+            sessionPlanPromptHandled = false
             val generation = activityGeneration
             mainHandler.post {
-                if (ActivityCallbackPolicy.isCurrent(
+                if (activeSessionPlanPromptId == null && !foregroundAdmitted && unifiedGate?.active != true &&
+                    ActivityCallbackPolicy.isCurrent(
                         capturedGeneration = generation,
                         currentGeneration = activityGeneration,
                         hostIsCurrent = activity === activeActivity.get() &&
@@ -1080,35 +2187,126 @@ internal class RuntimeLimiter(
                         exitScheduled = exitScheduled,
                     )
                 ) {
-                    showSessionPlanPrompt(
-                        activity,
-                        readRule(activity, reloadFallback = true),
-                        mode,
-                        allowHandledInitialRetry = true,
-                    )
+                    val latest = readRule(activity, reloadFallback = true)
+                    val mode = SessionPlanDialogMode.INITIAL
+                    val promptId = "$processSessionId:${++sessionPlanPromptSequence}:$mode"
+                    activeSessionPlanDialogMode = mode
+                    activeSessionPlanPromptId = promptId
+                    val feedback = hookText(activity, latest,
+                        "剩余可用时间已缩短，请重新确认。", "Available time decreased. Confirm a shorter plan.")
+                    val shown = showLocalSessionPlanDialog(activity, latest, mode, 0L, promptId,
+                        controlUsageLines(activity, latest),
+                        degradedReason = localPresentation?.takeIf { it == "degraded_local_dialog" }, replanFeedback = feedback)
+                    if (!shown) failClosedSessionPlanPrompt(activity, latest)
                 }
+            }
+            return false
+        }
+        if (rule.dailyLaunchLimitEnabled && !rule.groupEnabled && !hasDailyLaunchAdmission(rule)) {
+            if (launchRequestId == null) {
+                failClosedSessionPlanPrompt(activity, rule)
+                return false
+            }
+            val counted = recordDailyLaunch(activity, rule, launchRequestId)
+            if (!counted.first) {
+                val blocked = rule.copy(dailyLaunchLimitReached = true, dailyLaunchUsed = counted.second)
+                forceExit(activity, blocked, thresholdStatus(activity, blocked), cooldownDurationMillis = 0L)
+                return false
+            }
+        }
+        beginAdmittedForeground(activity, rule)
+        val started = startSessionPlan(
+            activity = activity,
+            durationMillis = durationMillis,
+            replanned = false,
+            rule = rule,
+        )
+        if (started && !exitScheduled && blockingState == null) rememberOpeningAdmission(rule)
+        return started
+    }
+
+    private fun validateInitialSkip(activity: Activity, expected: HookRule): HookRule? {
+        if (exitScheduled || foregroundAdmitted || activityHandoffPending) return null
+        val latest = readRule(activity, reloadFallback = true)
+        if (!latest.preOpenGateEnabled || !guardXposedUiMode(activity, latest, "initial_plan_skip") ||
+            (latest.sessionPlanningEnabled && !latest.preOpenSkipAllowed) ||
+            !latest.sameReplanRule(expected) || requiresPreOpenAuthority(activity, latest)) {
+            failClosedSessionPlanPrompt(activity, latest)
+            return null
+        }
+        return latest.takeUnless {
+            enforceBlockingConditions(activity, it, openedDuringBlockedTime = true, launchStatsPersisted = true)
+        }
+    }
+
+    private fun finishReplanAction(activity: Activity, selected: Long?, shown: SessionPlanPolicy.ReplanCap, expected: HookRule) {
+        sessionPlanDialog = null
+        activeSessionPlanDialogMode = null
+        activeSessionPlanPromptId = null
+        restoreReplanWarningOnResume = false
+        replanDraftMillis = null
+        val rule = readRule(activity, reloadFallback = true)
+        if (!guardXposedUiMode(activity, rule, "replan_action") || exitScheduled) return
+        if (enforceBlockingConditions(activity, rule, openedDuringBlockedTime = false, launchStatsPersisted = true)) {
+            suppressSessionPlanForBlock(activity, blockingState?.reason)
+            return
+        }
+        if (!rule.enabled || !rule.sessionPlanningEnabled) {
+            cancelSessionPlan(dismissDialog = false)
+            resumeAfterReplan(activity, rule)
+            return
+        }
+        val remaining = sessionPlanRemainingMillis()
+        if (remaining == NOT_RUNNING) return
+        if (selected == null || rule.sessionReplan?.enabled != true || !rule.sameReplanRule(expected)) {
+            resumeAfterReplan(activity, rule)
+            diagnostic(activity, event = "SESSION_PLAN_REPLAN_CANCELLED", message = "remainingMs=$remaining")
+            return
+        }
+        val cap = currentPlanCap(activity, rule)
+        if (cap.millis == 0L) {
+            if (enforceBlockingConditions(activity, rule, openedDuringBlockedTime = false, launchStatsPersisted = true)) {
+                suppressSessionPlanForBlock(activity, blockingState?.reason)
+            } else resumeAfterReplan(activity, rule)
+            return
+        }
+        if (cap.needsConfirmationAgain(shown)) {
+            replanDraftMillis = selected
+            val feedback = if (cap.millis == cap.untilProhibitionMillis) {
+                hookText(activity, rule, "即将进入禁止时段，可选时长已缩短，请重新确认。",
+                    "A blocked period is approaching. Confirm the shorter plan.")
+            } else {
+                hookText(activity, rule, "剩余额度已减少，请重新确认计划时长。",
+                    "The remaining allowance decreased. Confirm the shorter plan.")
+            }
+            diagnostic(activity, event = "SESSION_PLAN_REPLAN_REQUOTE",
+                message = "previousCapMs=${shown.millis};capMs=${cap.millis};requestedMs=$selected")
+            showSessionPlanPrompt(activity, rule, SessionPlanDialogMode.REPLAN, replanFeedback = feedback)
+            watchReplanSetting(activeSessionPlanPromptId)
+            if (sessionPlanDialog?.isShowing != true && foregroundStartedAt == NOT_RUNNING && !exitScheduled) {
+                resumeAfterReplan(activity, rule)
             }
             return
         }
-        if (mode == SessionPlanDialogMode.REPLAN) {
-            val extension = consumeExtensionQuota(activity, rule)
-            if (!extension.accepted) {
-
-                    Toast.makeText(
-                        activity,
-                        hookText(activity, rule, "今日延时次数已用完", "Today's delay limit has been used"),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    showSessionPlanWarning()
-                return
-            }
+        val duration = minOf(selected, cap.millis ?: SessionPlanPolicy.MAX_DURATION_MILLIS)
+        foregroundStartedAt = SystemClock.elapsedRealtime()
+        foregroundDayToken = dayToken()
+        if (startSessionPlan(activity, duration, replanned = true, rule = rule)) {
+            scheduleScheduleBoundary(activity, rule)
         }
-        startSessionPlan(
-            activity = activity,
-            durationMillis = durationMillis,
-            replanned = mode == SessionPlanDialogMode.REPLAN,
-            rule = rule,
-        )
+    }
+
+    private fun resumeAfterReplan(activity: Activity, rule: HookRule) {
+        val now = SystemClock.elapsedRealtime()
+        foregroundStartedAt = now
+        foregroundDayToken = dayToken()
+        if (sessionPlanRemainingMs != NOT_RUNNING) {
+            sessionPlanForegroundStartedAt = now
+            sessionPlanWarningShown = false
+        }
+        resumePermanentQuotaEnforcement(activity)
+        scheduleScheduleBoundary(activity, rule)
+        scheduleSessionPlan(activity, rule)
     }
 
     private fun startSessionPlan(
@@ -1117,11 +2315,13 @@ internal class RuntimeLimiter(
         replanned: Boolean,
         rule: HookRule,
     ): Boolean {
+        limitTipPlanGeneration++
+        dismissBanner(WarningBannerKind.LIMIT_TIP)
         sessionPlanRemainingMs = durationMillis
         sessionPlanForegroundStartedAt = SystemClock.elapsedRealtime()
         sessionPlanWarningShown = false
         sessionPlanWarningVibrated = false
-        if (!rule.sessionPlanningEnabled || exitScheduled) {
+        if (!rule.preOpenGateEnabled || exitScheduled) {
             cancelSessionPlan(dismissDialog = true)
             return false
         }
@@ -1135,8 +2335,20 @@ internal class RuntimeLimiter(
         return true
     }
 
-    private fun beginSessionReplan(activity: Activity, rule: HookRule) {
-        if (sessionPlanRemainingMs == NOT_RUNNING || exitScheduled) return
+    private fun HookRule.sameReplanRule(expected: HookRule): Boolean =
+        version == expected.version && groupId == expected.groupId && groupVersion == expected.groupVersion &&
+            protectionModeGeneration == expected.protectionModeGeneration && rulesetGeneration == expected.rulesetGeneration
+
+    private fun beginSessionReplan(activity: Activity, expected: HookRule) {
+        if (currentResumedActivity() !== activity || exitScheduled || sessionPlanRemainingMillis() <= 0L) return
+        val rule = readRule(activity, reloadFallback = true)
+        if (!guardXposedUiMode(activity, rule, "begin_replan") || !rule.sameReplanRule(expected)) return
+        if (rule.sessionReplan?.enabled != true) {
+            dismissSessionPlanWarning()
+            showSessionPlanWarning()
+            return
+        }
+        if (enforceBlockingConditions(activity, rule, openedDuringBlockedTime = false, launchStatsPersisted = true)) return
         if (sessionPlanForegroundStartedAt != NOT_RUNNING) {
             sessionPlanRemainingMs = sessionPlanRemainingMillis()
             sessionPlanForegroundStartedAt = NOT_RUNNING
@@ -1146,6 +2358,24 @@ internal class RuntimeLimiter(
         dismissSessionPlanWarning()
         restoreReplanWarningOnResume = true
         showSessionPlanPrompt(activity, rule, SessionPlanDialogMode.REPLAN)
+        watchReplanSetting(activeSessionPlanPromptId)
+    }
+
+    private var replanSettingCheck: Runnable? = null
+
+    private fun watchReplanSetting(promptId: String?) {
+        replanSettingCheck?.let(mainHandler::removeCallbacks)
+        if (promptId == null) return
+        val check = Runnable {
+            if (activeSessionPlanPromptId != promptId || activeSessionPlanDialogMode != SessionPlanDialogMode.REPLAN) return@Runnable
+            val activity = currentResumedActivity() ?: return@Runnable
+            val current = readRule(activity, reloadFallback = true)
+            if (current.sessionReplan?.enabled != true) {
+                processResumedActivity(activity, true, activity, false)
+            } else watchReplanSetting(promptId)
+        }
+        replanSettingCheck = check
+        mainHandler.postDelayed(check, 1_000L)
     }
 
     private fun cancelSessionPlan(dismissDialog: Boolean, resetPrompt: Boolean = false) {
@@ -1163,17 +2393,32 @@ internal class RuntimeLimiter(
         if (dismissDialog) {
             sessionPlanDialog?.dismiss()
             sessionPlanDialog = null
+            degradedSessionPlanDialog?.dismiss()
+            degradedSessionPlanDialog = null
+            degradedSessionPlanHost.clear()
             activeSessionPlanDialogMode = null
         }
         if (resetPrompt) sessionPlanPromptHandled = false
         if (resetPrompt) sessionPlanPromptAttempts = 0
     }
 
+    private fun resumePreOpenGateMediaIfAllowed(
+        activity: Activity,
+        rule: HookRule,
+        mode: SessionPlanDialogMode,
+    ) {
+        if (mode != SessionPlanDialogMode.INITIAL || exitScheduled || blockingState != null ||
+            temporaryParentOverrideActive || !guardXposedUiMode(activity, rule, "pre_open_gate_media_resume")
+        ) return
+        val resumed = runCatching { mediaPauseController.resumeAfterPreOpenGate() }.getOrDefault(0)
+        diagnostic(activity, event = "PRE_OPEN_GATE_MEDIA_RESUMED", message = "resumed=$resumed")
+    }
+
     private fun scheduleInitialSessionPlanPrompt(
         activity: Activity,
         delayMillis: Long = SESSION_PLAN_PROMPT_STABLE_MS,
     ) {
-        if (!SessionPlanPromptPolicy.shouldShowInitialPrompt(sessionPlanPromptHandled)) return
+        if (!SessionPlanPromptPolicy.shouldShowInitialPrompt(sessionPlanPromptHandled, foregroundAdmitted)) return
         scheduleSessionPlanPrompt(
             activity = activity,
             mode = SessionPlanDialogMode.INITIAL,
@@ -1204,7 +2449,17 @@ internal class RuntimeLimiter(
                 return@Runnable
             }
             val latestRule = readRule(activity, reloadFallback = true)
-            if (!latestRule.sessionPlanningEnabled || latestRule.systemUsagePending) return@Runnable
+            if (!latestRule.preOpenGateEnabled) return@Runnable
+            if (mode == SessionPlanDialogMode.INITIAL &&
+                !SessionPlanPromptPolicy.shouldShowInitialPrompt(sessionPlanPromptHandled, foregroundAdmitted)
+            ) return@Runnable
+            if (latestRule.systemUsagePending) {
+                diagnostic(
+                    activity,
+                    event = "SESSION_PLAN_USAGE_PENDING_AT_GATE",
+                    message = "统计快照仍在刷新；不延迟统一打开前决策页",
+                )
+            }
             if (
                 enforceBlockingConditions(
                     activity = activity,
@@ -1237,6 +2492,12 @@ internal class RuntimeLimiter(
         if (foregroundStartedAt != NOT_RUNNING) commitActiveSegment(activity, rule)
         cancelSessionPlan(dismissDialog = true)
         stopTimingCallbacks()
+        if (sessionPlanRemainingMs != NOT_RUNNING && sessionPlanForegroundStartedAt != NOT_RUNNING) {
+            sessionPlanRemainingMs = sessionPlanRemainingMillis()
+            sessionPlanForegroundStartedAt = NOT_RUNNING
+        }
+        mainHandler.removeCallbacks(sessionPlanDeadline)
+        mainHandler.removeCallbacks(sessionPlanWarningDeadline)
         dismissWarning(resetForCurrentLimit = false)
         dismissScheduleWarning()
         diagnostic(
@@ -1254,7 +2515,71 @@ internal class RuntimeLimiter(
                 "Unable to show the session plan. Check or disable it in Time Stop.",
             ),
             statsPersisted = true,
+            allowRootForceStop = false,
+            terminateProcess = false,
+            removeTask = false,
         )
+    }
+
+    private fun resumeAfterInitialGateSkip(activity: Activity, rule: HookRule) {
+        beginAdmittedForeground(activity, rule)
+        resumePermanentQuotaEnforcement(activity)
+        if (!exitScheduled && blockingState == null) {
+            rememberOpeningAdmission(rule)
+            resumeSessionPlan(activity, rule)
+        }
+    }
+
+    private fun openingIdentity(rule: HookRule): String? {
+        if (!rule.enabled || rule.version <= 0L || rule.protectionMode != ProtectionMode.XPOSED) return null
+        val round = if (rule.groupPerLaunchEnabled) sharedGroupSessionId else personalCycleId()
+        if (round.isBlank()) return null
+        return "$packageName|${LocalDate.now()}|${rule.version}|${rule.groupVersion}|" +
+            "${rule.protectionModeGeneration}|$round|${rule.groupId}"
+    }
+
+    private fun rememberOpeningAdmission(rule: HookRule) {
+        if (rule.groupPerLaunchEnabled && !openingGroupRoundConfirmed) return
+        val identity = openingIdentity(rule) ?: return
+        val launchRequest = dailyLaunchAdmissionRequest
+        if (rule.dailyLaunchLimitEnabled && !rule.groupEnabled &&
+            (launchRequest.isNullOrBlank() || !hasDailyLaunchAdmission(rule))
+        ) return
+        openingAdmission = OpeningAdmission(identity, launchRequest)
+    }
+
+    private fun restoreOpeningAdmission(activity: Activity, rule: HookRule, groupRoundConfirmed: Boolean) {
+        val identity = openingIdentity(rule)
+        val current = openingAdmission
+        if (current != null && (identity != current.identity || !groupRoundConfirmed)) {
+            openingAdmission = null
+            foregroundAdmitted = false
+            dailyLaunchEntryPending = true
+            dailyLaunchAdmission = null
+            dailyLaunchAdmissionRequest = null
+            cancelSessionPlan(dismissDialog = true, resetPrompt = true)
+        }
+        val admission = openingAdmission?.takeIf { identity == it.identity && groupRoundConfirmed } ?: return
+        foregroundAdmitted = true
+        sessionPlanPromptHandled = true
+        if (rule.dailyLaunchLimitEnabled && !rule.groupEnabled) {
+            rememberDailyLaunchAdmission(rule, admission.launchRequestId)
+        }
+        diagnostic(activity, event = "OPENING_ADMISSION_RESTORED",
+            message = "planRemainingMs=$sessionPlanRemainingMs; reusedLaunchCount=${admission.launchRequestId != null}")
+    }
+
+    private fun beginAdmittedForeground(activity: Activity, rule: HookRule) {
+        foregroundAdmitted = true
+        foregroundStartedAt = SystemClock.elapsedRealtime()
+        usageMilestoneStartedAt = foregroundStartedAt
+        foregroundDayToken = dayToken()
+        if (rule.dailyEnabled) syncSystemDailyBaseline(activity, rule)
+        updateGroupSegmentBaseline(rule)
+        scheduleScheduleBoundary(activity, rule)
+        scheduleMidnightRollover(rule)
+        scheduleGroupUsageSync(rule)
+        scheduleUsageMilestoneReminder(activity, rule)
     }
 
     private fun resumePermanentQuotaEnforcement(activity: Activity) {
@@ -1299,7 +2624,7 @@ internal class RuntimeLimiter(
         ) {
             mainHandler.postDelayed(
                 sessionPlanWarningDeadline,
-                UsageMath.warningDelayMillis(remainingMs, SessionPlanPolicy.WARNING_LEAD_MILLIS),
+                UsageMath.warningDelayMillis(remainingMs, com.liuml.apptimelimiter.core.LimitTipPolicy.LEAD_MILLIS),
             )
         }
     }
@@ -1316,20 +2641,8 @@ internal class RuntimeLimiter(
             return
         }
         val rule = latestRule
-        if (rule.enabled && rule.hasSchedule()) {
-            val decision = evaluateSchedule(rule)
-            if (!decision.allowed) {
-                forceScheduleExit(activity, rule, decision, openedDuringBlockedTime = false)
-                return
-            }
-        }
-        if (rule.enabled && rule.hasTimedQuota()) {
-            val status = thresholdStatus(activity, rule)
-            if (status.reached) {
-                forceExit(activity, rule, status)
-                return
-            }
-        }
+        if (enforceBlockingConditions(activity, rule, openedDuringBlockedTime = false,
+                launchStatsPersisted = true)) return
         expireSessionPlan(activity, rule)
     }
 
@@ -1350,6 +2663,7 @@ internal class RuntimeLimiter(
         exitScheduled = true
         if (foregroundStartedAt != NOT_RUNNING) commitActiveSegment(activity, rule)
         cancelSessionPlan(dismissDialog = true)
+        if (openingAdmission != null) sessionPlanRemainingMs = 0L
         stopTimingCallbacks()
         dismissWarning(resetForCurrentLimit = false)
         dismissScheduleWarning()
@@ -1366,122 +2680,40 @@ internal class RuntimeLimiter(
         )
     }
 
-    private fun earliestPermanentRemainingMillis(activity: Activity, rule: HookRule): Long? {
-        if (!rule.enabled) return null
-        val candidates = mutableListOf<Long>()
-        if (rule.hasTimedQuota()) {
-            candidates += thresholdStatus(activity, rule).remainingMillis
-        }
-        if (rule.hasSchedule()) {
-            val decision = evaluateSchedule(rule)
-            candidates += if (decision.allowed) {
-                decision.millisUntilTransition(ZonedDateTime.now()) ?: Long.MAX_VALUE
-            } else {
-                0L
-            }
-        }
-        return candidates.minOrNull()
+    private fun earliestPermanentRemainingMillis(activity: Activity, rule: HookRule): Long? =
+        currentPlanCap(activity, rule).millis
+
+    private fun currentPlanCap(activity: Activity, rule: HookRule): SessionPlanPolicy.ReplanCap {
+        val quota = if (rule.enabled && rule.hasTimedQuota()) thresholdStatus(activity, rule).remainingMillis else null
+        val untilProhibition = if (rule.enabled && rule.hasSchedule()) {
+            val now = ZonedDateTime.now()
+            val decision = ScheduleEvaluator.evaluateAll(scheduleConstraints(rule), now)
+            if (decision.allowed) decision.millisUntilTransition(now) else 0L
+        } else null
+        return SessionPlanPolicy.ReplanCap(quota, untilProhibition)
     }
 
-    private fun showSessionPlanWarning() {
-        val activity = currentResumedActivity() ?: return
-        if (exitScheduled) return
-        if (isBannerShowing(WarningBannerKind.SCHEDULE)) return
-        val rule = readRule(activity, reloadFallback = true)
-        if (!guardXposedUiMode(activity, rule, "session_plan_warning")) return
-        if (!rule.sessionPlanningEnabled || !rule.exitWarningEnabled) return
-        val remainingMs = sessionPlanRemainingMillis()
-        if (remainingMs == NOT_RUNNING) return
-        if (remainingMs <= 0L) {
-            checkSessionPlanDeadline()
-            return
-        }
-        if (!SessionPlanPolicy.isEarliest(remainingMs, earliestPermanentRemainingMillis(activity, rule))) {
-            scheduleSessionPlan(activity, rule)
-            return
-        }
-        if (remainingMs > SessionPlanPolicy.WARNING_LEAD_MILLIS) {
-            scheduleSessionPlan(activity, rule)
-            return
-        }
-        if (sessionPlanWarningShown || isBannerShowing(WarningBannerKind.SESSION_PLAN)) return
-        dismissWarning(resetForCurrentLimit = false)
-        sessionPlanWarningShown = true
-        if (rule.childLockEnabled) parentUnlockOffered = true
-        runCatching {
-            warningBanner = TopWarningBanner.attach(
-                activity = activity,
-                kind = WarningBannerKind.SESSION_PLAN,
-                title = hookText(
-                    activity,
-                    rule,
-                    "本次计划时间即将结束",
-                    "This session plan is ending soon",
-                ),
-                message = sessionPlanWarningMessage(activity, rule, remainingMs),
-                remainingMillis = remainingMs,
-                maxProgressMillis = SessionPlanPolicy.WARNING_LEAD_MILLIS,
-                fullScreen = rule.fullScreenExitWarningEnabled,
-                themeMode = rule.themeMode,
-                themeColor = rule.themeColor,
-                quote = timeQuote(activity, rule, "session-plan-warning:$processSessionId"),
-                actionLabel = hookText(activity, rule, "重计划", "Replan"),
-                actionContentDescription = hookText(activity, rule, "重新制定本次使用计划", "Replan this session"),
-                onAction = {
-                    if (!activity.isFinishing && !activity.isDestroyed && !exitScheduled) {
-                        beginSessionReplan(activity, rule)
-                    }
-                },
-                secondaryActionLabel = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "PIN", "PIN")
-                } else null,
-                secondaryActionContentDescription = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "使用家长 PIN 临时放行", "Temporarily allow with parent PIN")
-                } else null,
-                onSecondaryAction = if (rule.childLockEnabled) {
-                    {
-                        beginParentAuthentication(
-                            activity,
-                            readRule(activity, true),
-                            "SESSION_PLAN",
-                            "session-plan:$processSessionId",
-                        )
-                    }
-                } else null,
-                exitLabel = hookText(activity, rule, "退出", "Exit"),
-                exitContentDescription = hookText(activity, rule, "立即退出应用", "Exit app now"),
-                onExit = { leaveTargetByUser(activity, "session_plan_warning") },
-            )
-            recordUsageEvent(
-                activity = activity,
-                durationMillis = 0L,
-                launchIncrement = 0,
-                limitHitIncrement = 0,
-                incidentId = "reminder:session-plan:$processSessionId",
-                reminderIncrement = 1,
-            )
-            if (!sessionPlanWarningVibrated) {
-                sessionPlanWarningVibrated = true
-                vibrateExitWarning(activity, rule)
-            }
-            startSessionPlanWarningCountdown(activity, rule)
-        }.onFailure {
-            sessionPlanWarningShown = false
-            dismissSessionPlanWarning()
-            diagnostic(activity, level = "ERROR", event = "SESSION_PLAN_WARNING_FAILED", message = it.toString())
-        }
-    }
+    private fun showSessionPlanWarning() = showLimitTip()
 
     private fun startSessionPlanWarningCountdown(activity: Activity, rule: HookRule) {
         val countdown = object : Runnable {
             override fun run() {
                 val banner = warningBanner
-                    ?.takeIf { it.kind == WarningBannerKind.SESSION_PLAN && it.isAttached }
+                    ?.takeIf {
+                        it.kind == WarningBannerKind.SESSION_PLAN &&
+                            (it.isVisibilityPending() || it.isActuallyVisible())
+                    }
                     ?: return
                 if (exitScheduled) return
                 val remainingMs = sessionPlanRemainingMillis()
                 if (remainingMs <= 0L) {
                     checkSessionPlanDeadline()
+                    return
+                }
+                val latest = readRule(activity, reloadFallback = true)
+                if ((latest.sessionReplan?.enabled == true) != (rule.sessionReplan?.enabled == true)) {
+                    dismissSessionPlanWarning()
+                    showSessionPlanWarning()
                     return
                 }
                 banner.update(
@@ -1504,6 +2736,9 @@ internal class RuntimeLimiter(
 
     private fun sessionPlanWarningMessage(context: Context, rule: HookRule, remainingMs: Long): String {
         val seconds = ((remainingMs + 999L) / 1_000L).coerceAtLeast(0L)
+        if (rule.sessionReplan?.enabled != true) {
+            return hookText(context, rule, "$seconds 秒后退出 · 可立即退出", "Exit in $seconds sec · exit now")
+        }
         return hookText(
             context,
             rule,
@@ -1513,6 +2748,7 @@ internal class RuntimeLimiter(
     }
 
     private fun dismissSessionPlanWarning() {
+        sessionPlanWarningEpoch++
         if (warningBanner?.kind == WarningBannerKind.SESSION_PLAN) {
             warningBanner?.remove()
             warningBanner = null
@@ -1531,12 +2767,16 @@ internal class RuntimeLimiter(
         if (status.reached) {
             forceExit(activity, rule, status)
         } else {
+            prepareWarningRuleClient(activity, rule, remainingMs)
             val recheckMaxMillis = if (rule.systemUsagePending) {
                 SYSTEM_USAGE_PENDING_RECHECK_MS
             } else {
                 RULE_RECHECK_MAX_MS
             }
-            mainHandler.postDelayed(deadline, minOf(remainingMs, recheckMaxMillis))
+            val untilWarmup = if (needsWarningRuleClient(rule)) {
+                UsageMath.warningDelayMillis(remainingMs, WARNING_LEAD_MS + 10_000L).takeIf { it > 0L }
+            } else null
+            mainHandler.postDelayed(deadline, minOf(remainingMs, recheckMaxMillis, untilWarmup ?: Long.MAX_VALUE))
             if (
                 rule.exitWarningEnabled &&
                 (
@@ -1546,11 +2786,61 @@ internal class RuntimeLimiter(
             ) {
                 mainHandler.postDelayed(
                     warningDeadline,
-                    UsageMath.warningDelayMillis(remainingMs, WARNING_LEAD_MS),
+                    UsageMath.warningDelayMillis(remainingMs, com.liuml.apptimelimiter.core.LimitTipPolicy.LEAD_MILLIS),
                 )
             }
         }
         return remainingMs
+    }
+
+    private fun needsWarningRuleClient(rule: HookRule): Boolean =
+        BuildConfig.MODERN_XPOSED_ENABLED && existingRuleClient == null && !warningRuleClientPending &&
+            rule.exitWarningEnabled && rule.extensionEnabled && rule.perLaunchEnabled && !rule.groupEnabled
+
+    // Warm the connection before an eligible warning, off the target UI thread.
+    private fun prepareWarningRuleClient(activity: Activity, rule: HookRule, remainingMillis: Long) {
+        val now = SystemClock.elapsedRealtime()
+        if (!needsWarningRuleClient(rule) ||
+            remainingMillis !in 1..(WARNING_LEAD_MS + 10_000L) ||
+            (lastWarningRuleClientAttempt != Long.MIN_VALUE && now - lastWarningRuleClientAttempt < WARNING_LEAD_MS)
+        ) return
+        warningRuleClientPending = true
+        lastWarningRuleClientAttempt = now
+        val app = activity.applicationContext
+        diagnostic(activity, event = "WARNING_RULE_PREWARM", message = "remainingMs=$remainingMillis")
+        localExtensionIo.execute {
+            val acquired = runCatching {
+                app.contentResolver.acquireUnstableContentProviderClient(RuleContract.CONTENT_URI)
+            }
+            val client = acquired.getOrNull()
+            val call = runCatching { client?.call(RuleContract.METHOD_GET_RULE, packageName, null) }
+            val reply = call.getOrNull()
+            val ready = reply?.getBoolean(RuleContract.KEY_OK) == true
+            val reason = when {
+                acquired.isFailure -> "acquire_failed"
+                client == null -> "no_client"
+                call.isFailure -> "call_failed"
+                reply == null -> "no_reply"
+                !ready -> reply.getString(RuleContract.KEY_MESSAGE) ?: "denied"
+                else -> "ready"
+            }
+            mainHandler.post {
+                warningRuleClientPending = false
+                if (ready && existingRuleClient == null) existingRuleClient = client
+                else client?.let { runCatching { it.close() } }
+                diagnostic(activity, event = "WARNING_RULE_PREWARM_RESULT", message = "result=$reason")
+                if (ready && reply != null) onWarningRuleReady?.invoke(reply)
+                if (!ready && currentResumedActivity() === activity) {
+                    requestProviderAccessRecovery(app, force = false) { recovered, _ ->
+                        val remaining = remainingMillis - (SystemClock.elapsedRealtime() - now)
+                        if (recovered && remaining > 0L && currentResumedActivity() === activity) {
+                            lastWarningRuleClientAttempt = Long.MIN_VALUE
+                            prepareWarningRuleClient(activity, rule, remaining)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun checkDeadline() {
@@ -1562,110 +2852,151 @@ internal class RuntimeLimiter(
             stopTiming()
             return
         }
-        val status = thresholdStatus(activity, rule)
-        if (status.reached) {
-            forceExit(activity, rule, status)
-        } else {
+        if (!enforceBlockingConditions(activity, rule, openedDuringBlockedTime = false, launchStatsPersisted = true)) {
             scheduleDeadline(activity, rule)
-            if (
-                !exitScheduled &&
-                rule.sessionPlanningEnabled &&
-                !sessionPlanPromptHandled &&
-                !rule.systemUsagePending
-            ) {
-                resumeSessionPlan(activity, rule)
-            }
         }
     }
 
     private fun scheduleUsageMilestoneReminder(activity: Activity, rule: HookRule) {
         mainHandler.removeCallbacks(usageMilestoneDeadline)
-        if (
-            !rule.usageMilestoneReminderEnabled ||
-            !rule.enabled ||
-            exitScheduled ||
-            blockingState != null ||
-            foregroundStartedAt == NOT_RUNNING ||
-            ParentControlSessionPolicy.ownsSessionUi(
-                authenticationPending = parentAuthPending,
-                overrideAwaitingResume = parentOverrideAwaitingTargetResume,
-                overrideActive = temporaryParentOverrideActive,
-            )
-        ) return
-        val used = authoritativeDailyTotalMillis(activity, rule, activeSegmentMillisForToday())
-        UsageMilestonePolicy.nextDelayMillis(used)?.let { delay ->
-            mainHandler.postDelayed(usageMilestoneDeadline, delay)
+        if (!rule.enabled || !rule.usageMilestoneReminderEnabled || exitScheduled ||
+            foregroundStartedAt == NOT_RUNNING || !foregroundAdmitted ||
+            activity.getSystemService(PowerManager::class.java)?.isInteractive == false
+        ) {
+            usageMilestones.clear()
+            return
+        }
+        val day = LocalDate.now()
+        val active = activeSegmentMillisForToday()
+        if (usageMilestoneStartedAt == NOT_RUNNING) usageMilestoneStartedAt = foregroundStartedAt
+        val reminderActive = SystemClock.elapsedRealtime() - usageMilestoneStartedAt
+        val used = authoritativeDailyTotalMillis(activity, rule, active)
+        val source = "${rule.source}/${rule.systemTodayUsedMillis >= 0L}/" +
+            mirrorUsage(activity, packageName, System.currentTimeMillis()).state
+        val observed = usageMilestones.observe(
+            UsageMilestonePolicy.Sample("$day:$usageMilestoneStartedAt", source, reminderActive, used),
+        )
+        observed.change?.let {
+            diagnostic(activity, event = "USAGE_MILESTONE_SAMPLE", message = "change=$it; day=$day; index=${observed.index}")
+        }
+        UsageMilestonePolicy.nextDelayMillis(used)?.let { mainHandler.postDelayed(usageMilestoneDeadline, it) }
+        val milestone = observed.index ?: return
+        val snapshot = thresholdStatus(activity, rule).snapshot.copy(
+            planRemainingMillis = sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING },
+        )
+        val schedule = evaluateSchedule(rule)
+        val scheduleRemaining = schedule.millisUntilTransition(ZonedDateTime.now())
+        val minimumWindow = UsageMilestonePolicy.MIN_DISPLAY_WINDOW_MILLIS
+        if (!schedule.allowed || snapshot.firstReason != null ||
+            listOfNotNull(snapshot.nextThresholdMillis, scheduleRemaining).any { it <= minimumWindow } ||
+            !canShowUsageBanner(activity)
+        ) {
+            diagnostic(activity, event = "USAGE_MILESTONE_SKIPPED", message = "index=$milestone; reason=surface_or_boundary")
+            return
+        }
+        val owner = java.util.UUID.randomUUID().toString()
+        fun updateReservation(phase: String): Boolean = runCatching {
+            automaticRuleCall(activity, RuleContract.METHOD_CLAIM_USAGE_MILESTONE_REMINDER, Bundle().apply {
+                putString(RuleContract.KEY_DAY_TOKEN, day.toString())
+                putInt(RuleContract.KEY_USAGE_MILESTONE_INDEX, milestone)
+                putString(RuleContract.KEY_USAGE_MILESTONE_PHASE, phase)
+                putString(RuleContract.KEY_USAGE_MILESTONE_OWNER, owner)
+            })?.getBoolean(RuleContract.KEY_OK, false) == true
+        }.getOrDefault(false)
+        val entry = usageMilestoneStartedAt
+        providerBootstrapIo.execute {
+            val reserved = updateReservation("reserve")
+            mainHandler.post {
+                if (!reserved) {
+                    diagnostic(activity, event = "USAGE_MILESTONE_SKIPPED", message = "index=$milestone; reason=reservation_denied")
+                    return@post
+                }
+                fun finishReservation(phase: String) {
+                    providerBootstrapIo.execute {
+                        val success = updateReservation(phase) ||
+                            (phase == "confirm" && updateReservation(phase))
+                        mainHandler.post {
+                            diagnostic(activity, event = "USAGE_MILESTONE_RESERVATION_FINAL",
+                                message = "index=$milestone; phase=$phase; ok=$success")
+                        }
+                    }
+                }
+                val latest = lastLoadedRule
+                if (latest == null || !latest.enabled || !latest.usageMilestoneReminderEnabled ||
+                    latest.version != rule.version || latest.groupVersion != rule.groupVersion ||
+                    latest.protectionMode != ProtectionMode.XPOSED || entry != usageMilestoneStartedAt ||
+                    LocalDate.now() != day || !canShowUsageBanner(activity) ||
+                    !hasUsageReminderWindow(activity, latest)
+                ) {
+                    finishReservation("cancel")
+                    return@post
+                }
+                val appLabel = runCatching {
+                    activity.packageManager.getApplicationLabel(activity.applicationInfo).toString()
+                }.getOrDefault(packageName)
+                val message = com.liuml.apptimelimiter.core.UsageReminderTextPolicy.milestone(
+                    appLabel, milestone, snapshot, scheduleRemaining, isEnglish(activity, latest),
+                )
+                val banner = runCatching {
+                    TopWarningBanner.attach(
+                        activity = activity,
+                        kind = WarningBannerKind.USAGE_MILESTONE,
+                        title = hookText(activity, latest, "使用时长提醒", "Usage reminder"),
+                        message = message,
+                        remainingMillis = 1L,
+                        maxProgressMillis = 1L,
+                        fullScreen = false,
+                        themeMode = latest.themeMode,
+                        themeColor = latest.themeColor,
+                        quote = null,
+                    )
+                }.getOrNull()
+                if (banner == null) {
+                    finishReservation("cancel")
+                    return@post
+                }
+                warningBanner = banner
+                usageMilestoneCancel = { finishReservation("cancel") }
+                awaitBannerVisibility(
+                    activity = activity,
+                    banner = banner,
+                    kind = WarningBannerKind.USAGE_MILESTONE,
+                    notVisibleEvent = "USAGE_MILESTONE_NOT_VISIBLE",
+                    onVisible = {
+                        usageMilestoneCancel = null
+                        finishReservation("confirm")
+                        diagnostic(activity, event = "USAGE_MILESTONE_BANNER_SHOWN", message = "index=$milestone")
+                        usageMilestoneDismiss = Runnable {
+                            if (warningBanner === banner) dismissBanner(WarningBannerKind.USAGE_MILESTONE)
+                        }.also { mainHandler.postDelayed(it, USAGE_MILESTONE_BANNER_DURATION_MS) }
+                    },
+                )
+            }
         }
     }
 
     private fun showUsageMilestoneReminder() {
         val activity = currentResumedActivity() ?: return
         val rule = readRule(activity, reloadFallback = true)
-        if (!guardXposedUiMode(activity, rule, "usage_milestone")) return
-        if (
-            !rule.enabled ||
-            !rule.usageMilestoneReminderEnabled ||
-            exitScheduled ||
-            blockingState != null ||
-            warningBanner != null ||
-            ParentControlSessionPolicy.ownsSessionUi(
-                authenticationPending = parentAuthPending,
-                overrideAwaitingResume = parentOverrideAwaitingTargetResume,
-                overrideActive = temporaryParentOverrideActive,
-            )
-        ) return
-        val used = authoritativeDailyTotalMillis(activity, rule, activeSegmentMillisForToday())
-        val milestone = UsageMilestonePolicy.reachedIndex(used)
-        if (milestone <= 0) {
-            scheduleUsageMilestoneReminder(activity, rule)
-            return
-        }
-        val title = hookText(activity, rule, "使用时长提醒", "Usage reminder")
-        val appLabel = runCatching {
-            activity.packageManager.getApplicationLabel(activity.applicationInfo).toString()
-        }.getOrDefault(packageName)
-        val message = com.liuml.apptimelimiter.core.UsageReminderTextPolicy.message(
-            com.liuml.apptimelimiter.core.UsageReminderDisplay(
-                appLabel, used, thresholdStatus(activity, rule).snapshot.copy(
-                    planRemainingMillis = sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING },
-                ),
-            ), isEnglish(activity, rule),
-        )
-        val banner = runCatching {
-            TopWarningBanner.attach(
-                activity = activity,
-                kind = WarningBannerKind.USAGE_MILESTONE,
-                title = title,
-                message = message,
-                remainingMillis = 1L,
-                maxProgressMillis = 1L,
-                fullScreen = false,
-                themeMode = rule.themeMode,
-                themeColor = rule.themeColor,
-                quote = null,
-            )
-        }.getOrNull() ?: return
-        warningBanner = banner
-        val claimed = runCatching {
-            activity.contentResolver.call(
-                RuleContract.CONTENT_URI,
-                RuleContract.METHOD_CLAIM_USAGE_MILESTONE_REMINDER,
-                packageName,
-                Bundle().apply {
-                    putString(RuleContract.KEY_DAY_TOKEN, LocalDate.now().toString())
-                    putInt(RuleContract.KEY_USAGE_MILESTONE_INDEX, milestone)
-                },
-            )?.getBoolean(RuleContract.KEY_OK, false) == true
-        }.getOrDefault(false)
-        if (!claimed) {
-            dismissBanner(WarningBannerKind.USAGE_MILESTONE)
-            scheduleUsageMilestoneReminder(activity, rule)
-            return
-        }
-        diagnostic(activity, event = "USAGE_MILESTONE_BANNER_SHOWN", message = "milestone=$milestone")
-        usageMilestoneDismiss = Runnable { dismissBanner(WarningBannerKind.USAGE_MILESTONE) }
-            .also { mainHandler.postDelayed(it, USAGE_MILESTONE_BANNER_DURATION_MS) }
-        scheduleUsageMilestoneReminder(activity, rule)
+        if (guardXposedUiMode(activity, rule, "usage_milestone")) scheduleUsageMilestoneReminder(activity, rule)
+    }
+
+    private fun canShowUsageBanner(activity: Activity): Boolean =
+        currentResumedActivity() === activity && activity.hasWindowFocus() &&
+            activity.getSystemService(PowerManager::class.java)?.isInteractive != false &&
+            foregroundAdmitted && !exitScheduled && blockingState == null &&
+            unifiedGate?.active != true && sessionPlanDialog?.isShowing != true &&
+            !parentAuthPending && !parentOverrideAwaitingTargetResume && !temporaryParentOverrideActive &&
+            warningBanner == null
+
+    private fun hasUsageReminderWindow(activity: Activity, rule: HookRule): Boolean {
+        val schedule = evaluateSchedule(rule)
+        val usage = thresholdStatus(activity, rule).snapshot
+        val minimumWindow = UsageMilestonePolicy.MIN_DISPLAY_WINDOW_MILLIS
+        return schedule.allowed && usage.firstReason == null &&
+            listOfNotNull(usage.nextThresholdMillis,
+                sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING },
+                schedule.millisUntilTransition(ZonedDateTime.now())).none { it <= minimumWindow }
     }
 
     private fun scheduleMidnightRollover(rule: HookRule) {
@@ -1750,13 +3081,13 @@ internal class RuntimeLimiter(
                 message = "跨午夜后每日累计已重置；今日当前段=${todaySegmentMillis / 1000.0}s",
             )
             scheduleDeadline(activity, refreshedRule)
+            scheduleUsageMilestoneReminder(activity, refreshedRule)
         }
         scheduleMidnightRollover(lastLoadedRule ?: rule)
     }
 
     private fun scheduleGroupUsageSync(rule: HookRule) {
         mainHandler.removeCallbacks(groupUsageSync)
-        mainHandler.removeCallbacks(usageMilestoneDeadline)
         if (
             !exitScheduled &&
             (rule.groupDailyEnabled || rule.groupPerLaunchEnabled) &&
@@ -1816,7 +3147,7 @@ internal class RuntimeLimiter(
         if (rule.exitWarningEnabled && remainingMs <= SCHEDULE_RECHECK_MAX_MS) {
             mainHandler.postDelayed(
                 scheduleWarningDeadline,
-                UsageMath.warningDelayMillis(remainingMs, WARNING_LEAD_MS),
+                UsageMath.warningDelayMillis(remainingMs, com.liuml.apptimelimiter.core.LimitTipPolicy.LEAD_MILLIS),
             )
         }
         return remainingMs
@@ -1852,12 +3183,10 @@ internal class RuntimeLimiter(
         onExpired: () -> Unit,
     ) {
         val countdownGeneration = ++parentUnlockCountdownGeneration
-        parentUnlockOffered = true
         dismissWarning(resetForCurrentLimit = false)
         dismissScheduleWarning()
-        val startedAt = SystemClock.elapsedRealtime()
         runCatching {
-            warningBanner = TopWarningBanner.attach(
+            val banner = TopWarningBanner.attach(
                 activity = activity,
                 kind = kind,
                 title = hookText(activity, rule, "限制已触发", "Limit reached"),
@@ -1893,44 +3222,69 @@ internal class RuntimeLimiter(
                 exitContentDescription = hookText(activity, rule, "立即退出应用", "Exit app now"),
                 onExit = onExpired,
             )
-            recordUsageEvent(
+            warningBanner = banner
+            awaitBannerVisibility(
                 activity = activity,
-                durationMillis = 0L,
-                launchIncrement = 0,
-                limitHitIncrement = 0,
-                incidentId = "reminder:$incidentId:$countdownGeneration",
-                reminderIncrement = 1,
-            )
-            val countdown = object : Runnable {
-                override fun run() {
-                    if (countdownGeneration != parentUnlockCountdownGeneration) return
-                    if (
-                        parentAuthPending || parentOverrideAwaitingTargetResume ||
-                        temporaryParentOverrideActive
-                    ) return
-                    val elapsed = SystemClock.elapsedRealtime() - startedAt
-                    val remaining = (WARNING_LEAD_MS - elapsed).coerceAtLeast(0L)
-                    if (remaining <= 0L) {
+                banner = banner,
+                kind = kind,
+                notVisibleEvent = "PARENT_UNLOCK_WARNING_NOT_VISIBLE",
+                onVisible = {
+                    parentUnlockOffered = true
+                    runCatching {
+                        recordUsageEvent(
+                            activity = activity,
+                            durationMillis = 0L,
+                            launchIncrement = 0,
+                            limitHitIncrement = 0,
+                            incidentId = "reminder:$incidentId:$countdownGeneration",
+                            reminderIncrement = 1,
+                        )
+                        val startedAt = SystemClock.elapsedRealtime()
+                        val countdown = object : Runnable {
+                            override fun run() {
+                                if (countdownGeneration != parentUnlockCountdownGeneration) return
+                                if (
+                                    parentAuthPending || parentOverrideAwaitingTargetResume ||
+                                    temporaryParentOverrideActive
+                                ) return
+                                val elapsed = SystemClock.elapsedRealtime() - startedAt
+                                val remaining = (WARNING_LEAD_MS - elapsed).coerceAtLeast(0L)
+                                if (remaining <= 0L) {
+                                    dismissBanner(kind)
+                                    if (countdownGeneration == parentUnlockCountdownGeneration) onExpired()
+                                    return
+                                }
+                                warningBanner?.takeIf { it.kind == kind }?.update(
+                                    hookText(activity, rule, "限制已触发", "Limit reached"),
+                                    hookText(
+                                        activity,
+                                        rule,
+                                        "${(remaining + 999L) / 1_000L} 秒后退出 · 家长可输入 PIN 临时放行",
+                                        "Exit in ${(remaining + 999L) / 1_000L} seconds · parent PIN available",
+                                    ),
+                                    remaining,
+                                )
+                                mainHandler.postDelayed(this, COUNTDOWN_REFRESH_MS)
+                            }
+                        }
+                        warningCountdown?.let(mainHandler::removeCallbacks)
+                        warningCountdown = countdown
+                        mainHandler.post(countdown)
+                    }.onFailure { error ->
+                        diagnostic(
+                            activity,
+                            level = "ERROR",
+                            event = "PARENT_AUTH_WARNING_FAILED",
+                            message = error.toString(),
+                        )
                         dismissBanner(kind)
                         if (countdownGeneration == parentUnlockCountdownGeneration) onExpired()
-                        return
                     }
-                    warningBanner?.takeIf { it.kind == kind }?.update(
-                        hookText(activity, rule, "限制已触发", "Limit reached"),
-                        hookText(
-                            activity,
-                            rule,
-                            "${(remaining + 999L) / 1_000L} 秒后退出 · 家长可输入 PIN 临时放行",
-                            "Exit in ${(remaining + 999L) / 1_000L} seconds · parent PIN available",
-                        ),
-                        remaining,
-                    )
-                    mainHandler.postDelayed(this, COUNTDOWN_REFRESH_MS)
-                }
-            }
-            warningCountdown?.let(mainHandler::removeCallbacks)
-            warningCountdown = countdown
-            mainHandler.post(countdown)
+                },
+                onNotVisible = {
+                    if (countdownGeneration == parentUnlockCountdownGeneration) onExpired()
+                },
+            )
         }.onFailure {
             diagnostic(
                 activity,
@@ -2009,6 +3363,33 @@ internal class RuntimeLimiter(
                             onDenied = onDenied,
                             allowProviderRecovery = false,
                         )
+                    } else if (
+                        detail.startsWith("provider_not_ready") &&
+                        parentAuthProviderRetryGeneration != authGeneration
+                    ) {
+                        // REV-C4 / A-26: "provider not ready" is a race with the manager's own cold
+                        // start, not a verdict. Spend one retry after the standard back-off before
+                        // any denial, so the parent sees a working button instead of a dead end.
+                        parentAuthProviderRetryGeneration = authGeneration
+                        diagnostic(
+                            activity,
+                            level = "WARN",
+                            event = "RULE_PROVIDER_FOREGROUND_BOOTSTRAP_RETRY",
+                            message = "reason=$reason, detail=${detail.take(120)}, delay=${PROVIDER_BOOTSTRAP_RETRY_MILLIS}",
+                        )
+                        mainHandler.postDelayed({
+                            if (authGeneration != parentAuthGeneration) return@postDelayed
+                            if (activity.isFinishing || activity.isDestroyed) return@postDelayed
+                            if (!resumedActivities.contains(activity)) return@postDelayed
+                            beginParentAuthentication(
+                                activity = activity,
+                                rule = readRule(activity, true),
+                                reason = reason,
+                                incidentId = incidentId,
+                                onDenied = onDenied,
+                                allowProviderRecovery = true,
+                            )
+                        }, PROVIDER_BOOTSTRAP_RETRY_MILLIS)
                     } else {
                         diagnostic(
                             activity,
@@ -2333,8 +3714,15 @@ internal class RuntimeLimiter(
             cancelParentOverrideExpiry()
             return
         }
+        if (BuildConfig.MODERN_XPOSED_ENABLED && existingRuleClient == null &&
+            !parentAuthPending && !parentOverrideAwaitingTargetResume && !temporaryParentOverrideActive &&
+            parentAuthReason.isBlank()
+        ) return
+        // Apps such as Douyin keep a translucent splash window focused while the resumed activity
+        // never receives window focus. Requiring hasWindowFocus() here made the post-PIN override
+        // permanently read-only, so the target was blocked again after the 2 s activation window.
         val activationAllowed = resumedActivities.contains(activity) &&
-            !activity.isFinishing && !activity.isDestroyed && activity.hasWindowFocus()
+            !activity.isFinishing && !activity.isDestroyed
         if (activationAllowed && controlResumeCapability.isBlank()) {
             controlResumeCapability = runCatching { activity.contentResolver.call(RuleContract.CONTENT_URI,
                 RuleContract.METHOD_REGISTER_CONTROL_RESUME, packageName, Bundle().apply {
@@ -2492,14 +3880,23 @@ internal class RuntimeLimiter(
                 "This time is unavailable. Next available: $nextAllowed",
             )
         }
-        finishTarget(activity, message, statsPersisted)
+        finishTarget(activity, message, statsPersisted, scheduleRootExit = true)
     }
 
-    private fun forceExit(activity: Activity, rule: HookRule, status: ThresholdStatus) {
+    private fun forceExit(
+        activity: Activity,
+        rule: HookRule,
+        status: ThresholdStatus,
+        gateBlock: GateDecision.Block? = null,
+        /** `null` = 按规则配置取时长；显式传 `0L` 表示"这次退出不认领冷却"（S14/S17）。 */
+        cooldownDurationMillis: Long? = null,
+    ) {
         if (!guardXposedUiMode(activity, rule, "quota_exit")) return
         if (temporaryParentOverrideActive) refreshTemporaryParentOverride(activity, rule)
         if (temporaryParentOverrideActive || parentAuthPending || parentOverrideAwaitingTargetResume) return
-        if (rule.childLockEnabled && !parentUnlockOffered) {
+        if (rule.childLockEnabled && !parentUnlockOffered &&
+            !willShowEmbeddedQuotaPage(rule, status.reachedLabels)
+        ) {
             val incident = "quota:${rule.version}:${rule.groupVersion}:${status.reachedKinds.sortedBy { it.name }}"
             showParentUnlockCountdown(
                 activity,
@@ -2511,13 +3908,86 @@ internal class RuntimeLimiter(
             return
         }
         if (exitScheduled) return
-        val incidentClaim = claimQuotaIncident(activity, rule, status)
+        // A cooldown may only start when the user has no way left to extend. Otherwise the app is
+        // blocked for minutes while an extension entry the user can still use stays unreachable.
+        val inExtensionGrace = SystemClock.elapsedRealtime() < extensionGraceUntilElapsedMillis &&
+            QuotaKind.APP_DAILY !in status.reachedKinds && QuotaKind.GROUP_DAILY !in status.reachedKinds
+        // Cooldown start is decided by one policy (ForceExitReasonPolicy), not by the hook:
+        // it needs (a) a quota-driven exit, (b) no active extension window, (c) no extension the
+        // user could still buy. Unknown slot count is "maybe still purchasable" (unknown != 0).
+        val configuredCooldownMillis = cooldownDurationMillis ?: if (status.groupOnlyReached) {
+            rule.groupCooldownMillis.takeIf { rule.groupCooldownEnabled } ?: 0L
+        } else {
+            rule.cooldownMillis.takeIf { rule.cooldownEnabled } ?: 0L
+        }
+        val startsCooldown = gateBlock?.startsCooldown ?: (configuredCooldownMillis > 0L)
+        // The persisted "held once per day" counter belongs to B0/B2 (LocalCooldownStore metadata);
+        // this batch only records the decision, so the policy sees no capped reminder yet.
+        val round = extensionRound(rule)
+        val localOpportunityConsumed = BuildConfig.MODERN_XPOSED_ENABLED && localExtensionRound != round &&
+            activity.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                .getString("local_extension_presented", null) == round
+        val singleReached = status.reachedKinds.any { it == QuotaKind.APP_PER_LAUNCH || it == QuotaKind.GROUP_PER_LAUNCH }
+        val extensionPurchasable = !blockingOverlayFallback && singleReached &&
+            round.isNotEmpty() && !extensionRoundForfeited(activity, round) &&
+            round != endedExtensionRound && !localOpportunityConsumed &&
+            restrictionExtensionAction(activity, rule, true, status.reachedKinds).enabled &&
+            sessionPlanRemainingMillis() == NOT_RUNNING
+        val cooldownOutcome = ForceExitReasonPolicy.decide(
+            blockStage = gateBlock?.stage ?: GateStage.HARD_GATE,
+            startsCooldown = startsCooldown,
+            configuredDurationMillis = configuredCooldownMillis,
+            existingRemainingMillis = cooldownRemainingMillis(activity, rule),
+            extensionWindowActive = inExtensionGrace,
+            extensionPurchasable = extensionPurchasable,
+        )
+        val incidentClaim = when (cooldownOutcome) {
+            is ForceExitCooldown.ClaimCooldown -> {
+                if (cooldownOutcome.cappedByHeldCounter) {
+                    diagnostic(
+                        activity,
+                        level = "WARN",
+                        event = "COOLDOWN_HELD",
+                        message = "reason=extension_available; counter=unknown; capped=1",
+                    )
+                }
+                claimQuotaIncident(activity, rule, status, cooldownOutcome.durationMillis)
+            }
+            is ForceExitCooldown.ClaimByHeld -> {
+                // B0/B2 owns the persisted "held" counter; this batch only records the decision.
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "COOLDOWN_HELD",
+                    message = "reason=" + cooldownOutcome.reason.diagnostic +
+                        "; remaining=" + rule.extensionRemainingCount,
+                )
+                emptyQuotaIncidentClaim(rule, status)
+            }
+            is ForceExitCooldown.DeferCooldown -> {
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "COOLDOWN_DEFERRED",
+                    message = "reason=" + cooldownOutcome.reason.diagnostic +
+                        "; remainingMillis=" +
+                        (extensionGraceUntilElapsedMillis - SystemClock.elapsedRealtime()),
+                )
+                emptyQuotaIncidentClaim(rule, status)
+            }
+            ForceExitCooldown.NoCooldown -> emptyQuotaIncidentClaim(rule, status)
+        }
         if (
-            rule.limitEnforcementMode.usesBreakPage() &&
+            (rule.limitEnforcementMode.usesBreakPage() || extensionPurchasable) &&
             !blockingOverlayFallback
         ) {
             if (blockForQuota(activity, rule, status, incidentClaim)) return
             blockingOverlayFallback = true
+            if (extensionPurchasable) {
+                forfeitExtensionOnQuotaExit(activity, rule)
+                forceExit(activity, rule, status, gateBlock, cooldownDurationMillis)
+                return
+            }
         }
         exitScheduled = true
         cancelSessionPlan(dismissDialog = true)
@@ -2533,6 +4003,7 @@ internal class RuntimeLimiter(
                 0
             },
             incidentId = incidentClaim.incidentId,
+            limitHit = true,
         )
         if (rule.dailyEnabled) {
             val finalDailyUsed = authoritativeDailyTotalMillis(
@@ -2540,11 +4011,18 @@ internal class RuntimeLimiter(
                 rule,
                 activeSegmentMillisForToday(),
             )
-                .coerceAtMost(effectiveLimitMillis(rule.dailyLimitMillis))
+                // The daily allowance is a hard cap: a granted extension only buys time in the
+                // current segment, so storing usage clamped to a raised cap would let a deadline
+                // drift upward and would also inflate the persisted "used" figure.
+                .coerceAtMost(rule.dailyLimitMillis)
             writeDailyState(activity, rule, finalDailyUsed)
         }
         if (rule.perLaunchEnabled || rule.groupPerLaunchEnabled) {
-            perLaunchCommittedMs = safeAdd(perLaunchCommittedMs, segmentMs)
+            perLaunchCommittedMs = SegmentSettlementPolicy.committedMillisAfter(
+                perLaunchCommittedMs,
+                segmentMs,
+            )
+            savePersonalCycle(activity, rule)
         }
         if (rule.groupPerLaunchEnabled) {
             syncGroupPerLaunchSession(
@@ -2618,6 +4096,9 @@ internal class RuntimeLimiter(
         }
         exitScheduled = true
         cancelSessionPlan(dismissDialog = true)
+        // Settle the foreground segment before the clock stops, otherwise the last stretch of use
+        // never reaches the daily/per-launch totals.
+        if (foregroundStartedAt != NOT_RUNNING) commitActiveSegment(activity, rule)
         foregroundStartedAt = NOT_RUNNING
         foregroundDayToken = -1
         activeActivity.clear()
@@ -2636,8 +4117,8 @@ internal class RuntimeLimiter(
             hookText(
                 activity,
                 rule,
-                "冷却中，$remainingText 后可再次打开",
-                "Cooldown active. Reopen in $remainingText",
+                "冷却还剩 $remainingText，结束后仍需满足其他管控规则",
+                "Cooldown remaining: $remainingText. Other limits still apply.",
             ),
             statsPersisted,
         )
@@ -2687,7 +4168,7 @@ internal class RuntimeLimiter(
                 } else {
                     "SCHEDULE_BOUNDARY_REACHED"
                 },
-                message = "独立休息页已显示；nextAllowed=$nextAllowed, cooldownStarted=false, hitRecorded=${hit.recorded}",
+                message = "独立休息页已发起；nextAllowed=$nextAllowed, cooldownStarted=false, hitRecorded=${hit.recorded}",
             )
         }
         return true
@@ -2699,7 +4180,7 @@ internal class RuntimeLimiter(
         status: ThresholdStatus,
         incidentClaim: QuotaIncidentClaim,
     ): Boolean {
-        val token = "quota:${rule.version}:${rule.groupVersion}:${status.reachedLabels}"
+        val token = quotaRestrictionToken(rule, status.reachedLabels)
         val quotaState = RestPagePolicy.quotaState(
             claimedCooldownEndsAtMillis = incidentClaim.cooldownEndsAtMillis,
             nowMillis = System.currentTimeMillis(),
@@ -2728,6 +4209,7 @@ internal class RuntimeLimiter(
                 durationMillis = 0L,
                 launchIncrement = 0,
                 limitHitIncrement = 1,
+                incidentId = incidentClaim.incidentId,
             )
         }
         if (incidentClaim.isNewIncident) {
@@ -2738,13 +4220,19 @@ internal class RuntimeLimiter(
                 message = "达到${status.reachedLabels}阈值，执行限制页；segment=${segmentMs / 1000.0}s, incident=${incidentClaim.incidentId}, cooldownStarted=${incidentClaim.cooldownStarted}, mode=${rule.limitEnforcementMode}",
             )
         } else {
-            diagnostic(
+            reportDuplicateQuotaIncident(
                 activity,
-                event = "QUOTA_INCIDENT_DUPLICATE",
+                incidentClaim.incidentId,
                 message = "同一额度事件已处理，不重复计数或启动冷却；incident=${incidentClaim.incidentId}",
             )
         }
         return true
+    }
+
+    private fun reportDuplicateQuotaIncident(context: Context, incidentId: String, message: String) {
+        if (duplicateQuotaDiagnostics.claim(incidentId)) {
+            diagnostic(context, event = "QUOTA_INCIDENT_DUPLICATE", message = message)
+        }
     }
 
     private fun blockForCooldown(
@@ -2782,7 +4270,7 @@ internal class RuntimeLimiter(
                 activity,
                 level = "WARN",
                 event = "COOLDOWN_BLOCKED",
-                message = "冷却期间显示独立休息页；remaining=${remainingMillis / 1000.0}s",
+                message = "冷却限制已触发；remaining=${remainingMillis / 1000.0}s",
             )
         }
         return true
@@ -2792,9 +4280,205 @@ internal class RuntimeLimiter(
         if (foregroundStartedAt != NOT_RUNNING) commitActiveSegment(activity, rule)
         foregroundStartedAt = NOT_RUNNING
         foregroundDayToken = -1
+        if (sessionPlanForegroundStartedAt != NOT_RUNNING) {
+            sessionPlanRemainingMs = sessionPlanRemainingMillis()
+            sessionPlanForegroundStartedAt = NOT_RUNNING
+        }
+        mainHandler.removeCallbacks(sessionPlanDeadline)
+        mainHandler.removeCallbacks(sessionPlanWarningDeadline)
         stopTimingCallbacks()
         dismissWarning(resetForCurrentLimit = false)
         dismissScheduleWarning()
+    }
+
+    private fun personalCycleId(): String = "$personalCycleOrigin:$perLaunchCycleGeneration"
+
+    private fun restorePersonalCycle(activity: Activity, rule: HookRule) {
+        if (personalCycleLoaded) return
+        personalCycleLoaded = true
+        if (rule.groupEnabled || !rule.perLaunchEnabled) return
+        runCatching {
+            val prefs = activity.getSharedPreferences("time_stop_personal_cycle", Context.MODE_PRIVATE)
+            val savedRevision = prefs.getLong("revision", Long.MIN_VALUE)
+            val sameVersionWithFallback = rule.version > 0L && rule.version == prefs.getLong("rule_version", -1L) &&
+                (rule.runtimeRevision == RuntimeChangePolicy.UNKNOWN_REVISION || savedRevision == rule.version)
+            if ((savedRevision != effectiveRuntimeRevision(activity, rule) && !sameVersionWithFallback) ||
+                prefs.getLong("mode_generation", -1L) != rule.protectionModeGeneration
+            ) return
+            personalCycleOrigin = prefs.getString("origin", null) ?: return
+            // The first threshold calculation must not treat this restored personal identity as
+            // a live change of scope and clear the extension we just loaded.
+            loadedGroupIdentity = rule.groupIdentity()
+            perLaunchCycleGeneration = prefs.getLong("cycle", 0L)
+            perLaunchCommittedMs = prefs.getLong("used", 0L).coerceAtLeast(0L)
+            extensionsUsedThisProcess = prefs.getInt("extensions", 0).coerceAtLeast(0)
+            val boot = CooldownClock.bootCount(activity)
+            val savedBoot = prefs.getInt("boot", -1)
+            recoveredPersonalRestGapMillis = PerLaunchRestPolicy.persistedGapMillis(
+                savedBoot, boot, prefs.getLong("backgrounded", NOT_RUNNING),
+                prefs.getLong("last_activity_elapsed", NOT_RUNNING), SystemClock.elapsedRealtime(),
+                prefs.getLong("last_activity_wall", NOT_RUNNING), System.currentTimeMillis(),
+            )
+            if (boot >= 0 && savedBoot == boot) {
+                grantedExtensionMs = prefs.getLong("grant", 0L).coerceIn(0L, MAX_TOTAL_EXTENSION_MS)
+                extensionGraceUntilElapsedMillis = prefs.getLong("grant_deadline", 0L).coerceAtLeast(0L)
+                val pendingDay = prefs.getString("pending_day", null)
+                if (pendingDay != null) {
+                    pendingExtensionRequestId = prefs.getString("pending_request", null)
+                    pendingExtensionCycleId = personalCycleId()
+                    pendingExtensionDay = pendingDay
+                }
+                val savedOpening = prefs.getString("opening_identity", null)
+                val launchRequest = prefs.getString("opening_launch_request", null)
+                val planRemaining = prefs.getLong("opening_plan_remaining", NOT_RUNNING)
+                val departedAt = prefs.getLong("opening_departed", NOT_RUNNING)
+                // Consume before reuse. A later process must have its own measured departure.
+                if (savedOpening != null && prefs.edit().remove("opening_identity").commit() &&
+                    com.liuml.apptimelimiter.core.SessionRestPolicy.canRecoverAdmission(
+                        savedBoot, boot, departedAt, SystemClock.elapsedRealtime(),
+                    ) && departedAt == prefs.getLong("backgrounded", NOT_RUNNING) &&
+                    savedOpening == openingIdentity(rule) &&
+                    (!rule.dailyLaunchLimitEnabled || !launchRequest.isNullOrBlank()) &&
+                    (planRemaining == NOT_RUNNING || planRemaining in 0L..SessionPlanPolicy.MAX_DURATION_MILLIS)
+                ) {
+                    openingAdmission = OpeningAdmission(savedOpening, launchRequest)
+                    sessionPlanRemainingMs = planRemaining
+                }
+            }
+            diagnostic(activity, event = "PERSONAL_CYCLE_RESTORED",
+                message = "used=$perLaunchCommittedMs; extensions=$extensionsUsedThisProcess; boot=$boot; savedBoot=$savedBoot; recoveredRestMs=$recoveredPersonalRestGapMillis")
+        }.onFailure {
+            diagnostic(activity, level = "WARN", event = "PERSONAL_CYCLE_READ_FAILED", message = it.javaClass.simpleName)
+        }
+    }
+
+    private fun savePersonalCycle(activity: Activity, rule: HookRule, persistDepartedAdmission: Boolean = false) {
+        if (rule.groupEnabled || !rule.perLaunchEnabled) return
+        val departed = openingAdmission?.takeIf { persistDepartedAdmission && it.identity == openingIdentity(rule) }
+        val saved = runCatching {
+            activity.getSharedPreferences("time_stop_personal_cycle", Context.MODE_PRIVATE).edit()
+                .putLong("revision", effectiveRuntimeRevision(activity, rule))
+                .putLong("rule_version", rule.version)
+                .putLong("mode_generation", rule.protectionModeGeneration)
+                .putString("origin", personalCycleOrigin)
+                .putLong("cycle", perLaunchCycleGeneration)
+                .putLong("used", perLaunchCommittedMs)
+                .putInt("extensions", extensionsUsedThisProcess)
+                .putInt("boot", CooldownClock.bootCount(activity))
+                .putLong("backgrounded", processBackgroundedAtElapsedMillis)
+                .putLong("last_activity_elapsed", SystemClock.elapsedRealtime())
+                .putLong("last_activity_wall", System.currentTimeMillis())
+                .putLong("grant", grantedExtensionMs)
+                .putLong("grant_deadline", extensionGraceUntilElapsedMillis)
+                .putString("pending_request", pendingExtensionRequestId.takeIf { pendingExtensionCycleId == personalCycleId() })
+                .putString("pending_day", pendingExtensionDay.takeIf { pendingExtensionCycleId == personalCycleId() })
+                .putString("opening_identity", departed?.identity)
+                .putString("opening_launch_request", departed?.launchRequestId)
+                .putLong("opening_plan_remaining", if (departed != null) sessionPlanRemainingMs else NOT_RUNNING)
+                .putLong("opening_departed", if (departed != null) processBackgroundedAtElapsedMillis else NOT_RUNNING)
+                .commit()
+        }.getOrDefault(false)
+        if (!saved) diagnostic(activity, level = "WARN", event = "PERSONAL_CYCLE_WRITE_FAILED", message = "commit_failed")
+    }
+
+    private fun reportControlSurface(visible: Boolean) {
+        if (BuildConfig.MODERN_XPOSED_ENABLED && existingRuleClient == null) return
+        val rule = lastLoadedRule ?: return
+        val context = activeActivity.get()?.applicationContext ?: statsContext ?: return
+        val reporter = controlSurfaceReporter ?: ControlSurfaceUsageReporter(
+            context, packageName, processSessionId,
+            connectedCall = if (BuildConfig.MODERN_XPOSED_ENABLED) ::callConnected else null,
+        )
+            .also { controlSurfaceReporter = it }
+        reporter.report(visible, rule.version, rule.groupVersion, rule.protectionModeGeneration)
+    }
+
+    private fun controlUsageLines(activity: Activity, rule: HookRule, blocked: Boolean = false,
+        restriction: BlockingState? = null): List<String> {
+        val quota = thresholdStatus(activity, rule)
+        val today = LocalDate.now().toString()
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val personalMirror = if (!rule.groupEnabled && blocked) mirrorUsage(activity, packageName, nowWall) else null
+        val verifiedProvider = rule.groupDayToken == today && if (rule.groupEnabled) {
+            rule.groupDailyEnabled && rule.groupUsageVerified && rule.groupTodayUsedMillis >= 0L
+        } else rule.systemTodayUsedMillis >= 0L && rule.systemUsageMeasuredAtElapsedMillis in 1..nowElapsed
+        val trustedUsage = if (!blocked) !rule.systemUsagePending else verifiedProvider || personalMirror?.state == "fresh"
+        val quotaRemaining = quota.snapshot.quotaRemainingMillis
+        val remaining = if (!blocked) quota.remainingMillis.takeIf { quota.hasThreshold && !rule.systemUsagePending }
+        else quotaRemaining.takeIf { trustedUsage || !(rule.dailyEnabled || rule.groupDailyEnabled) }
+        val used = if (rule.groupEnabled) authoritativeGroupTodayUsedMillis(rule)
+            else authoritativeDailyTotalMillis(activity, rule, activeSegmentMillisForToday())
+        val measuredAt = when {
+            blocked && !verifiedProvider && personalMirror?.state == "fresh" -> personalMirror.measuredAtMillis
+            blocked && verifiedProvider && rule.systemUsagePending ->
+                nowWall - (nowElapsed - rule.systemUsageMeasuredAtElapsedMillis).coerceAtLeast(0L)
+            else -> null
+        }
+        val scope = restriction?.let {
+            RestrictionUsageDisplay.Scope(today, packageName, rule.groupId, rule.version, rule.groupVersion,
+                listOf(it.token, it.roundAtBlock, rule.protectionModeGeneration.toString()))
+        }
+        val verified = used.takeIf { trustedUsage && it >= 0L }?.let { VerifiedDailyUsage(it, measuredAt) }
+        val displayUsed = if (scope == null) verified else restrictionDailyUsage.resolve(scope, nowElapsed, verified)
+        val displayRemaining = if (scope == null) remaining else {
+            restrictionRemainingUsage.resolve(scope, nowElapsed, remaining?.takeIf { it >= 0L })
+        }
+        return com.liuml.apptimelimiter.core.ControlUsageSnapshot(
+            sourceName = rule.groupName.takeIf { rule.groupEnabled },
+            usedMillis = displayUsed?.millis,
+            measuredAtMillis = displayUsed?.measuredAtMillis,
+            remainingMillis = displayRemaining,
+            launchUsed = rule.dailyLaunchUsed.takeIf { rule.dailyLaunchLimitEnabled && !rule.groupEnabled },
+            launchLimit = rule.dailyLaunchLimit.takeIf { rule.dailyLaunchLimitEnabled && !rule.groupEnabled },
+        ).lines(isEnglish(activity, rule), restriction = blocked)
+    }
+
+    private fun showFocusControl(activity: Activity, rule: HookRule, state: com.liuml.apptimelimiter.core.PomodoroState) {
+        val key = "focus:${state.runId}:${state.generation}"
+        if (focusSessionKey != key) {
+            controlHost.clear()
+            focusPanel = null
+            focusPanelActivity.clear()
+            focusSessionKey = key
+            runCatching { mediaPauseController.pauseCommonMedia() }
+            diagnostic(activity, event = "POMODORO_FOCUS_BLOCKED", message = "phase=${state.phase};quotas_not_recorded=true")
+        }
+        fun external() {
+            controlHost.forceExternal()
+            val bridge = runCatching {
+                com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(activity,
+                    ModuleUid.resolve(activity)) {
+                    focusSessionKey == key
+                }
+            }.getOrNull()
+            val transport = Bundle().apply { putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, bridge) }
+            if (runCatching {
+                activity.startActivity(FocusBlockActivity.createIntent(activity, packageName, state)
+                    .putExtra("focus_exit_bridge", transport)
+                    .putStringArrayListExtra(FocusBlockActivity.EXTRA_USAGE_LINES, ArrayList(controlUsageLines(activity, rule, blocked = true))))
+            }.isFailure) leaveTargetByUser(activity, "focus_surface_unavailable")
+        }
+        if (controlHost.usesExternal(key)) { external(); return }
+        if (focusPanel == null || focusPanelActivity.get() !== activity) {
+            val panel = com.liuml.apptimelimiter.ui.WindowRestrictionPanel(activity,
+                com.liuml.apptimelimiter.ui.TargetUiPalette.resolve(activity, rule.themeMode, rule.themeColor),
+                isEnglish(activity, rule), onExit = {
+                    if (focusSessionKey == key && focusPanelActivity.get() === activity)
+                        leaveTargetByUser(activity, "focus_panel_exit")
+                }, onPin = {}, onExtend = {})
+            focusPanel = panel
+            focusPanelActivity = WeakReference(activity)
+            if (!controlHost.show(activity, key, panel, ::external)) { external(); return }
+        } else {
+            focusPanel?.let { controlHost.show(activity, key, it, ::external) }
+        }
+        val label = runCatching { activity.packageManager.getApplicationLabel(activity.applicationInfo).toString() }
+            .getOrDefault(packageName)
+        val remaining = (state.phaseEndElapsed - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+        focusPanel?.setAppIdentity(packageName, label)
+        focusPanel?.setUsageLines(controlUsageLines(activity, rule, blocked = true))
+        focusPanel?.updateFocus(remaining, busy = false)
     }
 
     private fun showBlockingOverlay(
@@ -2803,18 +4487,82 @@ internal class RuntimeLimiter(
         rule: HookRule = checkNotNull(lastLoadedRule),
     ): Boolean {
         val previous = blockingState
-        if (com.liuml.apptimelimiter.core.WindowRestrictionPolicy.useEmbeddedPanel(
-                com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.activityMode(activity))) {
-            return showWindowRestriction(activity, state, rule)
+        val roundAtBlock = previous?.takeIf { it.token == state.token }?.roundAtBlock ?: extensionRound(rule)
+        val scopedState = state.copy(roundAtBlock = roundAtBlock)
+        // Resolve the input-owning Activity before attaching, including during splash handoff.
+        if (shouldEmbedRestriction(state.token)) {
+            return showWindowRestriction(activity, scopedState, rule)
         }
         detachBlockingOverlay()
-        return showExternalBreakPage(activity, state, rule, previous)
+        return showExternalBreakPage(activity, scopedState, rule, previous)
     }
 
-    private fun showWindowRestriction(activity: Activity, state: BlockingState, rule: HookRule): Boolean {
+    private fun shouldEmbedRestriction(token: String): Boolean =
+        windowRestrictionPanel != null || !controlHost.usesExternal("restriction:$token")
+
+    private fun quotaRestrictionToken(rule: HookRule, labels: String): String =
+        "quota:${rule.version}:${rule.groupVersion}:$labels"
+
+    private fun willShowEmbeddedQuotaPage(rule: HookRule, labels: String): Boolean =
+        BuildConfig.MODERN_XPOSED_ENABLED && rule.limitEnforcementMode.usesBreakPage() &&
+            !blockingOverlayFallback && shouldEmbedRestriction(quotaRestrictionToken(rule, labels))
+
+    /** A standalone page cannot cover a floating/split window, so windowed targets embed. */
+    private fun targetIsWindowed(activity: Activity): Boolean = runCatching {
+        com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.activityMode(activity) ==
+            com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED
+    }.getOrDefault(false)
+
+    /**
+     * A panel only receives touches in the window that owns input focus. Hosts such as 抖音 can
+     * keep a translucent splash Activity focused while another Activity is resumed, so attaching
+     * to the resumed caller alone produced a visible but unresponsive panel.
+     */
+    private fun resolveRestrictionHost(requested: Activity): Activity {
+        val newest = lastResumedActivity?.get()?.takeIf {
+            resumedActivities.contains(it) && !it.isFinishing && !it.isDestroyed
+        }
+        val attached = windowRestrictionActivity.get()?.takeIf {
+            resumedActivities.contains(it) && !it.isFinishing && !it.isDestroyed &&
+                windowRestrictionPanel?.isActuallyVisible() == true
+        }
+        if (attached?.hasWindowFocus() == true) return attached
+        if (newest != null && newest.hasWindowFocus()) return newest
+        if (!requested.isFinishing && !requested.isDestroyed && requested.hasWindowFocus()) return requested
+        val focused = resumedActivities.firstOrNull {
+            it !== requested && !it.isFinishing && !it.isDestroyed && it.hasWindowFocus()
+        }
+        // A transient focus gap is not a handoff. Keep the visible surface until another
+        // target window owns input or the current host actually becomes unavailable.
+        return focused ?: attached ?: newest ?: requested
+    }
+
+    private fun showWindowRestriction(requestedActivity: Activity, state: BlockingState, rule: HookRule): Boolean {
+        val activity = resolveRestrictionHost(requestedActivity)
+        blockingState = state
         val newPanel = windowRestrictionPanel == null || windowRestrictionActivity.get() !== activity
         if (newPanel) {
+            // Rebuilds replace the whole view tree, so any tap that lands between detach and
+            // attach is lost. Logging the reason makes a "needed several taps" report traceable.
+            diagnostic(
+                activity,
+                event = "WINDOW_RESTRICTION_REBUILD",
+                message = "token=${state.token}; previousPanel=${windowRestrictionPanel != null}; " +
+                    "hostChanged=${windowRestrictionActivity.get() !== activity}; " +
+                    "requested=${requestedActivity.javaClass.simpleName}; host=${activity.javaClass.simpleName}; " +
+                    "focus=${activity.hasWindowFocus()}",
+            )
+            if (activity !== requestedActivity) {
+                diagnostic(
+                    activity,
+                    event = "WINDOW_RESTRICTION_HOST",
+                    message = "requested=${requestedActivity.javaClass.simpleName}; " +
+                        "host=${activity.javaClass.simpleName}; focus=${activity.hasWindowFocus()}; " +
+                        "resumed=${resumedActivities.size}",
+                )
+            }
             detachBlockingOverlay()
+            blockingState = state
             val panel = com.liuml.apptimelimiter.ui.WindowRestrictionPanel(activity,
                 com.liuml.apptimelimiter.ui.TargetUiPalette.resolve(activity, rule.themeMode, rule.themeColor),
                 isEnglish(activity, rule),
@@ -2828,15 +4576,60 @@ internal class RuntimeLimiter(
                         beginParentAuthentication(activity, latest, current.reason.name, current.token)
                     }
                 },
-                onExtend = { extendWindowRestriction(activity) })
-            if (!runCatching { com.liuml.apptimelimiter.ui.WindowRestrictionPanel.attach(activity, panel) }.getOrDefault(false)) return false
+                onExtend = {})
+            val attached = runCatching {
+                controlHost.show(activity, "restriction:${state.token}", panel) {
+                    val current = blockingState
+                    if (windowRestrictionPanel === panel && current != null) {
+                        if (current.warningExtension != null) {
+                            finishWarningExtension(activity, readRule(activity, true), leave = false)
+                            return@show
+                        }
+                        detachBlockingOverlay()
+                        blockingState = current
+                        val latest = readRule(activity, true)
+                        if (!showExternalBreakPage(activity, current, latest, current)) {
+                            exitWithoutVisibleUi(activity, latest, current, cause = "launch_failed")
+                        }
+                    }
+                }
+            }.getOrDefault(false)
+            if (!attached) {
+                runCatching { panel.detach() }
+                windowRestrictionPanel = null
+                windowRestrictionActivity.clear()
+                windowRestrictionBusy = false
+                windowRestrictionVisibilityConfirmed = false
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "WINDOW_RESTRICTION_NOT_VISIBLE",
+                    message = "task=${activity.taskId}; reason=embedded_panel_attach_failed; fallback=external_break_page",
+                )
+                return state.warningExtension == null && showExternalBreakPage(activity, state, rule, previous = state)
+            }
             windowRestrictionPanel = panel
             windowRestrictionActivity = WeakReference(activity)
+            windowRestrictionVisibilityConfirmed = false
+            // The attach-time host may still be waiting for window focus (a translucent splash
+            // often owns it). Touches only reach the focused window, so re-check shortly after.
+            mainHandler.postDelayed(Runnable { migrateRestrictionHostIfNeeded() }, RESTRICTION_HOST_RECHECK_MILLIS)
+            mainHandler.postDelayed(
+                Runnable { fallBackWhenRestrictionHostUnfocused(panel, state) },
+                RESTRICTION_FOCUS_FALLBACK_MILLIS,
+            )
+            // One bounded line per panel, never per refresh.
+            diagnostic(
+                activity,
+                event = "WINDOW_RESTRICTION_CONTEXT",
+                message = "task=${activity.taskId}; windowed=${targetIsWindowed(activity)}; " +
+                    "multi=${activity.isInMultiWindowMode}; pip=${activity.isInPictureInPictureMode}; " +
+                    "mode=${rule.controlPresentation}; " +
+                    "config=${activity.resources.configuration.toString().take(160)}",
+            )
             // Pause tracked media only in this target; never send global media keys.
             runCatching { mediaPauseController.pauseCommonMedia() }
-            diagnostic(activity, event = "WINDOW_RESTRICTION_SHOWN", message = "task=${activity.taskId}; no new task")
         }
-        blockingState = state
         val message = when (state.reason) {
             LimitBlockReason.SCHEDULE -> hookText(activity, rule,
                 "当前不在可用时段。${formatNextTransition(activity, rule, evaluateSchedule(rule))}",
@@ -2845,14 +4638,146 @@ internal class RuntimeLimiter(
                 "冷却中，剩余 ${formatCooldownRemaining(activity, rule, cooldownRemainingMillis(activity, rule))}",
                 "Cooldown remaining: ${formatCooldownRemaining(activity, rule, cooldownRemainingMillis(activity, rule))}")
             LimitBlockReason.QUOTA -> com.liuml.apptimelimiter.core.RestrictionReasonText.details(thresholdStatus(activity, rule).snapshot, isEnglish(activity, rule))
+            LimitBlockReason.DAILY_LAUNCH_LIMIT -> com.liuml.apptimelimiter.core.RestrictionReasonText.details(thresholdStatus(activity, rule).snapshot, isEnglish(activity, rule))
         }
-        windowRestrictionPanel?.update(hookText(activity, rule, "使用已暂停", "Usage paused"), message,
-            rule.childLockEnabled, canExtendWindowRestriction(activity, rule), windowRestrictionBusy || parentAuthPending || extensionActionInFlight)
+        val english = isEnglish(activity, rule)
+        val snapshot = thresholdStatus(activity, rule).snapshot.copy(
+            scheduleBlocked = !evaluateSchedule(rule).allowed,
+            cooldownRemainingMillis = cooldownRemainingMillis(activity, rule),
+        )
+        val forecast = com.liuml.apptimelimiter.core.RuleAvailabilityPolicy.forecast(
+            snapshot, ZonedDateTime.now(), scheduleConstraints(rule),
+            cooldownEndsAtMillis = state.cooldownEndsAtMillis.takeIf { it > 0L },
+        )
+        val copy = com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy.copy(
+            snapshot, forecast, hookText(activity, rule, "使用已暂停", "Usage paused"), message, english,
+        )
+        val extension = windowExtensionAction(activity, rule)
+        windowRestrictionPanel?.setAppIdentity(packageName)
+        windowRestrictionPanel?.setUsageLines(controlUsageLines(activity, rule, blocked = true, restriction = state))
+        windowRestrictionPanel?.setRestrictionDetails(copy.details)
+        if (newPanel) windowRestrictionPanel?.setAuxiliaryCopy(
+            timeQuote(activity, rule, "restriction:${state.token}"),
+            com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy.backgroundMediaHint(english),
+        )
+        windowRestrictionPanel?.update(
+            if (state.warningExtension != null) hookText(activity, rule, "选择延时时长", "Choose how long to extend") else copy.title,
+            if (state.warningExtension != null) "" else copy.message,
+            rule.childLockEnabled && state.warningExtension == null,
+            extension.visible,
+            windowRestrictionBusy || parentAuthPending || (extensionActionInFlight && extension.enabled),
+            extensionLabel = com.liuml.apptimelimiter.core.RestrictionActionPolicy
+                .extensionLabel(rule.extensionMillis / 1_000L, english),
+            extensionDetail = com.liuml.apptimelimiter.core.RestrictionActionPolicy.extensionDetail(
+                extension, rule.extensionRemainingCount, windowExtensionSessionRemaining(rule), english,
+            ),
+            extensionEnabled = extension.enabled,
+        )
+        val round = extensionRound(rule)
+        val panel = windowRestrictionPanel
+        if (panel != null && round.isNotBlank() && extensionChoiceFlow?.session != round) {
+            extensionChoiceFlow?.detach()
+            val local = if (BuildConfig.MODERN_XPOSED_ENABLED) {
+                if (localExtensionRound != round || localExtensionChoice == null) {
+                    val prefs = activity.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+                    val key = "local_extension_presented"
+                    localExtensionRound = round
+                    localExtensionChoice = com.liuml.apptimelimiter.ui.LocalExtensionChoice(
+                        (rule.extensionMillis / 60_000L).toInt().coerceIn(1, 30),
+                    ) { !rule.groupEnabled && prefs.edit().putString(key, round).commit() }
+                    if (prefs.getString(key, null) == round) {
+                        localExtensionChoice?.state = com.liuml.apptimelimiter.core.ExtensionOpportunity(
+                            phase = com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.CLOSED,
+                            untimedChoice = true,
+                        )
+                    }
+                }
+                localExtensionChoice
+            } else null
+            extensionChoiceFlow = com.liuml.apptimelimiter.ui.ExtensionChoiceFlow(
+                activity, packageName, panel, round,
+                processSessionId, quotaIncidentId(rule, thresholdStatus(activity, rule)).orEmpty(),
+                eligible = {
+                    windowRestrictionActivity.get() === activity && resumedActivities.contains(activity) &&
+                        endedExtensionRound != round && !extensionRoundForfeited(activity, round) &&
+                        !exitScheduled && !windowRestrictionBusy && !parentAuthPending &&
+                        (!rule.groupEnabled || local == null || local.state.phase != com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.NEW) &&
+                        lastLoadedRule?.let { latest ->
+                            extensionRound(latest) == round && windowExtensionAction(activity, latest).enabled &&
+                                sessionPlanRemainingMillis() == NOT_RUNNING
+                        } == true
+                },
+                onConfirm = { confirmation -> extendWindowRestriction(activity, confirmation) },
+                onEnded = {
+                    mainHandler.post {
+                        val latest = readRule(activity, true)
+                        if (state.warningExtension != null) {
+                            if (blockingState?.token == state.token) finishWarningExtension(activity, latest, leave = true)
+                            return@post
+                        }
+                        if (blockingState?.token != state.token || extensionRound(latest) != round ||
+                            blockingState?.reason != LimitBlockReason.QUOTA
+                        ) return@post
+                        forfeitExtensionOnQuotaExit(activity, latest)
+                        val currentHost = windowRestrictionActivity.get()
+                        if (currentHost != null && resumedActivities.contains(currentHost)) {
+                            if (latest.limitEnforcementMode.usesBreakPage()) {
+                                claimEndedExtensionCooldown(currentHost, latest, round)
+                                enforceBlockingConditions(currentHost, latest, false, true)
+                            } else finishDirectQuotaPage(currentHost, latest)
+                        }
+                    }
+                },
+                local = local,
+                submissionEligible = {
+                    windowRestrictionActivity.get() === activity && resumedActivities.contains(activity) &&
+                        !exitScheduled && lastLoadedRule?.let { latest ->
+                            extensionRound(latest) == round && windowExtensionAction(activity, latest).enabled &&
+                                sessionPlanRemainingMillis() == NOT_RUNNING
+                        } == true
+                },
+            )
+        }
+        if (BuildConfig.MODERN_XPOSED_ENABLED && rule.groupEnabled && state.warningExtension == null &&
+            round.isNotBlank() && panel != null && extension.enabled && groupRestrictionReservationRound != round
+        ) {
+            val choice = localExtensionChoice
+            panel.post {
+                if (windowRestrictionPanel !== panel || !panel.isActuallyVisible() || !activity.hasWindowFocus() ||
+                    blockingState?.token != state.token || groupRestrictionReservationRound == round ||
+                    groupEntryAttempt?.round == round || endedExtensionRound == round ||
+                    choice?.state?.phase != com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.NEW
+                ) return@post
+                groupRestrictionReservationRound = round
+                reserveGroupExtensionEntry(activity, rule, round, 0L) { entryDeadline ->
+                    if (windowRestrictionPanel !== panel || blockingState?.token != state.token ||
+                        localExtensionChoice !== choice || lastLoadedRule?.let { extensionRound(it) } != round
+                    ) return@reserveGroupExtensionEntry false
+                    if (entryDeadline != null && activity.hasWindowFocus()) {
+                        choice.state = choice.state.copy(
+                            phase = com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.ENTRY,
+                            deadline = entryDeadline,
+                        )
+                        extensionChoiceFlow?.refresh()
+                        true
+                    } else {
+                        extensionChoiceFlow?.close()
+                        false
+                    }
+                }
+            }
+        }
+        controlHost.onRestrictionBack = { extensionChoiceFlow?.close() }
+        extensionChoiceFlow?.refresh()
+        controlHost.setVerificationHandoff(parentAuthPending || parentOverrideAwaitingTargetResume)
+        windowRestrictionVisibilityConfirmed = windowRestrictionPanel?.isActuallyVisible() == true
         if (windowRestrictionRefresh == null) {
             val refresh = Runnable {
                 windowRestrictionRefresh = null
                 if (windowRestrictionActivity.get() !== activity || !resumedActivities.contains(activity) ||
                     activity.isFinishing || activity.isDestroyed || parentAuthPending || windowRestrictionBusy) return@Runnable
+                // A splash-to-main handover can leave the panel on the window that lost focus.
+                if (migrateRestrictionHostIfNeeded()) return@Runnable
                 val latest = readRule(activity, true)
                 refreshTemporaryParentOverride(activity, latest)
                 if (temporaryParentOverrideActive || latest.protectionMode != ProtectionMode.XPOSED) {
@@ -2869,23 +4794,230 @@ internal class RuntimeLimiter(
     }
 
     private fun canExtendWindowRestriction(activity: Activity, rule: HookRule): Boolean =
-        com.liuml.apptimelimiter.core.WindowRestrictionPolicy.canExtend(rule.extensionEnabled,
-            rule.hasSchedule() && !evaluateSchedule(rule).allowed, cooldownRemainingMillis(activity, rule), rule.extensionRemainingCount)
+        !extensionRoundForfeited(activity, extensionRound(rule)) && windowExtensionAction(activity, rule).enabled
 
-    private fun extendWindowRestriction(activity: Activity) {
-        val current = blockingState ?: return
-        if (windowRestrictionBusy || extensionActionInFlight || parentAuthPending || windowRestrictionActivity.get() !== activity) return
-        val latest = readRule(activity, true)
-        if (latest.version != current.ruleVersion || latest.groupVersion != current.groupVersion ||
-            !guardXposedUiMode(activity, latest, "window_extension") || !canExtendWindowRestriction(activity, latest)) {
-            windowRestrictionPanel?.showStatus(hookText(activity, latest, "当前限制不能延时", "This restriction cannot be extended"))
+    /**
+     * An embedded panel cannot receive taps while another window (usually a translucent splash)
+     * owns input focus. If that state persists, the standalone page - which owns a focusable
+     * window of its own - is the only surface whose buttons actually work.
+     */
+    private fun fallBackWhenRestrictionHostUnfocused(
+        panel: com.liuml.apptimelimiter.ui.WindowRestrictionPanel,
+        state: BlockingState,
+    ) {
+        if (blockingState?.token != state.token || windowRestrictionPanel !== panel) return
+        if (windowRestrictionActivity.get() == null) return
+        if (migrateRestrictionHostIfNeeded()) return
+        val host = windowRestrictionActivity.get() ?: return
+        if (lastResumedActivity?.get() === host || host.hasWindowFocus()) return
+        if (resumedActivities.contains(host) && panel.isActuallyVisible()) return
+        if (state.warningExtension != null) {
+            finishWarningExtension(host, readRule(host, true), leave = false)
             return
         }
+        diagnostic(
+            host,
+            level = "WARN",
+            event = "WINDOW_RESTRICTION_UNFOCUSED_FALLBACK",
+            message = "host=${host.javaClass.simpleName}; " +
+                "coveredBy=${lastResumedActivity?.get()?.javaClass?.simpleName}; token=${state.token}; " +
+                "fallback=external_break_page",
+        )
+        detachBlockingOverlay()
+        showExternalBreakPage(host, state, readRule(host, true), state)
+    }
+
+    /**
+     * Touches are delivered to the window that owns input focus. When the panel was mounted on an
+     * Activity that does not hold focus, taps appear to do nothing until the focused window
+     * happens to change. Move the panel to whatever target Activity actually has focus.
+     */
+    private fun migrateRestrictionHostIfNeeded(): Boolean {
+        val attached = windowRestrictionActivity.get() ?: return false
+        val state = blockingState ?: return false
+        val newest = lastResumedActivity?.get()
+        val focused = resolveRestrictionHost(newest ?: attached).takeIf { it !== attached }
+        if (focused == null) {
+            // Throttled: explains a panel that is visible but never receives a tap.
+            val now = SystemClock.elapsedRealtime()
+            if (now - restrictionHostProbeAt >= 5_000L) {
+                restrictionHostProbeAt = now
+                val first = resumedActivities.anyOrNull()
+                val resumedSignature = "count=${resumedActivities.size}; " +
+                    "first=${first?.javaClass?.simpleName}@${first?.hasWindowFocus()}; " +
+                    "newest=${newest?.javaClass?.simpleName}"
+                diagnostic(
+                    attached,
+                    level = "INFO",
+                    event = "WINDOW_RESTRICTION_HOST_PROBE",
+                    message = "attached=${attached.javaClass.simpleName}; " +
+                        "attachedFocus=${attached.hasWindowFocus()}; " +
+                        resumedSignature,
+                )
+            }
+            return false
+        }
+        diagnostic(
+            attached,
+            event = "WINDOW_RESTRICTION_HOST_MOVED",
+            message = "from=${attached.javaClass.simpleName}; to=${focused.javaClass.simpleName}; " +
+                "token=${state.token}",
+        )
+        showWindowRestriction(focused, state, readRule(focused, true))
+        return true
+    }
+
+    /** One presentation decision for the button, its helper text and its enabled state. */
+    private fun windowExtensionAction(
+        activity: Activity,
+        rule: HookRule,
+    ) = restrictionExtensionAction(
+        activity, rule, blockingState?.reason == LimitBlockReason.QUOTA &&
+            !extensionRoundForfeited(activity, extensionRound(rule)),
+        blockingState?.reachedKinds.orEmpty(),
+    )
+
+    private fun restrictionExtensionAction(
+        activity: Activity,
+        rule: HookRule,
+        offersExtension: Boolean,
+        reachedKinds: Set<QuotaKind>,
+    ): com.liuml.apptimelimiter.core.ExtensionActionState {
+        return com.liuml.apptimelimiter.core.RestrictionActionPolicy.extensionAction(
+            extensionEnabled = rule.extensionEnabled && rule.extensionMillis > 0L,
+            stateOffersExtension = offersExtension,
+            dailyLaunchBlocked = launchLimitBlocksExtension(rule),
+            dailyTimeBlocked = QuotaKind.APP_DAILY in reachedKinds || QuotaKind.GROUP_DAILY in reachedKinds,
+            scheduleBlocked = rule.hasSchedule() && !evaluateSchedule(rule).allowed,
+            cooldownRemainingMillis = cooldownRemainingMillis(activity, rule),
+            // Int.MAX_VALUE is HookRule's "not supplied" default; never render it as a balance.
+            remainingToday = rule.extensionRemainingCount.takeIf { it in 0..rule.extensionDailyLimit },
+            // The Hook consumes session slots itself, so this is the exact per-session remainder.
+            remainingSession = (rule.extensionSessionLimit - extensionsUsedThisProcess).coerceAtLeast(0),
+        )
+    }
+
+    private fun windowExtensionSessionRemaining(rule: HookRule): Int =
+        (rule.extensionSessionLimit - extensionsUsedThisProcess).coerceAtLeast(0)
+
+    private fun extensionRound(rule: HookRule): String =
+        if (rule.groupEnabled) sharedGroupSessionId.takeIf { rule.groupPerLaunchEnabled }.orEmpty()
+        else personalCycleId().takeIf { rule.perLaunchEnabled }.orEmpty()
+
+    private fun extensionRoundForfeited(context: Context, round: String): Boolean =
+        round.isNotBlank() && context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+            .getString("extension_forfeited_round", null) == round
+
+    private fun forfeitExtensionOnQuotaExit(activity: Activity, rule: HookRule) {
+        val round = extensionRound(rule)
+        if (round.isBlank() || extensionRoundForfeited(activity, round)) return
+        endedExtensionRound = round
+        val saved = activity.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).edit()
+            .putString("extension_forfeited_round", round).commit()
+        diagnostic(activity, if (saved) "INFO" else "WARN", "EXTENSION_FORFEITED",
+            "round=$round; persisted=$saved")
+        if (rule.groupEnabled) {
+            val app = activity.applicationContext
+            val session = processSessionId
+            val incident = "group-launch|${rule.groupId}|$round"
+            localExtensionIo.execute {
+                runCatching {
+                    app.contentResolver.call(
+                        RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY, packageName,
+                        Bundle().apply {
+                            putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
+                            putString(RuleContract.KEY_PROCESS_SESSION_ID, session)
+                            putString(RuleContract.KEY_INCIDENT_ID, incident)
+                            putString(RuleContract.KEY_EXTENSION_ACTION, "forfeit")
+                            putString(RuleContract.KEY_DAY_TOKEN, LocalDate.now().toString())
+                            putInt(RuleContract.KEY_EXTENSION_BOOT, CooldownClock.bootCount(app))
+                            putString(RuleContract.KEY_EXTENSION_AUTHORITY_IDENTITY,
+                                "${rule.version}|${rule.groupVersion}|${rule.protectionModeGeneration}")
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    private fun claimEndedExtensionCooldown(activity: Activity, rule: HookRule, round: String): Long {
+        val state = blockingState ?: return 0L
+        if (state.reason != LimitBlockReason.QUOTA || round.isBlank() || extensionRound(rule) != round ||
+            !rule.enabled || rule.protectionMode != ProtectionMode.XPOSED || rule.pomodoroBlocked ||
+            temporaryParentOverrideActive || parentAuthPending || extensionActionInFlight ||
+            SystemClock.elapsedRealtime() < extensionGraceUntilElapsedMillis ||
+            sessionPlanRemainingMillis() != NOT_RUNNING ||
+            cooldownRemainingMillis(activity, rule) > 0L ||
+            (rule.hasSchedule() && !evaluateSchedule(rule).allowed)
+        ) return 0L
+        val status = thresholdStatus(activity, rule)
+        if (status.reachedKinds.none { it == QuotaKind.APP_PER_LAUNCH || it == QuotaKind.GROUP_PER_LAUNCH }) return 0L
+        val duration = if (status.groupOnlyReached) {
+            rule.groupCooldownMillis.takeIf { rule.groupCooldownEnabled } ?: 0L
+        } else {
+            rule.cooldownMillis.takeIf { rule.cooldownEnabled } ?: 0L
+        }
+        if (duration <= 0L) return 0L
+        val claim = claimQuotaIncident(activity, rule, status, duration)
+        if (claim.cooldownEndsAtMillis <= System.currentTimeMillis()) return 0L
+        blockingState = state.copy(reason = LimitBlockReason.COOLDOWN, cooldownEndsAtMillis = claim.cooldownEndsAtMillis)
+        return claim.cooldownEndsAtMillis
+    }
+
+    private fun extendWindowRestriction(
+        activity: Activity,
+        confirmation: com.liuml.apptimelimiter.ui.ExtensionConfirmation,
+    ) {
+        val current = blockingState
+        if (current == null) {
+            diagnostic(activity, level = "WARN", event = "EXTENSION_TAP_IGNORED", message = "reason=no_blocking_state")
+            return
+        }
+        val host = windowRestrictionActivity.get()
+        if (windowRestrictionBusy || extensionActionInFlight || parentAuthPending || host !== activity) {
+            // A dropped tap used to be invisible; without this line "tap three times" has no trail.
+            diagnostic(
+                activity,
+                level = "INFO",
+                event = "EXTENSION_TAP_IGNORED",
+                message = "busy=$windowRestrictionBusy; inFlight=$extensionActionInFlight; " +
+                    "parentAuth=$parentAuthPending; hostMatch=${host === activity}; token=${current.token}",
+            )
+            return
+        }
+        val latest = readRule(activity, true)
+        val sameRule = latest.version == current.ruleVersion && latest.groupVersion == current.groupVersion
+        val modeOk = guardXposedUiMode(activity, latest, "window_extension")
+        val extendable = canExtendWindowRestriction(activity, latest)
+        if (!sameRule || !modeOk || !extendable || extensionRound(latest) != confirmation.session) {
+            diagnostic(
+                activity,
+                level = "INFO",
+                event = "EXTENSION_TAP_BLOCKED",
+                message = "sameRule=$sameRule; mode=$modeOk; extendable=$extendable; " +
+                    "rule=${latest.version}/${latest.groupVersion}; blocked=${current.ruleVersion}/${current.groupVersion}",
+            )
+            windowRestrictionPanel?.showStatus(hookText(activity, latest, "当前限制不能延时", "This restriction cannot be extended"))
+            extensionChoiceFlow?.submissionFinished(allowReselect = false)
+            return
+        }
+        diagnostic(
+            activity,
+            event = "EXTENSION_TAP_ACCEPTED",
+            message = "token=${current.token}; remainingToday=${latest.extensionRemainingCount}; " +
+                "usedThisProcess=$extensionsUsedThisProcess",
+        )
         extensionActionInFlight = true
+        pendingExtensionChoice = confirmation
+        if (BuildConfig.MODERN_XPOSED_ENABLED) {
+            submitLocalExtension(activity, latest, current, confirmation)
+            return
+        }
         val result = grantExtension(activity, latest)
         if (result != ExtensionActionResult.RECOVERING_PROVIDER) extensionActionInFlight = false
-        if (result == ExtensionActionResult.GRANTED) extensionsUsedThisProcess++
-        else windowRestrictionPanel?.showStatus(hookText(activity, latest, "延时未完成，请稍后重试", "Extension was not granted. Try again."))
+        if (result == ExtensionActionResult.RECOVERING_PROVIDER) {
+            windowRestrictionPanel?.showStatus(hookText(activity, latest, "正在确认延时请求", "Checking your extension request"))
+        }
     }
 
     private fun exitWindowRestriction(activity: Activity) {
@@ -2893,6 +5025,21 @@ internal class RuntimeLimiter(
         if (windowRestrictionBusy || parentAuthPending || extensionActionInFlight) return
         val latest = readRule(activity, true)
         if (!guardXposedUiMode(activity, latest, "window_exit")) return
+        if (state.warningExtension != null) {
+            finishWarningExtension(activity, latest, leave = true)
+            return
+        }
+        if (state.reason == LimitBlockReason.QUOTA && !latest.limitEnforcementMode.usesBreakPage()) {
+            finishDirectQuotaPage(activity, latest)
+            return
+        }
+        if (state.reason == LimitBlockReason.QUOTA && state.reachedKinds.any {
+                it == QuotaKind.APP_PER_LAUNCH || it == QuotaKind.GROUP_PER_LAUNCH
+            }) {
+            forfeitExtensionOnQuotaExit(activity, latest)
+            claimEndedExtensionCooldown(activity, latest, extensionRound(latest))
+        }
+        extensionChoiceFlow?.close()
         windowRestrictionBusy = true
         windowRestrictionPanel?.update(hookText(activity, latest, "正在关闭窗口", "Closing window"), "", false, false, true)
         val bridge = com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(activity, Process.myUid()) {
@@ -2912,7 +5059,351 @@ internal class RuntimeLimiter(
             }
         }
         if (!com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.request(bridge, mainHandler, ::finish)) finish(0)
-        mainHandler.postDelayed({ finish(0) }, 2_000L)
+        // TargetTaskExitBridge confirms task removal asynchronously and may need up to
+        // three seconds on OEM task managers. Keep the panel busy until that confirmation
+        // window expires instead of reporting a false failure while the window is closing.
+        mainHandler.postDelayed({ finish(0) }, com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.CONFIRMATION_TIMEOUT_MILLIS)
+    }
+
+    private val localExtensionIo = java.util.concurrent.Executors.newFixedThreadPool(2) { task ->
+        Thread(task, "TimeStop-ExtensionClaim").apply { isDaemon = true }
+    }
+    private var localRecoveryResult: ((Int, Intent?) -> Unit)? = null
+    private var localRecoveryRequestCode: Int? = null
+
+    fun onExtensionBootstrapResult(request: Int, result: Int, data: Intent?) {
+        if (request == localRecoveryRequestCode) localRecoveryResult?.invoke(result, data)
+    }
+
+    private fun submitLocalExtension(
+        activity: Activity, rule: HookRule, state: BlockingState,
+        confirmation: com.liuml.apptimelimiter.ui.ExtensionConfirmation,
+    ) {
+        val generation = ++extensionActionGeneration
+        val request = confirmation.requestId
+        diagnostic(activity, event = "EXTENSION_LOCAL_SUBMISSION",
+            message = "attempt=$generation;minutes=${confirmation.minutes};phase=confirm")
+        val incident = if (state.warningExtension != null) {
+            if (rule.groupEnabled) "group-launch|${rule.groupId}|${confirmation.session}"
+            else "app-launch|$packageName|${confirmation.session}"
+        } else quotaIncidentId(rule, thresholdStatus(activity, rule)).orEmpty()
+        val boot = CooldownClock.bootCount(activity)
+        val app = activity.applicationContext
+        val params = Bundle().apply {
+            putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+            putString(RuleContract.KEY_EXTENSION_SESSION_ID, confirmation.session)
+            putString(RuleContract.KEY_EXTENSION_REQUEST_ID, request)
+            putString(RuleContract.KEY_DAY_TOKEN, confirmation.day)
+            putString(RuleContract.KEY_INCIDENT_ID, incident)
+            putString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_ID, dailyLaunchAdmissionRequest)
+            putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_LOCAL)
+            putInt(RuleContract.KEY_EXTENSION_BOOT, boot)
+            putString(RuleContract.KEY_EXTENSION_AUTHORITY_IDENTITY,
+                "${rule.version}|${rule.groupVersion}|${rule.protectionModeGeneration}")
+            putInt(RuleContract.KEY_EXTENSION_MINUTES, confirmation.minutes)
+            putLong(RuleContract.KEY_EXTENSION_CONFIRMED_ELAPSED, confirmation.elapsed)
+            if (rule.groupEnabled) putLong(RuleContract.KEY_EXTENSION_ENTRY_OPENED_AT,
+                localExtensionChoice?.state?.choosingSince ?: 0L)
+            state.warningExtension?.let {
+                putLong(RuleContract.KEY_EXTENSION_WARNING_OPENED_AT, it.openedAt)
+                putLong(RuleContract.KEY_EXTENSION_WARNING_DEADLINE, it.deadline)
+            }
+        }
+        var finished = false
+        var submitted = false
+        var recovered = false
+        var timeout: Runnable? = null
+        fun finish(zh: String, en: String, unknown: Boolean = false) {
+            if (finished || generation != extensionActionGeneration) return
+            diagnostic(activity, event = "EXTENSION_LOCAL_SUBMISSION",
+                message = "attempt=$generation;phase=${if (unknown) "receipt_unknown" else "finished_without_apply"}")
+            finished = true
+            timeout?.let(mainHandler::removeCallbacks)
+            extensionBootstrapPoll = null
+            localRecoveryResult = null
+            localRecoveryRequestCode = null
+            extensionActionInFlight = false
+            pendingExtensionChoice = null
+            if (!unknown) {
+                pendingExtensionRequestId = null
+                savePersonalCycle(activity, rule)
+            }
+            extensionChoiceFlow?.submissionFinished(allowReselect = false)
+            windowRestrictionPanel?.showStatus(hookText(activity, rule, zh, en))
+            if (activityHandoffPending && resumedActivities.isEmpty) mainHandler.post(activityHandoffFinalize)
+        }
+        fun fail() = finish("无法连接时停，本次延时未完成", "Could not connect to Time Stop. Extension not completed.")
+        fun unknown() = finish("延时结果待确认", "Extension result pending.", unknown = true)
+        fun arm(ms: Long, action: () -> Unit) {
+            timeout?.let(mainHandler::removeCallbacks)
+            timeout = Runnable(action).also { mainHandler.postDelayed(it, ms) }
+        }
+        fun currentHost(): Activity? = windowRestrictionActivity.get()?.takeIf {
+            resumedActivities.contains(it) && blockingState?.token == state.token && !it.isDestroyed
+        }
+        fun apply(reply: Bundle): Boolean {
+            val duration = reply.getLong(RuleContract.KEY_EXTENSION_RECEIPT_MILLIS)
+            val deadline = reply.getLong(RuleContract.KEY_EXTENSION_RECEIPT_DEADLINE)
+            if (!reply.getBoolean(RuleContract.KEY_EXTENSION_ALLOWED) || duration <= 0L || deadline <= 0L) return false
+            diagnostic(activity, event = "EXTENSION_LOCAL_SUBMISSION",
+                message = "attempt=$generation;phase=receipt;grantedMs=$duration;deadlineElapsedMs=$deadline;" +
+                    "remainingMs=${(deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)}")
+            val host = currentHost()
+            val latest = lastLoadedRule ?: rule
+            if (extensionRound(latest) == confirmation.session && latest.version == state.ruleVersion &&
+                latest.groupVersion == state.groupVersion && blockingState?.token == state.token &&
+                deadline > SystemClock.elapsedRealtime() &&
+                !exitScheduled && canExtendWindowRestriction(host ?: activity, latest)
+            ) {
+                finished = true
+                timeout?.let(mainHandler::removeCallbacks)
+                localRecoveryResult = null
+                localRecoveryRequestCode = null
+                extensionBootstrapPoll = null
+                extensionActionInFlight = false
+                if (host == null) {
+                    recordAppliedExtension(activity, latest, duration, deadline)
+                    pendingExtensionChoice = null
+                    if (activityHandoffPending && resumedActivities.isEmpty) mainHandler.post(activityHandoffFinalize)
+                } else {
+                    applyGrantedExtension(host, latest, generation, ExtensionClaimResult(
+                        accepted = true, requiresAd = false, quotaExhausted = false, providerUnavailable = false,
+                        grantedMillis = duration, deadlineElapsedMillis = deadline,
+                    ))
+                }
+            } else {
+                finish("延时已记录，当前限制仍生效", "Extension recorded. The current restriction still applies.")
+            }
+            return true
+        }
+        lateinit var attempt: (Boolean) -> Unit
+        fun bootstrap() {
+            if (recovered || submitted || finished) { fail(); return }
+            val host = currentHost() ?: run { fail(); return }
+            recovered = true
+            diagnostic(activity, event = "EXTENSION_LOCAL_SUBMISSION", message = "attempt=$generation;phase=provider_recovery")
+            extensionBootstrapPoll = Runnable {}
+            val requestCode = 0x6000 + (generation % 0x1000L).toInt()
+            localRecoveryRequestCode = requestCode
+            localRecoveryResult = result@{ code, data ->
+                if (finished || generation != extensionActionGeneration) return@result
+                localRecoveryResult = null
+                localRecoveryRequestCode = null
+                if (code != Activity.RESULT_OK ||
+                    data?.getBooleanExtra(ParentAuthBootstrapActivity.EXTRA_ACCESS_GRANTED, false) != true
+                ) {
+                    if (code == Activity.RESULT_CANCELED && data == null) {
+                        finish("已取消打开时停，本次未延时", "Opening Time Stop was cancelled. No extension applied.")
+                    } else fail()
+                    return@result
+                }
+                val connectionDeadline = SystemClock.elapsedRealtime() + 8_000L
+                arm(8_000L) { if (submitted) unknown() else fail() }
+                val awaitResume = object : Runnable {
+                    override fun run() {
+                        if (finished || SystemClock.elapsedRealtime() >= connectionDeadline) return
+                        if (currentHost() != null) attempt(true) else mainHandler.postDelayed(this, 80L)
+                    }
+                }
+                mainHandler.post(awaitResume)
+            }
+            arm(30_000L) { fail() }
+            val launched = runCatching {
+                @Suppress("DEPRECATION")
+                host.startActivityForResult(Intent().apply {
+                    setClassName(BuildConfig.APPLICATION_ID, ParentAuthBootstrapActivity::class.java.name)
+                    putExtra(ParentAuthBootstrapActivity.EXTRA_TARGET_PACKAGE, packageName)
+                    addFlags(Intent.FLAG_ACTIVITY_NO_ANIMATION)
+                }, requestCode)
+            }.isSuccess
+            if (!launched) fail()
+        }
+        attempt = { afterBootstrap ->
+            localExtensionIo.execute {
+                val client = existingRuleClient ?: runCatching {
+                    app.contentResolver.acquireUnstableContentProviderClient(RuleContract.CONTENT_URI)
+                }.getOrNull()?.also { existingRuleClient = it }
+                val capability = if (client == null) "" else runCatching {
+                    client.call(RuleContract.METHOD_REGISTER_CONTROL_RESUME, packageName, Bundle().apply {
+                        putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+                    })?.getString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY).orEmpty()
+                }.getOrDefault("")
+                mainHandler.post registration@{
+                    if (finished || generation != extensionActionGeneration) return@registration
+                    if (capability.isEmpty() || client == null) {
+                        if (existingRuleClient === client) existingRuleClient = null
+                        client?.let { runCatching { it.close() } }
+                        if (afterBootstrap) fail() else bootstrap()
+                        return@registration
+                    }
+                    if (currentHost() == null || extensionRoundForfeited(app, confirmation.session)) {
+                        fail()
+                        return@registration
+                    }
+                    params.putString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY, capability)
+                    pendingExtensionRequestId = request
+                    pendingExtensionDay = confirmation.day
+                    pendingExtensionCycleId = confirmation.session
+                    savePersonalCycle(activity, rule)
+                    submitted = true
+                    arm(8_000L) { unknown() }
+                    localExtensionIo.execute {
+                        val response = runCatching {
+                            client.call(RuleContract.METHOD_CLAIM_EXTENSION, packageName, params)
+                        }.getOrNull()
+                        val message = response?.getString(RuleContract.KEY_MESSAGE)
+                        val ambiguous = response == null || message in setOf("extension_receipt_unavailable",
+                            "extension_quota_persist_failed", "provider_exception")
+                        val receipt = if (ambiguous) runCatching {
+                            client.call(RuleContract.METHOD_CLAIM_EXTENSION, packageName, Bundle(params).apply {
+                                putBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY, true)
+                            })
+                        }.getOrNull() else null
+                        mainHandler.post reply@{
+                            if (finished || generation != extensionActionGeneration) return@reply
+                            if ((receipt ?: response)?.let(::apply) == true) return@reply
+                            if (message == "extension_cap_changed" && state.warningExtension != null &&
+                                currentHost() != null && response != null
+                            ) {
+                                val maxMinutes = response.getInt(RuleContract.KEY_EXTENSION_MAX_MINUTES)
+                                val choice = localExtensionChoice
+                                if (choice != null && maxMinutes in 1 until choice.maxMinutes) {
+                                    choice.maxMinutes = maxMinutes
+                                    choice.state = choice.state.copy(minutes = minOf(choice.state.minutes, maxMinutes))
+                                    finished = true
+                                    timeout?.let(mainHandler::removeCallbacks)
+                                    extensionActionInFlight = false
+                                    pendingExtensionRequestId = null
+                                    pendingExtensionChoice = null
+                                    savePersonalCycle(activity, rule)
+                                    extensionChoiceFlow?.submissionFinished(allowReselect = true)
+                                    windowRestrictionPanel?.showStatus(hookText(activity, rule,
+                                        "可延时时长已缩短，请重新确认", "Less extension time is available. Confirm again."))
+                                    return@reply
+                                }
+                            }
+                            if (ambiguous) unknown()
+                            else {
+                                val copy = extensionDenialCopy(message, lastLoadedRule ?: rule)
+                                finish(copy.first, copy.second)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        arm(8_000L) { bootstrap() }
+        attempt(false)
+    }
+
+    /**
+     * Builds the standalone rest page launch. A null token means the authority could not be reached
+     * (OEM startup manager blocks cold provider starts); the page then verifies its caller itself
+     * and reads the authority in its own process.
+     */
+    private fun finishDirectQuotaPage(activity: Activity, rule: HookRule) {
+        forfeitExtensionOnQuotaExit(activity, rule)
+        val status = thresholdStatus(activity, rule)
+        if (status.reached) {
+            // Keep the blocking view attached until the normal exit path removes the task.
+            blockingOverlayFallback = true
+            forceExit(activity, rule, status)
+        } else {
+            removeBlockingOverlay(activity, "direct_quota_rule_changed")
+            processResumedActivity(activity, true, activity, false)
+        }
+    }
+
+    private fun breakPageIntent(
+        activity: Activity,
+        state: BlockingState,
+        rule: HookRule,
+        breakSessionToken: String?,
+        attemptId: String,
+        visibilityReceiver: ResultReceiver?,
+    ): Intent {
+        val exitBridge = com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(
+            activity,
+            ModuleUid.resolve(activity),
+        ) {
+            blockingState?.token == state.token &&
+                lastLoadedRule?.version == rule.version &&
+                lastLoadedRule?.groupVersion == rule.groupVersion &&
+                lastLoadedRule?.protectionModeGeneration == rule.protectionModeGeneration &&
+                !temporaryParentOverrideActive && !parentAuthPending
+        }
+        return Intent().apply {
+            putExtras(Bundle().apply {
+                putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, exitBridge)
+                putString(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.MODE, exitBridge.windowMode.name)
+                putInt(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.TASK_ID, exitBridge.boundTaskId)
+            })
+            setClassName(BuildConfig.APPLICATION_ID, LimitBlockActivity::class.java.name)
+            putExtra(LimitBlockActivity.EXTRA_TARGET_PACKAGE, packageName)
+            putExtra(LimitBlockActivity.EXTRA_BREAK_SESSION_TOKEN, breakSessionToken.orEmpty())
+            if (breakSessionToken == null) {
+                putExtra(LimitBlockActivity.EXTRA_TOKENLESS_LAUNCH, true)
+            }
+            putExtra(LimitBlockActivity.EXTRA_RULE_VERSION, state.ruleVersion)
+            putExtra(LimitBlockActivity.EXTRA_GROUP_VERSION, state.groupVersion)
+            // The page compares these to decide whether process-local facts are still valid;
+            // display-only edits keep them stable, so the page does not end on its own.
+            putExtra(
+                LimitBlockActivity.EXTRA_RUNTIME_REVISION,
+                effectiveRuntimeRevision(activity, rule),
+            )
+            putExtra(
+                LimitBlockActivity.EXTRA_GROUP_RUNTIME_REVISION,
+                rule.groupRuntimeRevision.takeIf { it != 0L } ?: rule.groupVersion,
+            )
+            putExtra(LimitBlockActivity.EXTRA_INCIDENT_ID, state.token)
+            putExtra(LimitBlockActivity.EXTRA_COOLDOWN_ENDS_AT, state.cooldownEndsAtMillis)
+            if (state.reason == LimitBlockReason.QUOTA && state.cooldownEndsAtMillis <= 0L) {
+                putExtra(LimitBlockActivity.EXTRA_EXTENSION_ENDED_RECEIVER,
+                    object : ResultReceiver(mainHandler) {
+                        override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                            val current = blockingState ?: return
+                            if (current.token != state.token || current.reason != LimitBlockReason.QUOTA ||
+                                temporaryParentOverrideActive || parentAuthPending) return
+                            val expectedRound = resultData?.getString(RuleContract.KEY_EXTENSION_SESSION_ID).orEmpty()
+                            val latest = readRule(activity, true)
+                            if (!latest.enabled || extensionRound(latest) != expectedRound || expectedRound.isBlank()) return
+                            forfeitExtensionOnQuotaExit(activity, latest)
+                            endedExtensionRound = expectedRound
+                            if (!latest.limitEnforcementMode.usesBreakPage()) {
+                                finishDirectQuotaPage(activity, latest)
+                                return
+                            }
+                            val cooldownEnd = claimEndedExtensionCooldown(activity, latest, expectedRound)
+                            if (cooldownEnd <= 0L) return
+                            @Suppress("DEPRECATION")
+                            val reply = resultData?.getParcelable<ResultReceiver>(LimitBlockActivity.EXTRA_EXTENSION_ENDED_RECEIVER)
+                            reply?.send(0, Bundle().apply {
+                                putLong(LimitBlockActivity.EXTRA_COOLDOWN_ENDS_AT, cooldownEnd)
+                            })
+                        }
+                    })
+            }
+            putExtra(
+                LimitBlockActivity.EXTRA_REACHED_KINDS,
+                state.reachedKinds.joinToString(",") { it.name },
+            )
+            putExtra(LimitBlockActivity.EXTRA_DAY_TOKEN, LocalDate.now().toString())
+            putExtra(LimitBlockActivity.EXTRA_ENGLISH, isEnglish(activity, rule))
+            putExtra(LimitBlockActivity.EXTRA_CONTROL_SESSION_ID, processSessionId)
+            putExtra(LimitBlockActivity.EXTRA_EXTENSION_ROUND_ID, extensionRound(rule))
+            putExtra(LimitBlockActivity.EXTRA_EXTENSION_FORFEITED,
+                extensionRoundForfeited(activity, extensionRound(rule)))
+            putExtra(LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID, attemptId)
+            if (visibilityReceiver != null) {
+                putExtra(LimitBlockActivity.EXTRA_VISIBILITY_RECEIVER, visibilityReceiver)
+            }
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION,
+            )
+        }
     }
 
     private fun showExternalBreakPage(
@@ -2921,8 +5412,54 @@ internal class RuntimeLimiter(
         rule: HookRule,
         previous: BlockingState?,
     ): Boolean {
+        clearExternalBreakPageVisibility()
+        val attemptId = UUID.randomUUID().toString()
+        val attemptGeneration = perLaunchCycleGeneration
         val breakSessionToken = createBreakSessionToken(activity)
-        if (breakSessionToken == null) {
+        // Android 14+ can attest a tokenless caller. Both entry paths require the same
+        // visibility reply, so starting an Activity that immediately rejects us cannot count.
+        if (breakSessionToken == null && Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // The authority needs a cold-start (measured 1.8-2.0 s) before it can mint a token;
+            // closing the app on the very first attempt is what users report as a crash.
+            // No "recover the authority first" step here: OEM startup managers refuse that bind
+            // (MIUI/ColorOS log `prevent start ... by contentprovider`), so binding only burns the
+            // first retry. The retries below are what actually outlast a cold start.
+            if (breakPageTokenAttempts < BREAK_PAGE_TOKEN_ATTEMPTS) {
+                breakPageTokenAttempts++
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "EXTERNAL_BREAK_PAGE_TOKEN_RETRY",
+                    message = "attempt=$breakPageTokenAttempts; token=${state.token}",
+                )
+                mainHandler.postDelayed(
+                    Runnable {
+                        // The retry is the last chance to show a page: whoever is still blocked must
+                        // never end up with neither a page nor an exit, which looks like the limit
+                        // silently stopped working. blockingState is only set once a page is up, so
+                        // the retry must run from the captured state instead of requiring it.
+                        if (exitScheduled) return@Runnable
+                        val active = blockingState
+                        if (active != null && active.token != state.token) return@Runnable
+                        val latest = runCatching { readRule(activity, true) }
+                            .getOrNull()
+                            ?: lastLoadedRule
+                            ?: return@Runnable
+                        diagnostic(
+                            activity,
+                            event = "EXTERNAL_BREAK_PAGE_TOKEN_RETRY_RUN",
+                            message = "attempt=$breakPageTokenAttempts; token=${state.token}",
+                        )
+                        val shown = runCatching {
+                            showExternalBreakPage(activity, state, latest, previous)
+                        }.getOrDefault(false)
+                        if (!shown) exitWithoutVisibleUi(activity, latest, state, cause = "no_claim")
+                    },
+                    BREAK_PAGE_TOKEN_RETRY_DELAY_MILLIS,
+                )
+                return true
+            }
+            breakPageTokenAttempts = 0
             diagnostic(
                 activity,
                 level = "ERROR",
@@ -2931,6 +5468,7 @@ internal class RuntimeLimiter(
             )
             return false
         }
+        breakPageTokenAttempts = 0
         val shouldPauseMedia = previous?.token != state.token ||
             previous.reason != state.reason
         if (shouldPauseMedia) {
@@ -2952,50 +5490,69 @@ internal class RuntimeLimiter(
                 )
             }
         }
-        val launched = runCatching {
-            val exitBridge = com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(
-                activity,
-                activity.packageManager.getApplicationInfo(BuildConfig.APPLICATION_ID, 0).uid,
-            ) {
-                blockingState?.token == state.token &&
-                    lastLoadedRule?.version == rule.version &&
-                    lastLoadedRule?.groupVersion == rule.groupVersion &&
-                    lastLoadedRule?.protectionModeGeneration == rule.protectionModeGeneration &&
-                    !temporaryParentOverrideActive && !parentAuthPending
+        lateinit var visibilityReceiver: ResultReceiver
+        visibilityReceiver = object : ResultReceiver(Handler(Looper.getMainLooper())) {
+            override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                if (
+                    externalBreakPageVisibilityReceiver !== visibilityReceiver ||
+                    externalBreakPageVisibilityAttemptId != attemptId
+                ) return
+                val resultAttemptId = resultData?.getString(LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID).orEmpty()
+                if (resultAttemptId != attemptId) {
+                    clearExternalBreakPageVisibility(visibilityReceiver, attemptId)
+                    diagnostic(
+                        activity,
+                        level = "WARN",
+                        event = "EXTERNAL_BREAK_PAGE_VISIBILITY_IGNORED",
+                        message = "reason=attempt_mismatch, expected=${attemptId.take(12)}, actual=${resultAttemptId.take(12)}",
+                    )
+                    return
+                }
+                val currentState = blockingState
+                val latestRule = lastLoadedRule
+                val current = currentState != null && latestRule != null &&
+                    isExternalBreakPageVisibilityCurrent(
+                        activity,
+                        visibilityReceiver,
+                        attemptId,
+                        currentState,
+                        latestRule,
+                        attemptGeneration,
+                    )
+                clearExternalBreakPageVisibility(visibilityReceiver, attemptId)
+                if (!current) {
+                    diagnostic(
+                        activity,
+                        event = "EXTERNAL_BREAK_PAGE_VISIBILITY_IGNORED",
+                        message = "reason=stale_state",
+                    )
+                    return
+                }
+                val resultReason = resultData
+                    ?.getString(LimitBlockActivity.EXTRA_VISIBILITY_RESULT_REASON)
+                    .orEmpty()
+                if (resultCode == LimitBlockActivity.RESULT_VISIBILITY_SHOWN) {
+                    visibleBreakPageToken = currentState.token
+                    diagnostic(
+                        activity,
+                        event = "EXTERNAL_BREAK_PAGE_VISIBLE",
+                        message = "attempt=${attemptId.take(12)}, reason=$resultReason, token=${currentState.token.take(48)}",
+                    )
+                } else {
+                    diagnostic(
+                        activity,
+                        level = "WARN",
+                        event = "EXTERNAL_BREAK_PAGE_VISIBILITY_FAILED",
+                        message = "attempt=${attemptId.take(12)}, reason=$resultReason, resultCode=$resultCode",
+                    )
+                    exitWithoutVisibleUi(activity, latestRule, currentState, cause = "visibility_failed")
+                }
             }
-            val intent = Intent().apply {
-                putExtras(Bundle().apply {
-                    putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, exitBridge)
-                    putString(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.MODE, exitBridge.windowMode.name)
-                    putInt(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.TASK_ID, exitBridge.boundTaskId)
-                })
-                setClassName(BuildConfig.APPLICATION_ID, LimitBlockActivity::class.java.name)
-                putExtra(LimitBlockActivity.EXTRA_TARGET_PACKAGE, packageName)
-                putExtra(
-                    LimitBlockActivity.EXTRA_BREAK_SESSION_TOKEN,
-                    breakSessionToken,
-                )
-                putExtra(LimitBlockActivity.EXTRA_RULE_VERSION, state.ruleVersion)
-                putExtra(LimitBlockActivity.EXTRA_GROUP_VERSION, state.groupVersion)
-                putExtra(LimitBlockActivity.EXTRA_INCIDENT_ID, state.token)
-                putExtra(
-                    LimitBlockActivity.EXTRA_COOLDOWN_ENDS_AT,
-                    state.cooldownEndsAtMillis,
-                )
-                putExtra(
-                    LimitBlockActivity.EXTRA_REACHED_KINDS,
-                    state.reachedKinds.joinToString(",") { it.name },
-                )
-                putExtra(LimitBlockActivity.EXTRA_DAY_TOKEN, LocalDate.now().toString())
-                putExtra(LimitBlockActivity.EXTRA_ENGLISH, isEnglish(activity, rule))
-                putExtra(LimitBlockActivity.EXTRA_CONTROL_SESSION_ID, processSessionId)
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_NO_ANIMATION,
-                )
-            }
-            activity.startActivity(intent)
+        }
+        val accepted = runCatching {
+            activity.startActivity(
+                breakPageIntent(activity, state, rule, breakSessionToken, attemptId, visibilityReceiver),
+            )
             @Suppress("DEPRECATION")
             activity.overridePendingTransition(0, 0)
             true
@@ -3007,18 +5564,100 @@ internal class RuntimeLimiter(
                 message = "独立休息页启动失败，将回退到安全退出；${error.javaClass.simpleName}:${error.message}",
             )
         }.getOrDefault(false)
-        if (!launched) return false
+        if (!accepted) {
+            clearExternalBreakPageVisibility()
+            return false
+        }
         blockingState = state
+        externalBreakPageVisibilityReceiver = visibilityReceiver
+        externalBreakPageVisibilityAttemptId = attemptId
+        val timeout = Runnable {
+            if (
+                externalBreakPageVisibilityReceiver !== visibilityReceiver ||
+                externalBreakPageVisibilityAttemptId != attemptId
+            ) return@Runnable
+            val currentState = blockingState
+            val latestRule = lastLoadedRule
+            val current = currentState != null && latestRule != null &&
+                isExternalBreakPageVisibilityCurrent(
+                    activity,
+                    visibilityReceiver,
+                    attemptId,
+                    currentState,
+                    latestRule,
+                    attemptGeneration,
+                )
+            clearExternalBreakPageVisibility(visibilityReceiver, attemptId)
+            if (!current) {
+                diagnostic(
+                    activity,
+                    event = "EXTERNAL_BREAK_PAGE_VISIBILITY_IGNORED",
+                    message = "reason=stale_timeout",
+                )
+                return@Runnable
+            }
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = "EXTERNAL_BREAK_PAGE_VISIBILITY_TIMEOUT",
+                message = "attempt=${attemptId.take(12)}, token=${currentState.token.take(48)}",
+            )
+            exitWithoutVisibleUi(activity, latestRule, currentState, cause = "visibility_timeout")
+        }
+        externalBreakPageVisibilityTimeout = timeout
+        mainHandler.postDelayed(timeout, EXTERNAL_BREAK_PAGE_VISIBILITY_TIMEOUT_MS)
         diagnostic(
             activity,
-            event = when {
-                previous == null -> "EXTERNAL_BREAK_PAGE_SHOWN"
-                previous.reason != state.reason -> "OVERLAY_REASON_CHANGED"
-                else -> "EXTERNAL_BREAK_PAGE_UPDATED"
-            },
-            message = "reason=${state.reason}, tokenPresent=${state.token.isNotBlank()}",
+            event = "EXTERNAL_BREAK_PAGE_LAUNCH_ACCEPTED",
+            message = "reason=${state.reason}, attempt=${attemptId.take(12)}, transition=${when {
+                previous == null -> "NEW"
+                previous.reason != state.reason -> "REASON_CHANGED"
+                else -> "UPDATED"
+            }}",
         )
         return true
+    }
+
+    private fun isExternalBreakPageVisibilityCurrent(
+        activity: Activity,
+        receiver: ResultReceiver,
+        attemptId: String,
+        state: BlockingState,
+        rule: HookRule,
+        generation: Long,
+    ): Boolean =
+        externalBreakPageVisibilityReceiver === receiver &&
+            externalBreakPageVisibilityAttemptId == attemptId &&
+            blockingState?.token == state.token &&
+            state.ruleVersion == rule.version &&
+            state.groupVersion == rule.groupVersion &&
+            lastLoadedRule?.version == rule.version &&
+            lastLoadedRule?.groupVersion == rule.groupVersion &&
+            lastLoadedRule?.protectionModeGeneration == rule.protectionModeGeneration &&
+            perLaunchCycleGeneration == generation &&
+            rule.enabled &&
+            rule.protectionMode == ProtectionMode.XPOSED &&
+            !temporaryParentOverrideActive &&
+            !parentAuthPending &&
+            !parentOverrideAwaitingTargetResume &&
+            !activity.isFinishing &&
+            !activity.isDestroyed
+
+    private fun clearExternalBreakPageVisibility(
+        expectedReceiver: ResultReceiver? = null,
+        expectedAttemptId: String = "",
+    ) {
+        if (
+            expectedReceiver != null &&
+            (
+                externalBreakPageVisibilityReceiver !== expectedReceiver ||
+                    externalBreakPageVisibilityAttemptId != expectedAttemptId
+                )
+        ) return
+        externalBreakPageVisibilityTimeout?.let(mainHandler::removeCallbacks)
+        externalBreakPageVisibilityTimeout = null
+        externalBreakPageVisibilityReceiver = null
+        externalBreakPageVisibilityAttemptId = ""
     }
 
     private fun createBreakSessionToken(context: Context): String? = runCatching {
@@ -3034,20 +5673,86 @@ internal class RuntimeLimiter(
         ?.takeIf(String::isNotBlank)
 
     private fun detachBlockingOverlay() {
+        controlHost.onRestrictionBack = null
+        restrictionDailyUsage.clear()
+        restrictionRemainingUsage.clear()
+        extensionChoiceFlow?.detach()
+        extensionChoiceFlow = null
+        windowRestrictionActivity.get()?.let { host ->
+            diagnostic(
+                host,
+                event = "SURFACE_DETACH",
+                message = "surface=embedded;token=${blockingState?.token.orEmpty()};pid=${Process.myPid()}",
+            )
+        }
         windowRestrictionRefresh?.let(mainHandler::removeCallbacks)
         windowRestrictionRefresh = null
+        clearExternalBreakPageVisibility()
+        windowRestrictionPanel?.let(controlHost::detachIfMounted)
         windowRestrictionPanel?.detach()
         windowRestrictionPanel = null
         windowRestrictionActivity.clear()
         windowRestrictionBusy = false
+        windowRestrictionVisibilityConfirmed = false
     }
 
-    private fun removeBlockingOverlay(activity: Activity, reason: String) {
-        if (blockingState == null) return
+    private fun exitWithoutVisibleUi(
+        activity: Activity,
+        rule: HookRule,
+        state: BlockingState,
+        cause: String = "no_visible_page",
+    ) {
+        if (exitScheduled || safeExitWithoutVisibleUiToken == state.token) return
+        // Closing the app while no page was ever shown reads as a silent crash. One deferred
+        // attempt to put the page up is cheaper than explaining a missing explanation page.
+        if (visibleBreakPageToken != state.token && blindExitFallbackToken != state.token) {
+            blindExitFallbackToken = state.token
+            val latest = runCatching { readRule(activity, true) }.getOrNull() ?: lastLoadedRule
+            val deferred = latest != null &&
+                runCatching { showExternalBreakPage(activity, state, latest, state) }.getOrDefault(false)
+            if (deferred) {
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "EXIT_WITHOUT_VISIBLE_UI_DEFERRED",
+                    message = "cause=$cause, token=${state.token.take(48)}",
+                )
+                return
+            }
+        }
+        safeExitWithoutVisibleUiToken = state.token
+        exitScheduled = true
+        cancelSessionPlan(dismissDialog = true)
+        // Same rule as every other exit path: book the current segment before timing stops.
+        if (foregroundStartedAt != NOT_RUNNING) commitActiveSegment(activity, rule)
+        stopTiming()
+        dismissScheduleWarning()
         detachBlockingOverlay()
         blockingState = null
         blockingOverlayFallback = false
-        diagnostic(activity, event = "EXTERNAL_BREAK_PAGE_REMOVED", message = reason)
+        diagnostic(
+            activity,
+            level = "WARN",
+            event = "EXIT_WITHOUT_VISIBLE_UI",
+            message = "reason=${state.reason}, exit_without_visible_ui_reason=$cause, token=${state.token.take(48)}, ruleVersion=${rule.version}, groupVersion=${rule.groupVersion}, pid=${Process.myPid()}",
+        )
+        closeActivityUi(activity, eventPrefix = "EXIT_WITHOUT_VISIBLE_UI")
+    }
+
+    private fun removeBlockingOverlay(activity: Activity, reason: String) {
+        val previous = blockingState ?: return
+        val surface = if (windowRestrictionPanel != null) "embedded" else "external"
+        detachBlockingOverlay()
+        controlHost.clear()
+        blockingState = null
+        blockingOverlayFallback = false
+        diagnostic(
+            activity,
+            event = "EXTERNAL_BREAK_PAGE_REMOVED",
+            message = "$reason;surface=$surface;previous=${previous.reason};attempt=$extensionActionGeneration;" +
+                "pending=$extensionActionInFlight;deadlineElapsedMs=$extensionGraceUntilElapsedMillis;" +
+                "remainingMs=${(extensionGraceUntilElapsedMillis - SystemClock.elapsedRealtime()).coerceAtLeast(0L)}",
+        )
     }
 
     private fun enforceBlockingConditions(
@@ -3065,7 +5770,7 @@ internal class RuntimeLimiter(
         completeRestCycleIfNeeded(activity, rule)
         val scheduleDecision = rule.hasSchedule().takeIf { it }?.let { evaluateSchedule(rule) }
         val cooldownRemaining = cooldownRemainingMillis(activity, rule)
-        val thresholdStatus = rule.hasTimedQuota().takeIf { it }?.let {
+        val thresholdStatus = (rule.hasTimedQuota() || rule.dailyLaunchLimitEnabled).takeIf { it }?.let {
             thresholdStatus(activity, rule)
         }
         val snapshot = (thresholdStatus?.snapshot ?: RuleDecisionSnapshot()).copy(
@@ -3073,8 +5778,38 @@ internal class RuntimeLimiter(
             cooldownRemainingMillis = cooldownRemaining,
             planRemainingMillis = sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING },
         )
-        // The plan executor retains its exit-only semantics; persistent gates use the same snapshot.
-        return when (snapshot.gate.blockingReason) {
+        // Confirm/skip may have just consumed the last slot for this very entry.
+        // Keep the raw counter for display, but do not feed it back into the admission check.
+        val checkLaunchCount = rule.dailyLaunchLimitEnabled && !hasDailyLaunchAdmission(rule)
+        // S01–S17 are decided by one policy; the hook only maps the result onto an action.
+        val decision = GateOutcomePolicy.decide(
+            GateRequest(
+                ruleLoaded = true,
+                masterEnabled = rule.enabled,
+                scheduleBlocked = scheduleDecision?.allowed == false,
+                cooldownRemainingMillis = cooldownRemaining,
+                reachedKinds = snapshot.reachedKinds,
+                grouped = rule.groupId.isNotBlank(),
+                dailyLaunchLimitReached = rule.dailyLaunchLimitEnabled && dailyLaunchBlocked(rule),
+                dailyLaunchUsed = rule.dailyLaunchUsed.takeIf { checkLaunchCount },
+                dailyLaunchLimit = rule.dailyLaunchLimit.takeIf { checkLaunchCount },
+                planRemainingMillis = sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING } ?: 0L,
+            )
+        )
+        val block = decision as? GateDecision.Block
+        val choosing = blockingState?.takeIf { it.warningExtension != null }
+        if (choosing != null) {
+            val stillValid = block == null && choosing.ruleVersion == rule.version &&
+                choosing.groupVersion == rule.groupVersion && choosing.roundAtBlock == extensionRound(rule) &&
+                !rule.pomodoroBlocked &&
+                windowExtensionAction(activity, rule).enabled
+            if (stillValid) return showWindowRestriction(activity, choosing, rule)
+            forfeitExtensionOnQuotaExit(activity, rule)
+            removeBlockingOverlay(activity, "warning_extension_invalidated")
+        }
+        // AllowWithNotice(SESSION_PLAN_EXPIRED) is silently allowed here: the plan executor keeps
+        // its exit-only semantics, and a finished plan is not a limitation (§9 ban on extra exits).
+        return when (block?.reason) {
             LimitBlockReason.SCHEDULE -> {
                 forceScheduleExit(
                     activity,
@@ -3090,12 +5825,33 @@ internal class RuntimeLimiter(
                 true
             }
             LimitBlockReason.QUOTA -> {
-                forceExit(activity, rule, checkNotNull(thresholdStatus))
+                // Block.startsCooldown is the policy's verdict; cooling duration is resolved by
+                // ForceExitReasonPolicy inside forceExit (null = rule-configured duration).
+                forceExit(activity, rule, checkNotNull(thresholdStatus), gateBlock = block)
+                true
+            }
+            LimitBlockReason.DAILY_LAUNCH_LIMIT -> {
+                // S14 is a limit, not an overrun: it must never start a cooldown (P0-1).
+                forceExit(
+                    activity,
+                    rule,
+                    checkNotNull(thresholdStatus),
+                    gateBlock = block,
+                    cooldownDurationMillis = 0L,
+                )
                 true
             }
             null -> {
-                if (blockingState != null) {
-                    removeBlockingOverlay(activity, "限制条件已经解除")
+                val previous = blockingState
+                if (previous != null) {
+                    val cause = when {
+                        rule.version != previous.ruleVersion || rule.groupVersion != previous.groupVersion -> "rule_changed"
+                        previous.reason == LimitBlockReason.COOLDOWN && cooldownRemaining <= 0L -> "cooldown_ended"
+                        previous.reason == LimitBlockReason.SCHEDULE && scheduleDecision?.allowed == true -> "schedule_opened"
+                        previous.roundAtBlock.isNotEmpty() && previous.roundAtBlock != extensionRound(rule) -> "round_reset"
+                        else -> "snapshot_allows"
+                    }
+                    removeBlockingOverlay(activity, "$cause;quotaRemainingMs=${thresholdStatus?.remainingMillis};cooldownMs=$cooldownRemaining")
                 }
                 false
             }
@@ -3136,7 +5892,9 @@ internal class RuntimeLimiter(
         perLaunchCommittedMs = 0L
         clearSharedGroupSessionState()
         perLaunchCycleGeneration++
-        grantedExtensionMs = 0L
+        resetGrantedExtension()
+        extensionsUsedThisProcess = 0
+        savePersonalCycle(activity, rule)
         warningShownForExtensionMs = Long.MIN_VALUE
         warningVibratedForExtensionMs = Long.MIN_VALUE
         incidentOccurredAtMillis.keys.removeAll { incidentId ->
@@ -3162,20 +5920,35 @@ internal class RuntimeLimiter(
         rule: HookRule,
     ) {
         val backgroundedAt = processBackgroundedAtElapsedMillis
-        if (rule.groupEnabled) {
+        val recoveredGap = recoveredPersonalRestGapMillis
+        recoveredPersonalRestGapMillis = 0L
+        val extensionInterruptedRest = extensionGrantedWhileBackgrounded
+        extensionGrantedWhileBackgrounded = false
+        if (rule.groupPerLaunchEnabled) {
             processBackgroundedAtElapsedMillis = NOT_RUNNING
             return
         }
+        val remainingCooldown = cooldownRemainingMillis(activity, rule)
+        val extensionInterruptsRest = extensionInterruptedRest ||
+            SystemClock.elapsedRealtime() < extensionGraceUntilElapsedMillis
         val decision = PerLaunchRestPolicy.evaluate(
-            hasPerLaunchQuota = rule.perLaunchEnabled || rule.groupPerLaunchEnabled,
+            hasPerLaunchQuota = rule.perLaunchEnabled || rule.preOpenGateEnabled || rule.dailyLaunchLimitEnabled,
             configuredCooldownMillis = rule.configuredCooldownMillis(),
             backgroundedAtElapsedMillis = backgroundedAt,
             nowElapsedMillis = SystemClock.elapsedRealtime(),
             blockingStateActive = blockingState != null,
-            activeCooldownRemainingMillis = cooldownRemainingMillis(activity, rule),
+            activeCooldownRemainingMillis = remainingCooldown,
+            extensionGrantedDuringBackground = extensionInterruptsRest,
+            recoveredBackgroundGapMillis = recoveredGap,
         )
         processBackgroundedAtElapsedMillis = NOT_RUNNING
-        if (!decision.shouldStartNewCycle) return
+        if (!decision.shouldStartNewCycle) {
+            if (decision.backgroundGapMillis > 0L && blockingState != null) {
+                diagnostic(activity, event = "PER_LAUNCH_REST_RETAINED",
+                    message = "gapMs=${decision.backgroundGapMillis}, cooldownMs=$remainingCooldown, extensionActive=$extensionInterruptsRest")
+            }
+            return
+        }
 
         stopTimingCallbacks()
         dismissWarning(resetForCurrentLimit = true)
@@ -3183,7 +5956,10 @@ internal class RuntimeLimiter(
         perLaunchCommittedMs = 0L
         clearSharedGroupSessionState()
         perLaunchCycleGeneration++
-        grantedExtensionMs = 0L
+        openingAdmission = null
+        resetGrantedExtension()
+        extensionsUsedThisProcess = 0
+        savePersonalCycle(activity, rule)
         warningShownForExtensionMs = Long.MIN_VALUE
         warningVibratedForExtensionMs = Long.MIN_VALUE
         incidentOccurredAtMillis.keys.removeAll { incidentId ->
@@ -3207,20 +5983,183 @@ internal class RuntimeLimiter(
         )
     }
 
-    private fun applyRuleVersionChange(rule: HookRule) {
-        if (loadedRuleVersion == rule.version && loadedGroupVersion == rule.groupVersion) return
+    /**
+     * Applies a freshly read rule to this process.
+     *
+     * Rule writes always bump `version`, so comparing versions reset the per-launch cycle, the
+     * granted extension and the shared group session even for theme or reminder edits. The control
+     * semantics are compared instead, and the running segment is committed first so usage accrued
+     * under the previous rule is not lost by the reset.
+     */
+    private fun applyRuntimeChange(activity: Activity, rule: HookRule) {
+        val currentRevision = effectiveRuntimeRevision(activity, rule)
+        // Older mirrors use the rule version as the fallback fingerprint. Replacing the fallback
+        // with the authoritative fingerprint of the same saved rule does not start a new round.
+        val sameStoredRule = loadedRuleVersion != 0L && loadedRuleVersion == rule.version &&
+            loadedGroupId == rule.groupId && loadedGroupVersion == rule.groupVersion
+        val previousRevision = if (sameStoredRule && loadedRuntimeRevision == loadedRuleVersion) {
+            currentRevision
+        } else loadedRuntimeRevision
+        // Senders older than this build omit the group fingerprint; fall back to the group's edit
+        // counter so an old management build still resets on group-limit edits instead of comparing
+        // an always-zero revision against a real one.
+        val currentGroupRevision = rule.groupRuntimeRevision
+            .takeIf { it != RuntimeChangePolicy.UNKNOWN_REVISION } ?: rule.groupVersion
+        val decision = RuntimeChangePolicy.decide(
+            previousRuntimeRevision = previousRevision,
+            currentRuntimeRevision = currentRevision,
+            previousGroupRevision = loadedGroupRuntimeRevision,
+            currentGroupRevision = currentGroupRevision,
+            previousMembershipRevision = loadedGroupMembershipRevision,
+            currentMembershipRevision = rule.groupMembershipRevision,
+            previousGroupId = loadedGroupId,
+            currentGroupId = rule.groupId,
+            // A segment counts as active until commitActiveSegment stops it.
+            segmentActive = foregroundStartedAt != NOT_RUNNING,
+        )
+        val previousCooldownEnabled = appliedCooldownEnabled
+        val previousGroupCooldownEnabled = appliedGroupCooldownEnabled
+        appliedCooldownEnabled = rule.cooldownEnabled
+        appliedGroupCooldownEnabled = rule.groupCooldownEnabled
+        // Turning the cooldown switch off must drop the live window immediately. Without this the
+        // old deadline keeps blocking until it expires on its own — and with the zero-duration
+        // claim no longer wiping records, nothing else clears it.
+        if (previousCooldownEnabled == true && !rule.cooldownEnabled) {
+            val cleared = runCatching {
+                LocalCooldownStore(activity).invalidate(rule.localCooldownIdentity())
+            }.getOrDefault(false)
+            diagnostic(
+                activity,
+                event = "COOLDOWN_INVALIDATED",
+                message = "scope=app; identity=${rule.localCooldownIdentity()}; cleared=$cleared",
+            )
+        }
+        // Group cooldowns live in the manager's repository, which already removes the runtime
+        // window when the group's switch is saved off. Never fake that state in the target process.
+        if (previousGroupCooldownEnabled == true && !rule.groupCooldownEnabled) {
+            diagnostic(
+                activity,
+                event = "COOLDOWN_INVALIDATED",
+                message = "scope=group; group=${rule.groupId}; cleared=provider",
+            )
+        }
+        if (!decision.resetRuntime) {
+            loadedRuleVersion = rule.version
+            loadedGroupVersion = rule.groupVersion
+            loadedRuntimeRevision = currentRevision
+            loadedGroupRuntimeRevision = currentGroupRevision
+            loadedGroupMembershipRevision = rule.groupMembershipRevision
+            loadedGroupId = rule.groupId
+            return
+        }
+        diagnostic(
+            activity,
+            event = "RULE_RUNTIME_RESET",
+            message = "revision=${decision.runtimeRevisionChanged}; group=${decision.groupRevisionChanged}; members=${decision.memberSetChanged}; committed=${decision.commitSegmentFirst}; version=${rule.version}; groupVersion=${rule.groupVersion}",
+        )
+        // The reset must never run before the running segment is written down. The policy owns that
+        // order so this call site cannot drift again; a violation would be a programming error, so
+        // it is reported instead of silently counting usage twice.
+        val steps = RuntimeChangeOrderingPolicy.steps(RuntimeEvent.RULE_SAVED)
+        val violations = RuntimeChangeOrderingPolicy.violations(RuntimeEvent.RULE_SAVED, steps)
+        if (violations.isNotEmpty()) {
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = "RUNTIME_ORDER_VIOLATION",
+                message = violations.joinToString(";"),
+            )
+        }
+        // A step that throws must not swallow the reset: the fingerprint is only advanced after the
+        // reset actually ran, so a failed attempt is retried by the next rule delivery instead of
+        // being remembered as "already applied".
+        var resetApplied = false
+        for (step in steps) {
+            try {
+                when (step) {
+                    RuntimeStep.CommitSegment -> if (decision.commitSegmentFirst) {
+                        commitActiveSegment(activity, rule)
+                    }
+                    RuntimeStep.ApplyRuntimeReset -> {
+                    perLaunchCommittedMs = 0L
+                    // A group quota/name edit refreshes the rule but must keep the shared per-launch
+                    // session: only a group switch or a changed member set restarts it.
+                    if (decision.resetGroupSession) clearSharedGroupSessionState()
+                    resetGrantedExtension()
+                    extensionsUsedThisProcess = 0
+                    perLaunchCycleGeneration++
+                    if (personalCycleLoaded) savePersonalCycle(activity, rule)
+                    // The per-launch cycle restarted, so evidence reached under the old quota must
+                    // not keep blocking the app; daily and schedule evidence stay, and so does a
+                    // cooldown they started.
+                    blockingState = blockingState?.let { state ->
+                        val evidence = RestrictionEvidenceResetPolicy.afterRuntimeChange(
+                            RestrictionEvidenceResetPolicy.Evidence(
+                                reachedKinds = state.reachedKinds,
+                                cooldownEndsAtMillis = state.cooldownEndsAtMillis,
+                            ),
+                            resetRuntime = true,
+                            perLaunchConfigured = rule.perLaunchEnabled || rule.groupPerLaunchEnabled,
+                        )
+                        state.copy(
+                            reachedKinds = evidence.reachedKinds,
+                            cooldownEndsAtMillis = evidence.cooldownEndsAtMillis,
+                        )
+                    }
+                    warningShownForExtensionMs = Long.MIN_VALUE
+                    warningVibratedForExtensionMs = Long.MIN_VALUE
+                        if (decision.commitSegmentFirst) {
+                            // commitActiveSegment already stopped the clock for the old rule.
+                            foregroundStartedAt = NOT_RUNNING
+                            foregroundDayToken = -1
+                        }
+                        resetApplied = true
+                    }
+                    // Rule state is persisted by the repository that delivered it; there is no
+                    // separate process-local write to perform here.
+                    RuntimeStep.PersistState -> Unit
+                }
+            } catch (failure: Throwable) {
+                diagnostic(
+                    activity,
+                    level = "ERROR",
+                    event = "RUNTIME_RESET_STEP_FAILED",
+                    message = "step=${step.name}; error=${failure.javaClass.simpleName}:${failure.message.orEmpty().take(120)}",
+                )
+            }
+        }
+        if (!resetApplied) return
         loadedRuleVersion = rule.version
         loadedGroupVersion = rule.groupVersion
-        perLaunchCommittedMs = 0L
-        clearSharedGroupSessionState()
-        grantedExtensionMs = 0L
-        warningShownForExtensionMs = Long.MIN_VALUE
-        warningVibratedForExtensionMs = Long.MIN_VALUE
-        foregroundStartedAt = NOT_RUNNING
-        foregroundDayToken = -1
+        loadedRuntimeRevision = currentRevision
+        loadedGroupRuntimeRevision = currentGroupRevision
+        loadedGroupMembershipRevision = rule.groupMembershipRevision
+        loadedGroupId = rule.groupId
+    }
+
+    /**
+     * Senders older than this build omit the fingerprint. Fall back to the monotonic version, which
+     * is the previous behaviour, instead of assuming "unchanged" forever.
+     */
+    private fun effectiveRuntimeRevision(activity: Activity, rule: HookRule): Long {
+        if (rule.runtimeRevision != RuntimeChangePolicy.UNKNOWN_REVISION) return rule.runtimeRevision
+        if (loadedRuleVersion != 0L && rule.version == loadedRuleVersion &&
+            rule.groupId == loadedGroupId && rule.groupVersion == loadedGroupVersion &&
+            loadedRuntimeRevision != RuntimeChangePolicy.UNKNOWN_REVISION
+        ) return loadedRuntimeRevision
+        if (!runtimeRevisionFallbackLogged) {
+            runtimeRevisionFallbackLogged = true
+            diagnostic(
+                activity,
+                event = "RUNTIME_REVISION_FALLBACK",
+                message = "package=$packageName; version=${rule.version}",
+            )
+        }
+        return if (rule.version != 0L) rule.version else RuntimeChangePolicy.UNKNOWN_REVISION
     }
 
     private fun clearSharedGroupSessionState() {
+        openingGroupRoundConfirmed = false
         sharedGroupSessionId = ""
         sharedGroupSessionUsedMs = 0L
         sharedGroupSessionSequence = 0L
@@ -3230,11 +6169,18 @@ internal class RuntimeLimiter(
 
     /** The Hook must never write ad state into the target app sandbox. */
 
-    private fun finishTarget(activity: Activity, message: String, statsPersisted: Boolean) {
+    private fun finishTarget(
+        activity: Activity,
+        message: String,
+        statsPersisted: Boolean,
+        allowRootForceStop: Boolean = true,
+        terminateProcess: Boolean = true,
+        removeTask: Boolean = true,
+        scheduleRootExit: Boolean = false,
+    ) {
         val runtimeRule = lastLoadedRule
         val runtime = runtimeRule?.let { current -> runCatching {
-            activity.contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_ENTER_CONTROL_RESTRICTION,
-                packageName, Bundle().apply {
+            automaticRuleCall(activity, RuleContract.METHOD_ENTER_CONTROL_RESTRICTION, Bundle().apply {
                     putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
                     putString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY, controlResumeCapability)
                     putString(RuleContract.KEY_INCIDENT_ID, "exit:$processSessionId")
@@ -3257,11 +6203,21 @@ internal class RuntimeLimiter(
         }.onFailure {
             diagnostic(activity, level = "WARN", event = "EXIT_NOTICE_FAILED", message = it.toString())
         }
-        closeActivityUi(activity)
+        closeActivityUi(activity, removeTask = removeTask)
         runCatching {
-            activity.contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_FINISH_CONTROL_RESTRICTION,
-                packageName, Bundle().apply { putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId) })
+            automaticRuleCall(activity, RuleContract.METHOD_FINISH_CONTROL_RESTRICTION,
+                Bundle().apply { putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId) })
         }.onFailure { diagnostic(activity, "WARN", "CONTROL_RUNTIME_RELEASE_FAILED", it.javaClass.simpleName) }
+        if (!terminateProcess) {
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = "PROCESS_TERMINATION_SKIPPED",
+                message = "仅结束当前决策 Activity，保留目标进程；reason=pre_open_gate_failure",
+            )
+            scheduleExitRecovery()
+            return
+        }
         if (!isSafeToTerminateProcess(activity)) {
             diagnostic(
                 activity,
@@ -3280,8 +6236,10 @@ internal class RuntimeLimiter(
         }
         val currentRule = lastLoadedRule
         if (
+            allowRootForceStop &&
             currentRule?.protectionMode == ProtectionMode.XPOSED &&
-            currentRule.rootEnhancementEnabled
+            currentRule.rootEnhancementEnabled &&
+            currentRule.limitEnforcementMode == LimitEnforcementMode.FORCE_EXIT
         ) {
             val incidentId = "xposed-root|$packageName|${processSessionId.take(80)}|${SystemClock.elapsedRealtime()}"
             diagnostic(
@@ -3298,6 +6256,10 @@ internal class RuntimeLimiter(
                         Bundle().apply {
                             putString(RuleContract.KEY_INCIDENT_ID, incidentId)
                             putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+                            putLong(RuleContract.KEY_VERSION, currentRule.version)
+                            putLong(RuleContract.KEY_GROUP_VERSION, currentRule.groupVersion)
+                            putLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, currentRule.protectionModeGeneration)
+                            putBoolean("schedule_root_exit", scheduleRootExit)
                         },
                     )
                 }.getOrNull()
@@ -3313,7 +6275,7 @@ internal class RuntimeLimiter(
                         } else {
                             "WARN"
                         },
-                        event = "ROOT_FORCE_STOP_RESULT",
+                        event = "ROOT_FORCE_STOP_DISPATCH",
                         message = "result=${if (accepted) result.ifBlank { "queued" } else "fallback"}; manager_provider=true; incident=${incidentId.take(80)}",
                     )
                 }
@@ -3365,8 +6327,18 @@ internal class RuntimeLimiter(
         )
     }
 
-    private fun closeActivityUi(activity: Activity, eventPrefix: String? = null) {
+    private fun closeActivityUi(
+        activity: Activity,
+        eventPrefix: String? = null,
+        removeTask: Boolean = true,
+    ) {
         fun event(defaultName: String): String = eventPrefix?.let { "${it}_$defaultName" } ?: defaultName
+        if (!removeTask) {
+            diagnostic(activity, event = event("TARGET_ACTIVITY_FINISH_REQUESTED"), message = "task=${activity.taskId}; scope=current_activity_only")
+            runCatching { activity.finish() }
+                .onFailure { diagnostic(activity, "ERROR", event("FINISH_ACTIVITY_FAILED"), it.javaClass.simpleName) }
+            return
+        }
         // A target Activity can live in another app's task. Never remove that foreign task
         // or move it to the background; on an ownership failure finish only this Activity.
         val bridge = com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(activity, Process.myUid()) { true }
@@ -3418,6 +6390,9 @@ internal class RuntimeLimiter(
     }
 
     private fun leaveTargetByUser(activity: Activity, source: String) {
+        if (source == "time_limit_warning" && !extensionActionInFlight) {
+            lastLoadedRule?.let { rule -> forfeitExtensionOnQuotaExit(activity, rule) }
+        }
         if (!com.liuml.apptimelimiter.core.TargetTaskExitPolicy.mayGoHome(
                 com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.activityMode(activity))) {
             val originalRule = lastLoadedRule ?: return
@@ -3477,27 +6452,72 @@ internal class RuntimeLimiter(
         )
 
     private fun cooldownRemainingMillis(context: Context, rule: HookRule): Long {
+        val nowWallMillis = System.currentTimeMillis()
+        val identity = rule.localCooldownIdentity()
         val localRemaining = runCatching {
             val record = localCooldownRecord(context, rule)
             SharedCooldownPolicy.remainingMillisDual(
-                record, System.currentTimeMillis(), SystemClock.elapsedRealtime(), CooldownClock.bootCount(context),
+                record, nowWallMillis, SystemClock.elapsedRealtime(), CooldownClock.bootCount(context),
             )
-        }.getOrElse {
-            // Hook callback exceptions may be swallowed by the framework: return a blocking gate.
-            blockingOverlayFallback = true
-            rule.configuredCooldownMillis().coerceAtLeast(1L)
+        }.getOrElse { failure ->
+            // Never translate a storage failure into "full configured duration": that restarts
+            // the cooldown on every open. Anchor once per identity and let it decay.
+            reportCooldownStoreFailure("read", identity, failure, rule, context)
+            cooldownFallbackRemaining(identity, rule, nowWallMillis, blockingState?.cooldownEndsAtMillis ?: 0L)
         }
         val sharedRemaining = if (rule.groupEnabled && rule.groupCooldownEnabled) {
             runCatching {
                 groupCooldownRemainingMillis(context, rule)
-            }.getOrElse {
-                blockingOverlayFallback = true
-                rule.groupCooldownMillis.coerceAtLeast(1L)
+            }.getOrElse { failure ->
+                val groupIdentity = "group-fallback:${rule.groupId}:${rule.groupCooldownMillis}"
+                reportCooldownStoreFailure("read_group", groupIdentity, failure, rule, context)
+                cooldownFallbackRemaining(
+                    groupIdentity, rule, nowWallMillis, rule.groupCooldownEndsAtMillis,
+                )
             }
         } else {
             0L
         }
         return maxOf(localRemaining, sharedRemaining)
+    }
+
+    private fun reportCooldownStoreFailure(
+        stage: String,
+        identity: String,
+        failure: Throwable,
+        rule: HookRule,
+        context: Context,
+    ) {
+        blockingOverlayFallback = true
+        if (!cooldownFailureLogged.add("$stage:$identity")) return
+        diagnostic(
+            context = context,
+            level = "WARN",
+            event = "COOLDOWN_STORE_FAILED",
+            message = "stage=$stage; exception=${failure.javaClass.simpleName}: " +
+                "${failure.message?.take(120)}; bootCount=${CooldownClock.bootCount(context)}; " +
+                "wall=${System.currentTimeMillis()}; elapsed=${SystemClock.elapsedRealtime()}; " +
+                "identity=$identity; configured=${rule.configuredCooldownMillis()}",
+        )
+    }
+
+    private fun cooldownFallbackRemaining(
+        identity: String,
+        rule: HookRule,
+        nowWallMillis: Long,
+        absoluteEndMillis: Long,
+    ): Long {
+        val anchor = cooldownFallbackAnchors.getOrPut(identity) {
+            com.liuml.apptimelimiter.core.CooldownFallbackPolicy.anchorEndMillis(
+                nowWallMillis,
+                rule.configuredCooldownMillis(),
+            )
+        }
+        return com.liuml.apptimelimiter.core.CooldownFallbackPolicy.remainingMillis(
+            absoluteEndMillis = absoluteEndMillis,
+            anchorEndMillis = anchor,
+            nowWallMillis = nowWallMillis,
+        )
     }
 
     /** Target-private recovery only; cross-UID group authority remains the Provider. */
@@ -3527,26 +6547,45 @@ internal class RuntimeLimiter(
         )
     }
 
-    private fun claimQuotaIncident(
-        context: Context,
-        rule: HookRule,
-        status: ThresholdStatus,
-    ): QuotaIncidentClaim {
-        val incidentId = QuotaIncidentPolicy.incidentId(
+    private fun cooldownHeldCount(activity: Activity, key: String): Int =
+        runCatching { LocalCooldownStore(activity.applicationContext).heldCount(key) }.getOrDefault(0)
+
+    private fun cooldownRecordHeld(activity: Activity, key: String) {
+        runCatching { LocalCooldownStore(activity.applicationContext).recordHeld(key) }
+    }
+
+    private fun quotaIncidentId(rule: HookRule, status: ThresholdStatus): String? =
+        QuotaIncidentPolicy.incidentId(
             packageName = packageName,
-            ruleVersion = rule.version,
             groupId = rule.groupId,
-            groupVersion = rule.groupVersion,
             dayToken = LocalDate.now().toString(),
             processSessionId = if (QuotaKind.GROUP_PER_LAUNCH in status.reachedKinds) {
                 sharedGroupSessionId.ifBlank {
                     "$packageName:$processSessionId:$perLaunchCycleGeneration"
                 }
             } else {
-                "$processSessionId:$perLaunchCycleGeneration"
+                personalCycleId()
             },
             reachedKinds = status.reachedKinds,
-        ) ?: return QuotaIncidentClaim(
+        )
+
+    private fun emptyQuotaIncidentClaim(rule: HookRule, status: ThresholdStatus): QuotaIncidentClaim =
+        QuotaIncidentClaim(
+            // Incident id stays populated for statistics de-duplication even when nothing is claimed.
+            incidentId = quotaIncidentId(rule, status).orEmpty(),
+            isNewIncident = false,
+            cooldownStarted = false,
+            cooldownStartedAtMillis = 0L,
+            cooldownEndsAtMillis = 0L,
+        )
+
+    private fun claimQuotaIncident(
+        context: Context,
+        rule: HookRule,
+        status: ThresholdStatus,
+        cooldownDurationMillis: Long,
+    ): QuotaIncidentClaim {
+        val incidentId = quotaIncidentId(rule, status) ?: return QuotaIncidentClaim(
             incidentId = "",
             isNewIncident = false,
             cooldownStarted = false,
@@ -3571,11 +6610,8 @@ internal class RuntimeLimiter(
                 rule = rule,
                 incidentId = incidentId,
                 occurredAtMillis = occurredAt,
-                durationMillis = if (status.groupOnlyReached) {
-                    rule.groupCooldownMillis.takeIf { rule.groupCooldownEnabled } ?: 0L
-                } else {
-                    rule.cooldownMillis.takeIf { rule.cooldownEnabled } ?: 0L
-                },
+                // Duration comes from ForceExitReasonPolicy (single source); never re-read here.
+                durationMillis = cooldownDurationMillis,
             )
         } catch (_: Exception) {
             blockingOverlayFallback = true
@@ -3619,13 +6655,18 @@ internal class RuntimeLimiter(
             RuleContract.KEY_GROUP_COOLDOWN_ENDS_AT_MS,
             0L,
         )
-        diagnostic(
-            context,
-            event = event.ifBlank {
-                if (isNew) "GROUP_COOLDOWN_STARTED" else "GROUP_COOLDOWN_REUSED"
-            },
-            message = "group=${rule.groupId}, incident=$incidentId, new=$isNew, started=$cooldownStarted, end=${result.getLong(RuleContract.KEY_GROUP_COOLDOWN_ENDS_AT_MS, 0L)}",
-        )
+        val message = "group=${rule.groupId}, incident=$incidentId, new=$isNew, started=$cooldownStarted, end=$cooldownEndsAtMillis"
+        if (event == "QUOTA_INCIDENT_DUPLICATE") {
+            reportDuplicateQuotaIncident(context, incidentId, message)
+        } else {
+            diagnostic(
+                context,
+                event = event.ifBlank {
+                    if (isNew) "GROUP_COOLDOWN_STARTED" else "GROUP_COOLDOWN_REUSED"
+                },
+                message = message,
+            )
+        }
         return QuotaIncidentClaim(
             incidentId = incidentId,
             isNewIncident = isNew,
@@ -3670,9 +6711,23 @@ internal class RuntimeLimiter(
     }
 
     private fun localCooldownRecord(context: Context, rule: HookRule): SharedCooldownRecord =
-        LocalCooldownStore(context).read(rule.localCooldownIdentity(), rule.configuredCooldownMillis())
+        LocalCooldownStore(context).read(
+            rule.localCooldownIdentity(),
+            rule.configuredCooldownMillis(),
+            rule.legacyLocalCooldownIdentity(),
+        )
 
     private fun HookRule.localCooldownIdentity(): String =
+        if (groupEnabled) {
+            // Rule/group versions are deliberately excluded: saving any setting bumps them,
+            // which used to strand an active cooldown under the previous identity and made the
+            // next launch start a fresh full-length cooldown right after a save.
+            "group-fallback:$groupId:$groupCooldownMillis"
+        } else {
+            "app:$cooldownMillis"
+        }
+
+    private fun HookRule.legacyLocalCooldownIdentity(): String =
         if (groupEnabled) {
             "group-fallback:$groupId:$groupVersion:$groupCooldownMillis"
         } else {
@@ -3704,17 +6759,13 @@ internal class RuntimeLimiter(
     private fun quotaKindFromIncident(incidentId: String): QuotaKind? {
         val parts = incidentId.split('|')
         return when (parts.firstOrNull()) {
-            "group-daily" -> QuotaKind.GROUP_DAILY
+            // Incident ids no longer carry rule/group versions; the trailing field is always the
+            // session token, so records written by an older build stay readable here.
+            "group-daily" ->
+                if (parts.getOrNull(1) == lastLoadedRule?.groupId) QuotaKind.GROUP_DAILY else null
             "group-launch" -> if (
-                (
-                    parts.size == 4 &&
-                        parts.getOrNull(1) == lastLoadedRule?.groupId &&
-                        parts.getOrNull(2) == lastLoadedRule?.groupVersion?.toString()
-                    ) || (
-                    parts.size >= 5 &&
-                        parts.getOrNull(3) == packageName &&
-                        isCurrentPerLaunchSession(parts.getOrNull(4))
-                    )
+                parts.getOrNull(1) == lastLoadedRule?.groupId &&
+                isCurrentPerLaunchSession(parts.lastOrNull())
             ) {
                 QuotaKind.GROUP_PER_LAUNCH
             } else {
@@ -3727,7 +6778,7 @@ internal class RuntimeLimiter(
             }
             "app-launch" -> if (
                 parts.getOrNull(1) == packageName &&
-                isCurrentPerLaunchSession(parts.getOrNull(3))
+                isCurrentPerLaunchSession(parts.lastOrNull())
             ) {
                 QuotaKind.APP_PER_LAUNCH
             } else {
@@ -3738,7 +6789,7 @@ internal class RuntimeLimiter(
     }
 
     private fun isCurrentPerLaunchSession(candidate: String?): Boolean =
-        candidate == "$processSessionId:$perLaunchCycleGeneration" ||
+        candidate == personalCycleId() || candidate == "$processSessionId:$perLaunchCycleGeneration" ||
             (perLaunchCycleGeneration == 0L && candidate == processSessionId)
 
     private fun formatCooldownRemaining(
@@ -3765,6 +6816,9 @@ internal class RuntimeLimiter(
     }
 
     private fun stopTimingCallbacks() {
+        usageMilestoneStartedAt = NOT_RUNNING
+        usageMilestones.clear()
+        dismissBanner(WarningBannerKind.USAGE_MILESTONE)
         mainHandler.removeCallbacks(deadline)
         mainHandler.removeCallbacks(warningDeadline)
         mainHandler.removeCallbacks(scheduleDeadline)
@@ -3797,6 +6851,7 @@ internal class RuntimeLimiter(
         }
         if (rule.perLaunchEnabled || rule.groupPerLaunchEnabled) {
             perLaunchCommittedMs = safeAdd(perLaunchCommittedMs, segmentMs)
+            savePersonalCycle(activity, rule)
         }
         if (rule.groupPerLaunchEnabled) {
             syncGroupPerLaunchSession(
@@ -3880,7 +6935,7 @@ internal class RuntimeLimiter(
             stopTimingCallbacks()
             dismissWarning(resetForCurrentLimit = true)
             perLaunchCommittedMs = 0L
-            grantedExtensionMs = 0L
+            resetGrantedExtension()
             cancelSessionPlan(dismissDialog = true, resetPrompt = true)
         }
         val transferred = result.getBoolean(
@@ -3957,6 +7012,73 @@ internal class RuntimeLimiter(
         return ScheduleHitResult(recorded = true, statsPersisted = statsPersisted)
     }
 
+    private fun recordDailyLaunch(activity: Activity, rule: HookRule, requestId: String): Pair<Boolean, Int> {
+        val outcome = recordDailyLaunchOutcome(activity, rule, requestId)
+        return outcome.accepted to outcome.used
+    }
+
+    /**
+     * Records one launch and reports whether the provider actually measured it.
+     *
+     * A `-1` count (or an unreachable provider) means **unknown**, not zero: clamping it to 0 would
+     * read as "no launches yet" and silently hand out a slot the user does not have. Unknown answers
+     * are therefore reported as [DailyLaunchCountOutcome.known] `= false` and must not drive the
+     * "limit reached" gate.
+     */
+    private fun recordDailyLaunchOutcome(
+        activity: Activity,
+        rule: HookRule,
+        requestId: String,
+    ): DailyLaunchCountOutcome {
+        val response = runCatching {
+            activity.contentResolver.call(
+                RuleContract.CONTENT_URI,
+                RuleContract.METHOD_RECORD_DAILY_LAUNCH,
+                packageName,
+                Bundle().apply { putString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_ID, requestId) },
+            )
+        }.getOrNull()
+        val rawUsed = response?.getInt(RuleContract.KEY_DAILY_LAUNCH_USED, -1) ?: -1
+        val known = !com.liuml.apptimelimiter.core.DailyLaunchCountPolicy.isUnknown(rawUsed)
+        val used = com.liuml.apptimelimiter.core.DailyLaunchCountPolicy
+            .measured(rawUsed, rule.dailyLaunchLimit) ?: rule.dailyLaunchUsed
+        val accepted = response?.getBoolean(RuleContract.KEY_OK, false) == true
+        if (known) {
+            diagnostic(activity,
+                level = if (accepted) "INFO" else "WARN",
+                event = if (accepted) "DAILY_LAUNCH_ACCEPTED" else "DAILY_LAUNCH_REJECTED",
+                message = "used=$used/${rule.dailyLaunchLimit};reason=${response?.getString("reason")?.take(64).orEmpty()}")
+        } else if (dailyLaunchUnknownLoggedPackages.add(packageName)) {
+            diagnostic(activity,
+                level = "WARN",
+                event = "DAILY_LAUNCH_UNKNOWN",
+                message = "source=provider;package=$packageName;" +
+                    "reason=${response?.getString("reason")?.take(64).orEmpty()}")
+        }
+        if (accepted) rememberDailyLaunchAdmission(rule, requestId)
+        return DailyLaunchCountOutcome(accepted = accepted, used = used, known = known)
+    }
+
+    private data class DailyLaunchCountOutcome(val accepted: Boolean, val used: Int, val known: Boolean)
+
+    private fun rememberDailyLaunchAdmission(rule: HookRule, requestId: String?) {
+        dailyLaunchEntryPending = false
+        dailyLaunchAdmissionRequest = requestId
+        dailyLaunchAdmission = com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission(
+            "$processSessionId:$dailyLaunchEntryGeneration", rule.version, rule.protectionModeGeneration, LocalDate.now())
+    }
+
+    private fun hasDailyLaunchAdmission(rule: HookRule): Boolean =
+        com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.isCurrentAdmission(dailyLaunchAdmission,
+            "$processSessionId:$dailyLaunchEntryGeneration", rule.version, rule.protectionModeGeneration, LocalDate.now())
+
+    private fun dailyLaunchBlocked(rule: HookRule): Boolean = rule.dailyLaunchLimitReached && !hasDailyLaunchAdmission(rule)
+
+    private fun launchLimitBlocksExtension(rule: HookRule): Boolean =
+        !rule.groupEnabled && rule.dailyLaunchLimitEnabled &&
+            (dailyLaunchBlocked(rule) || blockingState?.reason == LimitBlockReason.DAILY_LAUNCH_LIMIT ||
+                blockingState?.reachedKinds?.contains(QuotaKind.APP_DAILY_LAUNCH) == true)
+
     private fun recordUsageEvent(
         activity: Activity,
         durationMillis: Long,
@@ -3965,7 +7087,11 @@ internal class RuntimeLimiter(
         eventDayToken: String = LocalDate.now().toString(),
         incidentId: String = "",
         reminderIncrement: Int = 0,
+        // The allowance really was exhausted here even when no cooldown is claimed, so "hit the
+        // limit" must not be inferred from the incident claim (held/deferred exits have none).
+        limitHit: Boolean = false,
     ): Boolean {
+        val effectiveLimitHitIncrement = if (limitHit) maxOf(limitHitIncrement, 1) else limitHitIncrement
         val context = activity.applicationContext
         statsContext = context
         loadStatsOutbox(context)
@@ -3979,12 +7105,12 @@ internal class RuntimeLimiter(
             it.isNotEmpty() && it.length <= MAX_STATS_INCIDENT_ID_LENGTH &&
                 it.none { char -> char == '\n' || char == '\r' }
         }
-        if ((limitHitIncrement > 0 || reminderIncrement > 0) && normalizedIncidentId != null) {
+        if ((effectiveLimitHitIncrement > 0 || reminderIncrement > 0) && normalizedIncidentId != null) {
             pendingLimitHitsByIncident.putIfAbsent(
                 normalizedIncidentId,
                 PendingLimitHitEvent(
                     dayToken = eventDayToken,
-                    increment = limitHitIncrement.coerceIn(0, MAX_STATS_COUNTER_INCREMENT),
+                    increment = effectiveLimitHitIncrement.coerceIn(0, MAX_STATS_COUNTER_INCREMENT),
                     reminders = reminderIncrement.coerceIn(0, 1),
                 ),
             )
@@ -4019,10 +7145,9 @@ internal class RuntimeLimiter(
             nowElapsed - lastHookStatusReportAtElapsedMillis < HOOK_STATUS_MIN_INTERVAL_MS
         ) return
         val result = runCatching {
-            context.contentResolver.call(
-                RuleContract.CONTENT_URI,
+            automaticRuleCall(
+                context,
                 RuleContract.METHOD_REPORT_HOOK_STATUS,
-                packageName,
                 Bundle().apply {
                     putInt(RuleContract.KEY_HOOK_VERSION_CODE, BuildConfig.VERSION_CODE)
                     putLong(
@@ -4048,7 +7173,8 @@ internal class RuntimeLimiter(
             logger.log(
                 "AppTimeLimiter: HOOK_STATUS_REPORT_FAILED package=$packageName " +
                     "generation=${rule.protectionModeGeneration} " +
-                    "error=${result.exceptionOrNull()?.javaClass?.simpleName ?: "provider_rejected"}",
+                    "error=${result.exceptionOrNull()?.let { "${it.javaClass.simpleName}:${it.message?.take(120)}" }
+                        ?: "provider_rejected"}",
             )
         }
     }
@@ -4127,14 +7253,51 @@ internal class RuntimeLimiter(
         editor.commit()
     }
 
+    // Group rule and cooldown calls can reach the Provider without a cached warning client.
+    // Acquire a statistics-only client off the UI thread, then resume the persisted outbox.
+    private fun connectStatsProvider(context: Context) {
+        if (statsProviderConnecting) return
+        statsProviderConnecting = true
+        providerBootstrapIo.execute {
+            val acquired = runCatching {
+                context.contentResolver.acquireUnstableContentProviderClient(RuleContract.CONTENT_URI)
+            }
+            mainHandler.post {
+                statsProviderConnecting = false
+                val client = acquired.getOrNull()
+                if (client == null && existingRuleClient == null) {
+                    scheduleStatsRetry(context, "provider_connect", acquired.exceptionOrNull(), "no_client")
+                    return@post
+                }
+                if (existingRuleClient == null) statsProviderClient = client
+                else client?.let { runCatching { it.close() } }
+                flushUsageEvents(context)
+            }
+        }
+    }
+
+    private fun callStatsProvider(context: Context, extras: Bundle): Bundle? {
+        val client = statsProviderClient ?: return automaticRuleCall(context, RuleContract.METHOD_RECORD_USAGE, extras)
+        return try {
+            client.call(RuleContract.METHOD_RECORD_USAGE, packageName, extras)
+        } catch (failure: android.os.RemoteException) {
+            statsProviderClient = null
+            runCatching { client.close() }
+            throw failure
+        }
+    }
+
     private fun flushUsageEvents(context: Context): Boolean {
+        if (pendingLimitHitsByIncident.isEmpty() && pendingStatsByDay.isEmpty()) return true
+        if (BuildConfig.MODERN_XPOSED_ENABLED && statsProviderClient == null && existingRuleClient == null) {
+            if (hasPendingUsageIncrements()) connectStatsProvider(context)
+            return false
+        }
         while (pendingLimitHitsByIncident.isNotEmpty()) {
             val (incidentId, event) = pendingLimitHitsByIncident.entries.first()
             val result = runCatching {
-                context.contentResolver.call(
-                    RuleContract.CONTENT_URI,
-                    RuleContract.METHOD_RECORD_USAGE,
-                    packageName,
+                callStatsProvider(
+                    context,
                     Bundle().apply {
                         putString(RuleContract.KEY_DAY_TOKEN, event.dayToken)
                         putInt(RuleContract.KEY_LIMIT_HIT_INCREMENT, event.increment)
@@ -4151,11 +7314,16 @@ internal class RuntimeLimiter(
             }
             val persisted = result.getOrNull()?.getBoolean(RuleContract.KEY_OK, false) == true
             if (!persisted) {
-                scheduleStatsRetry(context, "limit:$incidentId", result.exceptionOrNull())
+                scheduleStatsRetry(context, "limit:$incidentId", result.exceptionOrNull(),
+                    result.getOrNull()?.getString(RuleContract.KEY_MESSAGE) ?: "no_ack")
                 return false
             }
             pendingLimitHitsByIncident.remove(incidentId)
             persistStatsOutbox(context)
+            if (event.increment > 0) {
+                diagnostic(context, event = "STATS_LIMIT_HIT_ACKNOWLEDGED",
+                    message = "day=${event.dayToken}, limitIncrement=${event.increment}, incident=${incidentId.take(160)}")
+            }
         }
         while (pendingStatsByDay.isNotEmpty()) {
             val (day, batch) = pendingStatsByDay.entries.minBy { it.key }
@@ -4172,12 +7340,7 @@ internal class RuntimeLimiter(
                 )
             }
             val result = runCatching {
-                context.contentResolver.call(
-                    RuleContract.CONTENT_URI,
-                    RuleContract.METHOD_RECORD_USAGE,
-                    packageName,
-                    extras,
-                )
+                callStatsProvider(context, extras)
             }
             val persisted = result.getOrNull()?.getBoolean(RuleContract.KEY_OK, false) == true
             if (persisted) {
@@ -4223,18 +7386,23 @@ internal class RuntimeLimiter(
         return true
     }
 
-    private fun scheduleStatsRetry(context: Context, identity: String, error: Throwable?) {
+    private fun hasPendingUsageIncrements(): Boolean =
+        pendingLimitHitsByIncident.isNotEmpty() || pendingStatsByDay.values.any { batch ->
+            batch.durationMillis > 0L || batch.launches > 0 || batch.limitHits > 0 || batch.reminders > 0
+        }
+
+    private fun scheduleStatsRetry(context: Context, identity: String, error: Throwable?, detail: String) {
         if (!statsFailureLogged) {
             statsFailureLogged = true
             logger.log(
-                "AppTimeLimiter: STATS_REPORT_FAILED package=$packageName item=$identity error=${error?.javaClass?.simpleName ?: "provider_rejected"}",
+                "AppTimeLimiter: STATS_REPORT_FAILED package=$packageName item=$identity error=${error?.javaClass?.simpleName ?: detail}",
             )
             error?.let { logger.log("AppTimeLimiter: STATS_REPORT_EXCEPTION package=$packageName", it) }
             diagnostic(
                 context,
                 level = "WARN",
                 event = "STATS_REPORT_FAILED",
-                message = "使用统计写入失败，将自动重试；项目=$identity；原因=${error?.javaClass?.simpleName ?: "provider_rejected"}",
+                message = "使用统计写入失败，将自动重试；项目=$identity；原因=${error?.javaClass?.simpleName ?: detail}",
             )
         }
         mainHandler.removeCallbacks(statsRetry)
@@ -4276,6 +7444,7 @@ internal class RuntimeLimiter(
     }
 
     private fun stopTiming() {
+        mainHandler.removeCallbacks(pomodoroDeadline)
         foregroundStartedAt = NOT_RUNNING
         foregroundDayToken = -1
         processBackgroundedAtElapsedMillis = NOT_RUNNING
@@ -4294,264 +7463,206 @@ internal class RuntimeLimiter(
         dismissScheduleWarning()
     }
 
-    private fun showExitWarning() {
-        val activity = currentResumedActivity() ?: return
-        if (exitScheduled) return
-        if (isBannerShowing(WarningBannerKind.SCHEDULE)) return
-        val rule = readRule(activity, reloadFallback = true)
-        if (!guardXposedUiMode(activity, rule, "quota_warning")) return
-        if (!rule.enabled || !rule.exitWarningEnabled) return
-
-        val status = thresholdStatus(activity, rule)
-        val remainingMs = status.remainingMillis
-        if (status.reached) {
-            forceExit(activity, rule, status)
-            return
-        }
-        val planRemainingMs = sessionPlanRemainingMillis()
-        if (
-            planRemainingMs != NOT_RUNNING &&
-            SessionPlanPolicy.isEarliest(planRemainingMs, remainingMs)
-        ) {
-            scheduleSessionPlan(activity, rule)
-            return
-        }
-        if (remainingMs > WARNING_LEAD_MS) {
-            scheduleDeadline(activity, rule)
-            return
-        }
-        if (isBannerShowing(WarningBannerKind.TIME_LIMIT)) return
-        val firstPresentation = warningShownForExtensionMs != grantedExtensionMs
-        warningShownForExtensionMs = grantedExtensionMs
-
-        if (rule.childLockEnabled) parentUnlockOffered = true
-        runCatching {
-            warningBanner = TopWarningBanner.attach(
-                activity = activity,
-                kind = WarningBannerKind.TIME_LIMIT,
-                title = hookText(
-                    activity,
-                    rule,
-                    "${status.nextThresholdLabel}即将到期",
-                    "${status.nextThresholdLabel} ending soon",
-                ),
-                message = exitWarningMessage(activity, rule, remainingMs, rule.extensionMillis),
-                remainingMillis = remainingMs,
-                maxProgressMillis = WARNING_LEAD_MS,
-                fullScreen = rule.fullScreenExitWarningEnabled,
-                themeMode = rule.themeMode,
-                themeColor = rule.themeColor,
-                quote = timeQuote(
-                    activity,
-                    rule,
-                    "quota-warning:$processSessionId:$grantedExtensionMs",
-                ),
-                actionLabel = if (rule.extensionEnabled) hookText(
-                    activity,
-                    rule,
-                    "延时 ${compactMinutes(rule.extensionMillis)}分",
-                    "Extend ${compactMinutes(rule.extensionMillis)}m",
-                ) else null,
-                actionContentDescription = if (rule.extensionEnabled) hookText(
-                    activity,
-                    rule,
-                    "延时 ${formatDuration(activity, rule, rule.extensionMillis)}",
-                    "Extend by ${formatDuration(activity, rule, rule.extensionMillis)}",
-                ) else null,
-                onAction = if (rule.extensionEnabled) {
-                    {
-                    if (extensionActionInFlight) {
-                        diagnostic(activity, event = "EXTENSION_ACTION_IGNORED", message = "reason=in_flight")
-                        Toast.makeText(
-                            activity,
-                            hookText(activity, rule, "延时请求处理中", "Extension request is in progress."),
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                        return@attach
-                    }
-                    extensionActionInFlight = true
-                    var keepExtensionActionInFlight = false
-                    try {
-                        // The displayed rule can be stale after a mode or quota update. Re-read
-                        // it at the click boundary instead of leaving a visible but inert action.
-                        val latest = readRule(activity, reloadFallback = true)
-                        val guardPassed = guardXposedUiMode(activity, latest, "quota_warning_action")
-                        diagnostic(
-                            activity,
-                            event = "EXTENSION_ACTION_CLICKED",
-                            message = "guardPassed=$guardPassed, exitScheduled=$exitScheduled, warningAttached=${warningBanner?.isAttached == true}",
-                        )
-                        when {
-                            !guardPassed -> Toast.makeText(
-                                activity,
-                                hookText(activity, latest, "保护方式已切换，请重新打开应用", "Protection mode changed. Reopen the app."),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            activity.isFinishing || activity.isDestroyed || exitScheduled -> Toast.makeText(
-                                activity,
-                                hookText(activity, latest, "限制已执行，请重新打开应用", "Restriction already ran. Reopen the app."),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            !latest.enabled -> Toast.makeText(
-                                activity,
-                                hookText(activity, latest, "规则已更新，请重新打开应用", "The rule changed. Reopen the app."),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            !latest.extensionEnabled -> Toast.makeText(
-                                activity,
-                                hookText(activity, latest, "延时功能已关闭", "Extensions are disabled."),
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                            else -> when (grantExtension(activity, latest)) {
-                                ExtensionActionResult.GRANTED -> extensionsUsedThisProcess++
-                                ExtensionActionResult.REQUIRES_AD -> showExitWarning()
-                                ExtensionActionResult.RECOVERING_PROVIDER -> {
-                                    keepExtensionActionInFlight = true
-                                }
-                                ExtensionActionResult.REJECTED -> Unit
-                            }
-                        }
-                    } finally {
-                        if (!keepExtensionActionInFlight) {
-                            extensionActionInFlight = false
-                        }
-                    }
-                    }
-                } else null,
-                secondaryActionLabel = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "PIN", "PIN")
-                } else null,
-                secondaryActionContentDescription = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "使用家长 PIN 临时放行", "Temporarily allow with parent PIN")
-                } else null,
-                onSecondaryAction = if (rule.childLockEnabled) {
-                    {
-                        beginParentAuthentication(
-                            activity,
-                            readRule(activity, true),
-                            "QUOTA",
-                            "quota-warning:$processSessionId:${rule.version}:${rule.groupVersion}",
-                        )
-                    }
-                } else null,
-                exitLabel = hookText(activity, rule, "退出", "Exit"),
-                exitContentDescription = hookText(activity, rule, "立即退出应用", "Exit app now"),
-                onExit = { leaveTargetByUser(activity, "time_limit_warning") },
-            )
-            recordUsageEvent(
-                activity = activity,
-                durationMillis = 0L,
-                launchIncrement = 0,
-                limitHitIncrement = 0,
-                incidentId = "reminder:quota:$processSessionId:$grantedExtensionMs",
-                reminderIncrement = 1,
-            )
-            if (warningVibratedForExtensionMs != grantedExtensionMs) {
-                warningVibratedForExtensionMs = grantedExtensionMs
-                vibrateExitWarning(activity, rule)
+    /** Display only after the shared round has a persisted owner. A lost response leaves it consumed. */
+    private fun reserveGroupExtensionEntry(activity: Activity, rule: HookRule, round: String, deadline: Long,
+        onResult: (Long?) -> Boolean,
+    ) {
+        if (groupEntryAttempt?.round == round || endedExtensionRound == round) return
+        val attempt = GroupEntryAttempt(round)
+        groupEntryAttempt = attempt
+        val app = activity.applicationContext
+        val day = LocalDate.now().toString()
+        val boot = CooldownClock.bootCount(app)
+        val identity = "${rule.version}|${rule.groupVersion}|${rule.protectionModeGeneration}"
+        val group = rule.groupId
+        val startedAt = SystemClock.elapsedRealtime()
+        val responseDeadline = if (deadline == 0L) startedAt + 3_000L else deadline
+        lateinit var timeout: Runnable
+        fun finish(reply: Bundle?) {
+            if (groupEntryAttempt !== attempt) return
+            groupEntryAttempt = null
+            mainHandler.removeCallbacks(timeout)
+            val latest = lastLoadedRule ?: return
+            if (extensionRound(latest) != round || latest.groupId != group ||
+                latest.version != rule.version || latest.groupVersion != rule.groupVersion ||
+                latest.protectionModeGeneration != rule.protectionModeGeneration ||
+                day != LocalDate.now().toString()
+            ) return
+            val now = SystemClock.elapsedRealtime()
+            val grantedDeadline = reply?.takeIf {
+                now < responseDeadline && it.getBoolean(RuleContract.KEY_OK) &&
+                    it.getString(RuleContract.KEY_EXTENSION_PHASE) == "ENTRY" &&
+                    endedExtensionRound != round && !extensionRoundForfeited(app, round)
+            }?.getLong(RuleContract.KEY_EXTENSION_DEADLINE)?.takeIf {
+                it > now && (deadline == 0L || it == deadline)
             }
-            if (firstPresentation) {
-                diagnostic(
-                    activity,
-                    event = "WARNING_SHOWN",
-                    message = "顶部退出提醒已显示；可延时=${rule.extensionMillis / 1000}s",
-                )
-            }
-            startWarningCountdown(activity, rule)
-        }.onFailure {
-            warningShownForExtensionMs = Long.MIN_VALUE
-            dismissWarning(resetForCurrentLimit = false)
-            diagnostic(activity, level = "ERROR", event = "WARNING_FAILED", message = it.toString())
+            val shown = onResult(grantedDeadline)
+            if (!shown) endedExtensionRound = round
+            val reason = reply?.getString(RuleContract.KEY_MESSAGE)?.takeIf { it.isNotBlank() }
+                ?: if (now >= responseDeadline) "timeout" else if (shown) "authorized" else "closed"
+            logger.log("AppTimeLimiter: GROUP_EXTENSION_ENTRY package=$packageName allowed=$shown " +
+                "remainingMs=${if (shown) grantedDeadline?.minus(now) ?: 0L else 0L} reason=$reason")
+        }
+        timeout = Runnable { finish(null) }
+        mainHandler.postDelayed(timeout, (responseDeadline - startedAt).coerceAtLeast(0L))
+        localExtensionIo.execute {
+            val reply = runCatching {
+                val resolver = app.contentResolver
+                val capability = resolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_REGISTER_CONTROL_RESUME,
+                    packageName, Bundle().apply { putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId) })
+                    ?.getString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY).orEmpty()
+                if (capability.isEmpty() || SystemClock.elapsedRealtime() >= responseDeadline) null
+                else resolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY,
+                    packageName, Bundle().apply {
+                        putString(RuleContract.KEY_EXTENSION_ACTION, "reserve_local")
+                        putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+                        putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
+                        putString(RuleContract.KEY_INCIDENT_ID, "group-launch|$group|$round")
+                        putString(RuleContract.KEY_DAY_TOKEN, day)
+                        putString(RuleContract.KEY_EXTENSION_AUTHORITY_IDENTITY, identity)
+                        putInt(RuleContract.KEY_EXTENSION_BOOT, boot)
+                        putLong(RuleContract.KEY_EXTENSION_DEADLINE, deadline)
+                        putString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY, capability)
+                    })
+            }.getOrNull()
+            mainHandler.post { finish(reply) }
         }
     }
 
-    private fun showScheduleWarning() {
+    private fun quotaWarningMayExtend(activity: Activity, rule: HookRule, status: ThresholdStatus): Boolean {
+        val round = extensionRound(rule)
+        val snapshot = status.snapshot
+        val single = if (rule.groupEnabled) snapshot.groupPerLaunchRemainingMillis else snapshot.appPerLaunchRemainingMillis
+        val daily = if (rule.groupEnabled) snapshot.groupDailyRemainingMillis else snapshot.appDailyRemainingMillis
+        return BuildConfig.MODERN_XPOSED_ENABLED && rule.enabled && !rule.isDegradedSnapshot() &&
+            !rule.systemUsagePending && !rule.pomodoroBlocked && single != null &&
+            single in 1..WARNING_LEAD_MS && (daily == null || daily > single) &&
+            !status.reached && grantedExtensionMs == 0L && !parentAuthPending &&
+            !temporaryParentOverrideActive && sessionPlanRemainingMillis() == NOT_RUNNING &&
+            round.isNotBlank() && !extensionRoundForfeited(activity, round) &&
+            rule.extensionRemainingCount in 1..rule.extensionDailyLimit &&
+            restrictionExtensionAction(activity, rule, true, emptySet()).enabled &&
+            rule.extensionMillis >= 60_000L
+    }
+
+    private fun finishWarningExtension(activity: Activity, rule: HookRule, leave: Boolean) {
+        forfeitExtensionOnQuotaExit(activity, rule)
+        removeBlockingOverlay(activity, "warning_extension_closed")
+        if (leave) {
+            leaveTargetByUser(activity, "warning_extension_closed")
+        } else if (resumedActivities.contains(activity)) {
+            processResumedActivity(activity, true, activity, false)
+        }
+    }
+
+    private fun openQuotaWarningExtension(
+        activity: Activity, expected: HookRule, round: String, deadline: Long, openedAt: Long,
+    ) {
+        if (currentResumedActivity() !== activity || exitScheduled || blockingState != null) return
+        val latest = readRule(activity, true)
+        if (!guardXposedUiMode(activity, latest, "quota_warning_extension") || !latest.sameReplanRule(expected) ||
+            extensionRound(latest) != round
+        ) return
+        val quota = thresholdStatus(activity, latest)
+        val now = SystemClock.elapsedRealtime()
+        val cutoff = minOf(deadline, safeAdd(now, quota.remainingMillis))
+        if (now >= cutoff || !quotaWarningMayExtend(activity, latest, quota)) {
+            checkDeadline()
+            return
+        }
+        val choice = com.liuml.apptimelimiter.ui.LocalExtensionChoice(
+            (latest.extensionMillis / 60_000L).toInt().coerceIn(1, 30),
+        ) { true }
+        choice.state = com.liuml.apptimelimiter.core.ExtensionOpportunity(
+            phase = com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.CHOOSING,
+            untimedChoice = true,
+            choosingSince = openedAt,
+        )
+        localExtensionRound = round
+        localExtensionChoice = choice
+        freezeForegroundForOverlay(activity, latest)
+        val state = BlockingState(
+            LimitBlockReason.QUOTA, "warning-extension:$round", latest.version, latest.groupVersion,
+            reachedKinds = setOf(if (latest.groupEnabled) QuotaKind.GROUP_PER_LAUNCH else QuotaKind.APP_PER_LAUNCH),
+            roundAtBlock = round, warningExtension = WarningExtension(now, cutoff),
+        )
+        diagnostic(activity, event = "QUOTA_WARNING_EXTENSION_OPENED",
+            message = "round=$round; openedAt=$now; quotaDeadline=$cutoff")
+        if (!showWindowRestriction(activity, state, latest)) finishWarningExtension(activity, latest, leave = false)
+    }
+
+    private fun showExitWarning() = showLimitTip()
+
+    private fun showLimitTip() {
         val activity = currentResumedActivity() ?: return
-        if (exitScheduled) return
         val rule = readRule(activity, reloadFallback = true)
-        if (!guardXposedUiMode(activity, rule, "schedule_warning")) return
-        if (!rule.enabled || !rule.hasSchedule() || !rule.exitWarningEnabled) return
-        val decision = evaluateSchedule(rule)
-        if (!decision.allowed) {
-            forceScheduleExit(activity, rule, decision, openedDuringBlockedTime = false)
-            return
+        if (!rule.enabled || !rule.exitWarningEnabled || !foregroundAdmitted ||
+            foregroundStartedAt == NOT_RUNNING || !activity.hasWindowFocus() ||
+            activity.getSystemService(PowerManager::class.java)?.isInteractive == false ||
+            exitScheduled || blockingState != null || unifiedGate?.active == true ||
+            sessionPlanDialog?.isShowing == true || parentAuthPending || parentOverrideAwaitingTargetResume ||
+            temporaryParentOverrideActive || rule.pomodoroBlocked ||
+            (warningBanner != null && warningBanner?.kind != WarningBannerKind.USAGE_MILESTONE) ||
+            !guardXposedUiMode(activity, rule, "limit_tip")
+        ) return
+        val schedule = evaluateSchedule(rule)
+        if (!schedule.allowed) return
+        val snapshot = thresholdStatus(activity, rule).snapshot.copy(
+            planRemainingMillis = sessionPlanRemainingMillis().takeIf { it != NOT_RUNNING },
+        )
+        val policy = com.liuml.apptimelimiter.core.LimitTipPolicy
+        val boundary = policy.earliest(snapshot, schedule.millisUntilTransition(ZonedDateTime.now())) ?: return
+        if (boundary.remainingMillis !in policy.MIN_REMAINING_MILLIS..policy.LEAD_MILLIS) return
+        val day = LocalDate.now()
+        if (limitTipsDay != day) {
+            limitTipsDay = day
+            shownLimitTips.clear()
         }
-        val remainingMs = decision.millisUntilTransition(ZonedDateTime.now()) ?: return
-        if (remainingMs > WARNING_LEAD_MS) {
-            scheduleScheduleBoundary(activity, rule)
-            return
+        val identity = when (boundary.reason) {
+            com.liuml.apptimelimiter.core.RestrictionReason.SCHEDULE -> schedule.nextTransition
+            com.liuml.apptimelimiter.core.RestrictionReason.SESSION_PLAN -> limitTipPlanGeneration
+            com.liuml.apptimelimiter.core.RestrictionReason.APP_PER_LAUNCH,
+            com.liuml.apptimelimiter.core.RestrictionReason.GROUP_PER_LAUNCH ->
+                "${extensionRound(rule)}:$grantedExtensionMs"
+            else -> day
         }
-        if (isBannerShowing(WarningBannerKind.SCHEDULE)) return
-        dismissSessionPlanWarning()
-        dismissWarning(resetForCurrentLimit = false)
-        if (rule.childLockEnabled) parentUnlockOffered = true
-        runCatching {
-            warningBanner = TopWarningBanner.attach(
-                activity = activity,
-                kind = WarningBannerKind.SCHEDULE,
-                title = hookText(
-                    activity,
-                    rule,
-                    "即将进入不可用时段",
-                    "Unavailable time approaching",
-                ),
-                message = scheduleWarningMessage(activity, rule, remainingMs),
-                remainingMillis = remainingMs,
-                maxProgressMillis = WARNING_LEAD_MS,
-                fullScreen = rule.fullScreenExitWarningEnabled,
-                themeMode = rule.themeMode,
-                themeColor = rule.themeColor,
-                quote = timeQuote(
-                    activity,
-                    rule,
-                    "schedule-warning:$processSessionId:${dayToken()}",
-                ),
-                actionLabel = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "PIN", "PIN")
-                } else null,
-                actionContentDescription = if (rule.childLockEnabled) {
-                    hookText(activity, rule, "使用家长 PIN 临时放行", "Temporarily allow with parent PIN")
-                } else null,
-                onAction = if (rule.childLockEnabled) {
-                    {
-                        beginParentAuthentication(
-                            activity,
-                            readRule(activity, true),
-                            "SCHEDULE",
-                            "schedule-warning:$processSessionId:${rule.version}:${rule.groupVersion}",
-                        )
-                    }
-                } else null,
-                exitLabel = hookText(activity, rule, "退出", "Exit"),
-                exitContentDescription = hookText(activity, rule, "立即退出应用", "Exit app now"),
-                onExit = { leaveTargetByUser(activity, "schedule_warning") },
+        val key = "${rule.version}:${rule.groupVersion}:${boundary.reason}:$identity"
+        if (key in shownLimitTips) return
+        dismissBanner(WarningBannerKind.USAGE_MILESTONE)
+        val banner = runCatching {
+            TopWarningBanner.attach(
+                activity, WarningBannerKind.LIMIT_TIP, boundary.text(isEnglish(activity, rule)), "", 1L, 1L,
+                themeMode = rule.themeMode, themeColor = rule.themeColor,
             )
-            recordUsageEvent(
-                activity = activity,
-                durationMillis = 0L,
-                launchIncrement = 0,
-                limitHitIncrement = 0,
-                incidentId = "reminder:schedule:$processSessionId:${dayToken()}",
-                reminderIncrement = 1,
-            )
+        }.getOrNull() ?: return
+        warningBanner = banner
+        awaitBannerVisibility(activity, banner, WarningBannerKind.LIMIT_TIP, "LIMIT_TIP_NOT_VISIBLE", onVisible = {
+            if (currentResumedActivity() !== activity || !activity.hasWindowFocus() || exitScheduled ||
+                blockingState != null || LocalDate.now() != day) {
+                dismissBanner(WarningBannerKind.LIMIT_TIP)
+                return@awaitBannerVisibility
+            }
+            if (shownLimitTips.size >= 128) shownLimitTips.remove(shownLimitTips.first())
+            shownLimitTips.add(key)
             vibrateExitWarning(activity, rule)
-            diagnostic(
-                activity,
-                event = "SCHEDULE_WARNING_SHOWN",
-                message = "顶部时段提醒已显示",
-            )
-            startScheduleWarningCountdown(activity, rule)
-        }.onFailure {
-            dismissScheduleWarning()
-            diagnostic(activity, level = "ERROR", event = "SCHEDULE_WARNING_FAILED", message = it.toString())
-        }
+            diagnostic(activity, event = "LIMIT_TIP_SHOWN",
+                message = "reason=${boundary.reason}; remainingMs=${boundary.remainingMillis}")
+            mainHandler.postDelayed({
+                if (warningBanner === banner) dismissBanner(WarningBannerKind.LIMIT_TIP)
+            }, policy.DISPLAY_MILLIS)
+        })
     }
+
+    private fun showScheduleWarning() = showLimitTip()
 
     private fun startScheduleWarningCountdown(activity: Activity, rule: HookRule) {
         val countdown = object : Runnable {
             override fun run() {
                 val banner = warningBanner
-                    ?.takeIf { it.kind == WarningBannerKind.SCHEDULE && it.isAttached }
+                    ?.takeIf {
+                        it.kind == WarningBannerKind.SCHEDULE &&
+                            (it.isVisibilityPending() || it.isActuallyVisible())
+                    }
                     ?: return
                 if (exitScheduled) return
                 val decision = evaluateSchedule(rule)
@@ -4596,7 +7707,10 @@ internal class RuntimeLimiter(
         val countdown = object : Runnable {
             override fun run() {
                 val banner = warningBanner
-                    ?.takeIf { it.kind == WarningBannerKind.TIME_LIMIT && it.isAttached }
+                    ?.takeIf {
+                        it.kind == WarningBannerKind.TIME_LIMIT &&
+                            (it.isVisibilityPending() || it.isActuallyVisible())
+                    }
                     ?: return
                 if (exitScheduled) return
                 val status = thresholdStatus(activity, rule)
@@ -4641,59 +7755,60 @@ internal class RuntimeLimiter(
         val requestGeneration = ++extensionActionGeneration
         val embeddedRequest = windowRestrictionPanel
         val embeddedIncident = blockingState?.token
+        // The re-check has to run before the slot is spent. Consuming first and refusing afterwards
+        // silently burned one daily extension whenever the schedule closed or the bucket rolled over
+        // while the provider was answering; a refusal here costs the user nothing.
+        val claimedDayToken = LocalDate.now().let { date -> date.year * 1000 + date.dayOfYear }
+        val preClaim = com.liuml.apptimelimiter.core.ExtensionClaimPolicy.claim(
+            extensionClaimInput(activity, rule, claimedDayToken),
+        )
+        if (preClaim is com.liuml.apptimelimiter.core.ExtensionClaimResult.Denied) {
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = "EXTENSION_CLAIM_RECHECK_DENIED",
+                message = "stage=pre; reason=${preClaim.reason.name}",
+            )
+            extensionActionInFlight = false
+            if (preClaim.reason == com.liuml.apptimelimiter.core.ExtensionDenialReason.ALREADY_GRANTED) {
+                // A running window already answers this tap: nothing was spent, so nothing may be
+                // un-done either. Re-arming the deadline here would re-open the exit path.
+                cancelPendingSessionPlanPrompt()
+                return ExtensionActionResult.REJECTED
+            }
+            restoreRejectedExtension(
+                activity,
+                rule,
+                requestGeneration,
+                ExtensionClaimResult(
+                    accepted = false,
+                    requiresAd = false,
+                    quotaExhausted = false,
+                    providerUnavailable = false,
+                    denialCode = preClaim.reason.name.lowercase(Locale.ROOT),
+                ),
+            )
+            return ExtensionActionResult.REJECTED
+        }
         // A click is an in-flight state transition. Invalidate the old deadline first so it
         // cannot win while the provider is atomically claiming the daily allowance.
         mainHandler.removeCallbacks(deadline)
         mainHandler.removeCallbacks(warningDeadline)
         warningCountdown?.let(mainHandler::removeCallbacks)
         warningCountdown = null
-        val claim = consumeExtensionQuota(activity, rule)
+        val claim = consumeExtensionQuota(activity, rule, getOrCreateExtensionRequestId(activity, rule, requestGeneration))
         if (!claim.accepted) {
             if (claim.providerUnavailable) {
-                requestInteractiveProviderAccessRecovery(activity) { recovered, detail ->
-                    try {
-                        if (
-                            requestGeneration != extensionActionGeneration ||
-                            exitScheduled ||
-                            activity.isFinishing ||
-                            activity.isDestroyed ||
-                            !resumedActivities.contains(activity)
-                        ) return@requestInteractiveProviderAccessRecovery
-                        if (recovered) {
-                            val retryRule = readRule(activity, reloadFallback = true)
-                            if (embeddedRequest != null && (windowRestrictionPanel !== embeddedRequest ||
-                                blockingState?.token != embeddedIncident || retryRule.version != rule.version ||
-                                retryRule.groupVersion != rule.groupVersion ||
-                                retryRule.protectionModeGeneration != rule.protectionModeGeneration ||
-                                !guardXposedUiMode(activity, retryRule, "window_extension_retry") ||
-                                !canExtendWindowRestriction(activity, retryRule))) return@requestInteractiveProviderAccessRecovery
-                            val retryClaim = consumeExtensionQuota(activity, retryRule)
-                            if (retryClaim.accepted) {
-                                applyGrantedExtension(activity, retryRule, requestGeneration)
-                                extensionsUsedThisProcess++
-                                return@requestInteractiveProviderAccessRecovery
-                            }
-                            restoreRejectedExtension(activity, retryRule, requestGeneration, retryClaim)
-                        } else {
-                            diagnostic(
-                                activity,
-                                level = "WARN",
-                                event = "EXTENSION_PROVIDER_RECOVERY_FAILED",
-                                message = "detail=${detail.take(80)}",
-                            )
-                            restoreRejectedExtension(activity, rule, requestGeneration, claim)
-                        }
-                    } finally {
-                        extensionActionInFlight = false
-                    }
-                }
+                scheduleExtensionProviderRetry(
+                    activity, rule, requestGeneration, embeddedRequest, embeddedIncident, claimedDayToken, attempt = 1,
+                )
                 Toast.makeText(
                     activity,
                     hookText(
                         activity,
                         rule,
-                        "正在恢复延时服务，请稍候",
-                        "Restoring extension service. Please wait.",
+                        "正在确认延时请求，请稍候",
+                        "Checking your extension request. Please wait.",
                     ),
                     Toast.LENGTH_SHORT,
                 ).show()
@@ -4702,28 +7817,246 @@ internal class RuntimeLimiter(
             restoreRejectedExtension(activity, rule, requestGeneration, claim)
             return ExtensionActionResult.REJECTED
         }
-        applyGrantedExtension(activity, rule, requestGeneration)
+        // The provider answers seconds after the tap. Re-check again for a world that changed during
+        // the round trip; this one cannot refund, so it is a defence on top of the pre-check.
+        val recheck = com.liuml.apptimelimiter.core.ExtensionClaimPolicy.claim(
+            extensionClaimInput(activity, rule, claimedDayToken),
+        )
+        if (recheck is com.liuml.apptimelimiter.core.ExtensionClaimResult.Denied) {
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = "EXTENSION_CLAIM_RECHECK_DENIED",
+                message = "stage=post; reason=${recheck.reason.name}",
+            )
+            if (recheck.reason != com.liuml.apptimelimiter.core.ExtensionDenialReason.ALREADY_GRANTED) {
+                restoreRejectedExtension(activity, rule, requestGeneration, claim)
+            }
+            return ExtensionActionResult.REJECTED
+        }
+        applyGrantedExtension(activity, rule, requestGeneration, claim)
         return ExtensionActionResult.GRANTED
+    }
+
+    /**
+     * A-03: every rejection arm must be reachable from the hook, so the input carries the state the
+     * user actually had when the tap happened (day bucket, running window, remaining allowance).
+     */
+    private fun extensionClaimInput(
+        activity: Activity,
+        rule: HookRule,
+        claimedDayToken: Int,
+    ): com.liuml.apptimelimiter.core.ExtensionClaimInput {
+        val today = LocalDate.now().let { date -> date.year * 1000 + date.dayOfYear }
+        val dailyRemaining = if (rule.groupEnabled && rule.groupDailyEnabled) {
+            (rule.groupDailyLimitMillis - authoritativeGroupTodayUsedMillis(rule)).coerceAtLeast(0L)
+        } else if (!rule.groupEnabled && rule.dailyEnabled) {
+            // Unknown usage is not "0 used": keep the allowance unknown (null) so the claim policy
+            // neither blocks the tap nor pretends a full day is left.
+            val mirror = mirrorUsage(activity, packageName, System.currentTimeMillis())
+            val hasMeasurement = rule.systemTodayUsedMillis >= 0L || mirror.state == "fresh"
+            if (!hasMeasurement) {
+                null
+            } else {
+                val base = maxOf(
+                    rule.systemTodayUsedMillis.coerceAtLeast(0L),
+                    mirror.usedMillis.takeIf { mirror.state == "fresh" }?.coerceAtLeast(0L) ?: 0L,
+                )
+                (rule.dailyLimitMillis - (base + activeSegmentMillisForToday())).coerceAtLeast(0L)
+            }
+        } else {
+            null
+        }
+        return com.liuml.apptimelimiter.core.ExtensionClaimInput(
+            extensionConfigured = rule.extensionEnabled && rule.extensionMillis > 0L,
+            dayToken = today,
+            claimedDayToken = claimedDayToken,
+            scheduleAllowed = evaluateSchedule(rule).allowed,
+            cooldownRemainingMillis = cooldownRemainingMillis(activity, rule).coerceAtLeast(0L),
+            extensionRequiresCooldown = if (rule.groupEnabled) rule.groupCooldownEnabled else rule.cooldownEnabled,
+            dailyLaunchBlocked = launchLimitBlocksExtension(rule),
+            dailyRemainingMillis = dailyRemaining,
+            requestedMillis = pendingExtensionChoice?.let { it.minutes * 60_000L } ?: rule.extensionMillis,
+            activeGrantMillis = if (SystemClock.elapsedRealtime() < extensionGraceUntilElapsedMillis) {
+                grantedExtensionMs
+            } else {
+                0L
+            },
+        )
+    }
+
+    /**
+     * Retry a short transient failure in place, then attempt one user-initiated foreground
+     * bootstrap. Its return resumes the same claim instead of spending a new extension slot.
+     */
+    private fun scheduleExtensionProviderRetry(
+        originalActivity: Activity,
+        rule: HookRule,
+        requestGeneration: Long,
+        embeddedRequest: com.liuml.apptimelimiter.ui.WindowRestrictionPanel?,
+        embeddedIncident: String?,
+        requestDayToken: Int,
+        attempt: Int,
+    ) {
+        mainHandler.postDelayed({
+            val activity = if (embeddedRequest == null) originalActivity else
+                windowRestrictionActivity.get() ?: originalActivity
+            if (requestGeneration != extensionActionGeneration || exitScheduled ||
+                activity.isFinishing || activity.isDestroyed || !resumedActivities.contains(activity)
+            ) {
+                diagnostic(
+                    activity,
+                    level = "INFO",
+                    event = "EXTENSION_RETRY_ABORTED",
+                    message = "attempt=$attempt; generationMoved=${requestGeneration != extensionActionGeneration}; " +
+                        "exitScheduled=$exitScheduled; resumed=${resumedActivities.contains(activity)}",
+                )
+                if (requestGeneration == extensionActionGeneration) extensionActionInFlight = false
+                if (requestGeneration == extensionActionGeneration) {
+                    pendingExtensionChoice = null
+                    extensionChoiceFlow?.submissionFinished(allowReselect = false)
+                }
+                return@postDelayed
+            }
+            val retryRule = readRule(activity, reloadFallback = true)
+            if ((embeddedRequest != null && blockingState?.token != embeddedIncident) ||
+                retryRule.rulesetGeneration != rule.rulesetGeneration ||
+                retryRule.version != rule.version || retryRule.groupId != rule.groupId ||
+                retryRule.groupVersion != rule.groupVersion ||
+                retryRule.protectionModeGeneration != rule.protectionModeGeneration ||
+                !guardXposedUiMode(activity, retryRule, "extension_retry")
+            ) {
+                diagnostic(
+                    activity,
+                    level = "INFO",
+                    event = "EXTENSION_RETRY_ABORTED",
+                    message = "attempt=$attempt; panelSame=${windowRestrictionPanel === embeddedRequest}; " +
+                        "tokenSame=${blockingState?.token == embeddedIncident}; " +
+                        "ruleSame=${retryRule.version == rule.version && retryRule.groupVersion == rule.groupVersion}",
+                )
+                extensionActionInFlight = false
+                pendingExtensionChoice = null
+                extensionChoiceFlow?.submissionFinished(allowReselect = false)
+                return@postDelayed
+            }
+            // The retry window (up to ~3 s of cold start) is exactly when the world can change, so
+            // the retry path must re-check before spending a slot just like the first click.
+            val retryDayToken = requestDayToken
+            val retryPreClaim = com.liuml.apptimelimiter.core.ExtensionClaimPolicy.claim(
+                extensionClaimInput(activity, retryRule, retryDayToken),
+            )
+            if (retryPreClaim is com.liuml.apptimelimiter.core.ExtensionClaimResult.Denied) {
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "EXTENSION_RETRY_ABORTED",
+                    message = "attempt=$attempt; recheck=${retryPreClaim.reason.name}",
+                )
+                extensionActionInFlight = false
+                restoreRejectedExtension(
+                    activity,
+                    retryRule,
+                    requestGeneration,
+                    ExtensionClaimResult(
+                        accepted = false,
+                        requiresAd = false,
+                        quotaExhausted = false,
+                        providerUnavailable = false,
+                        denialCode = retryPreClaim.reason.name.lowercase(Locale.ROOT),
+                    ),
+                )
+                return@postDelayed
+            }
+            val retryClaim = consumeExtensionQuota(
+                activity, retryRule, getOrCreateExtensionRequestId(activity, retryRule, requestGeneration),
+            )
+            when {
+                retryClaim.accepted -> {
+                    diagnostic(activity, event = "EXTENSION_RETRY_ACCEPTED", message = "attempt=$attempt")
+                    applyGrantedExtension(activity, retryRule, requestGeneration, retryClaim)
+                    extensionActionInFlight = false
+                }
+
+                retryClaim.providerUnavailable && attempt == 2 -> {
+                    // Repeating a hidden Provider lookup cannot restore an expired URI grant.
+                    // The existing bootstrap authenticates the Activity caller before granting access.
+                    requestInteractiveProviderAccessRecovery(activity) { recovered, detail ->
+                        if (requestGeneration != extensionActionGeneration) return@requestInteractiveProviderAccessRecovery
+                        diagnostic(
+                            activity,
+                            event = "EXTENSION_PROVIDER_RECOVERY_RESULT",
+                            message = "recovered=$recovered; detail=$detail",
+                        )
+                        if (recovered) {
+                            scheduleExtensionProviderRetry(
+                                activity, rule, requestGeneration, embeddedRequest, embeddedIncident,
+                                requestDayToken, attempt + 1,
+                            )
+                        } else {
+                            extensionActionInFlight = false
+                            if (!activity.isFinishing && !activity.isDestroyed) {
+                                restoreRejectedExtension(activity, retryRule, requestGeneration, retryClaim)
+                            }
+                        }
+                    }
+                }
+
+                retryClaim.providerUnavailable && attempt < EXTENSION_PROVIDER_RETRY_LIMIT -> {
+                    diagnostic(
+                        activity,
+                        level = "INFO",
+                        event = "EXTENSION_RETRY_PENDING",
+                        message = "attempt=$attempt; retryIn=${EXTENSION_PROVIDER_RETRY_DELAY_MILLIS}ms",
+                    )
+                    scheduleExtensionProviderRetry(
+                        activity, rule, requestGeneration, embeddedRequest, embeddedIncident, requestDayToken, attempt + 1,
+                    )
+                }
+
+                else -> {
+                    diagnostic(
+                        activity,
+                        level = "WARN",
+                        event = "EXTENSION_RETRY_EXHAUSTED",
+                        message = "attempt=$attempt; providerUnavailable=${retryClaim.providerUnavailable}; " +
+                            "quotaExhausted=${retryClaim.quotaExhausted}",
+                    )
+                    restoreRejectedExtension(activity, retryRule, requestGeneration, retryClaim)
+                    extensionActionInFlight = false
+                }
+            }
+        }, EXTENSION_PROVIDER_RETRY_DELAY_MILLIS)
     }
 
     private fun applyGrantedExtension(
         activity: Activity,
         rule: HookRule,
         requestGeneration: Long,
+        claim: ExtensionClaimResult,
     ) {
-        val granted = rule.extensionMillis.coerceAtLeast(RuleRepository.MIN_EXTENSION_SECONDS * 1000L)
-        grantedExtensionMs = UsageMath.addExtensionMillis(
-            grantedExtensionMs,
-            granted,
-            MAX_TOTAL_EXTENSION_MS,
-        )
+        // A stale generation or an exit already in flight means this grant must not widen anything:
+        // the previous code bumped the granted window and only then bailed out of the UI work.
+        if (requestGeneration != extensionActionGeneration || exitScheduled) return
+        val granted = claim.grantedMillis.takeIf { it > 0L }
+            ?: rule.extensionMillis.coerceAtLeast(RuleRepository.MIN_EXTENSION_SECONDS * 1000L)
+        recordAppliedExtension(activity, rule, granted, claim.deadlineElapsedMillis)
+        pendingExtensionChoice = null
         warningShownForExtensionMs = Long.MIN_VALUE
         diagnostic(
             activity,
             event = "EXTENSION_GRANTED",
             message = "本次追加=${granted / 1000}s，累计延时=${grantedExtensionMs / 1000}s",
         )
-        if (requestGeneration != extensionActionGeneration || exitScheduled) return
+        // Keep the current entry's admission. A resumed entry must still check any separate
+        // wait or launch quota before it can continue on the extension.
+        cancelPendingSessionPlanPrompt()
+        sessionPlanPromptHandled = foregroundAdmitted
+        sessionPlanPromptAttempts = 0
+        sessionPlanWaitingForUsage = false
+        // Drop any pre-open surface that was already mounted by a failed attempt, otherwise the
+        // stale page keeps covering the app even though the extension was granted.
+        unifiedGate?.let { gate -> if (gate.active) gate.cancel() }
+        unifiedGate = null
         val latestRule = readRule(activity, reloadFallback = true)
         dismissWarning(resetForCurrentLimit = false)
         if (windowRestrictionPanel != null) {
@@ -4741,11 +8074,15 @@ internal class RuntimeLimiter(
         requestGeneration: Long,
         claim: ExtensionClaimResult,
     ) {
+            if (requestGeneration == extensionActionGeneration) {
+                pendingExtensionChoice = null
+                extensionChoiceFlow?.submissionFinished(allowReselect = !claim.providerUnavailable && !claim.quotaExhausted)
+            }
             diagnostic(
                 activity,
                 level = "INFO",
                 event = "EXTENSION_REJECTED",
-                message = if (claim.quotaExhausted) "daily extension quota exhausted" else "extension unavailable",
+                message = "reason=${claim.denialCode ?: "unknown"}",
             )
             // Re-arm the current deadline so the failure path is deterministic and does not
             // leave a previously scheduled callback racing with the UI state.
@@ -4755,34 +8092,67 @@ internal class RuntimeLimiter(
                 showExitWarning()
                 scheduleDeadline(activity, latest)
             }
+            val feedback = if (claim.providerUnavailable) {
+                hookText(activity, rule,
+                    "无法连接时停。请打开时停，再返回重试延时。",
+                    "Could not connect to Time Stop. Open Time Stop, then return and try again.")
+            } else {
+                val copy = extensionDenialCopy(claim.denialCode, latest, claim.quotaExhausted)
+                hookText(activity, rule, copy.first, copy.second)
+            }
+            if (claim.providerUnavailable) windowRestrictionPanel?.showStatus(feedback)
             Toast.makeText(
                 activity,
-                hookText(
-                    activity,
-                    rule,
-                    if (claim.quotaExhausted) "今日延时次数已用完" else "延时暂不可用，请稍后重试",
-                    if (claim.quotaExhausted) "No extensions left today" else "Extension is temporarily unavailable. Try again.",
-                ),
-                Toast.LENGTH_SHORT,
+                feedback,
+                if (claim.providerUnavailable) Toast.LENGTH_LONG else Toast.LENGTH_SHORT,
             ).show()
     }
+
+    private fun extensionDenialCopy(code: String?, rule: HookRule, dailyExhausted: Boolean = false): Pair<String, String> =
+        when (code) {
+            "schedule_blocked" -> "当前为禁止时段，无法延时" to "A blocked period is active."
+            "cooldown_active", "cooldown_required" -> "冷却规则限制了本次延时" to "The cooldown rule prevented this extension."
+            "daily_launch_limit_reached" -> "已到每日启动上限，无法延时" to "The daily open limit has been reached."
+            "not_configured", "extension_not_configured" -> "此规则未开启延时" to "Extensions are disabled for this rule."
+            "day_changed", "invalid_day_token" -> "日期已变更，本次延时机会已失效" to "The date changed. This offer has expired."
+            "already_granted" -> "本轮已使用延时" to "An extension was already used this round."
+            "extension_limit_reached", "extension_opportunity_unavailable" -> when {
+                dailyExhausted || rule.extensionRemainingCount == 0 ->
+                    "今日延时次数已用完" to "No extensions left today."
+                rule.extensionRemainingCount > 0 && windowExtensionSessionRemaining(rule) == 0 ->
+                    "本轮延时次数已用完" to "No extensions left this round."
+                else -> "延时暂不可用" to "Extension is temporarily unavailable."
+            }
+            else -> "延时暂不可用" to "Extension is temporarily unavailable."
+        }
 
     private var pageExtensionSession = ""
     private var pageExtensionTotal = 0L
 
     private fun syncFreePageExtension(activity: Activity) {
+        if (BuildConfig.MODERN_XPOSED_ENABLED && existingRuleClient == null) return
         if (pageExtensionSession != processSessionId) {
             pageExtensionSession = processSessionId
             pageExtensionTotal = 0L
         }
-        val total = runCatching { activity.contentResolver.call(
-            RuleContract.CONTENT_URI, "get_free_extension", packageName,
+        val total = runCatching { automaticRuleCall(
+            activity, "get_free_extension",
             Bundle().apply { putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId) }
         ) }.getOrNull()?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) }
             ?.getLong("extension_total_millis", 0L)?.coerceIn(0L, MAX_TOTAL_EXTENSION_MS) ?: return
         val delta = (total - pageExtensionTotal).coerceAtLeast(0L)
         if (delta > 0L) {
+            extensionGrantedWhileBackgrounded = processBackgroundedAtElapsedMillis != NOT_RUNNING
             grantedExtensionMs = UsageMath.addExtensionMillis(grantedExtensionMs, delta, MAX_TOTAL_EXTENSION_MS)
+            startExtensionGrace(delta)
+            extensionsUsedThisProcess++
+            savePersonalCycle(activity, lastLoadedRule ?: return)
+            cancelPendingSessionPlanPrompt()
+            sessionPlanPromptHandled = foregroundAdmitted
+            sessionPlanPromptAttempts = 0
+            sessionPlanWaitingForUsage = false
+            unifiedGate?.let { gate -> if (gate.active) gate.cancel() }
+            unifiedGate = null
             pageExtensionTotal = total
             parentUnlockCountdownGeneration++
             warningCountdown?.let(mainHandler::removeCallbacks)
@@ -4794,7 +8164,112 @@ internal class RuntimeLimiter(
         }
     }
 
-    private fun consumeExtensionQuota(activity: Activity, rule: HookRule): ExtensionClaimResult {
+    private fun restoreRoundExtension(activity: Activity, rule: HookRule): Boolean {
+        if (BuildConfig.MODERN_XPOSED_ENABLED && !rule.groupEnabled) {
+            return extensionGraceUntilElapsedMillis > SystemClock.elapsedRealtime()
+        }
+        val round = extensionRound(rule)
+        if (round.isBlank() || extensionActionInFlight) return false
+        val result = runCatching {
+            activity.contentResolver.call(
+                RuleContract.CONTENT_URI, "get_free_extension", packageName, Bundle().apply {
+                    putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+                    putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
+                },
+            )
+        }.getOrNull()
+        val deadline = result?.getLong(RuleContract.KEY_EXTENSION_RECEIPT_DEADLINE) ?: return false
+        val millis = result.getLong(RuleContract.KEY_EXTENSION_RECEIPT_MILLIS)
+        if (deadline <= SystemClock.elapsedRealtime() || millis <= 0L) return false
+        if (deadline > extensionGraceUntilElapsedMillis) {
+            recordAppliedExtension(activity, rule, millis, deadline)
+            if (blockingState != null) removeBlockingOverlay(activity, "original_extension_restored")
+        }
+        return true
+    }
+
+    /** Stable per-tap claim id: a retry of the same tap reuses it so the provider can stay idempotent. */
+    private fun extensionRequestId(suffix: String): String = "ext:$processSessionId:$suffix".take(96)
+
+    private var pendingExtensionRequestId: String? = null
+    private var pendingExtensionCycleId: String? = null
+    private var pendingExtensionDay: String? = null
+
+    private fun getOrCreateExtensionRequestId(activity: Activity, rule: HookRule, generation: Long): String {
+        val cycle = personalCycleId()
+        val day = LocalDate.now().toString()
+        pendingExtensionRequestId?.takeIf { pendingExtensionCycleId == cycle && pendingExtensionDay == day }?.let { return it }
+        pendingExtensionCycleId = cycle
+        pendingExtensionDay = day
+        return extensionRequestId("gen-$generation").also {
+            pendingExtensionRequestId = it
+            savePersonalCycle(activity, rule)
+        }
+    }
+
+    private fun recordAppliedExtension(activity: Activity, rule: HookRule, granted: Long, deadlineElapsedMillis: Long) {
+        grantedExtensionMs = UsageMath.addExtensionMillis(grantedExtensionMs, granted, MAX_TOTAL_EXTENSION_MS)
+        if (deadlineElapsedMillis > 0L) {
+            extensionGraceUntilElapsedMillis = maxOf(extensionGraceUntilElapsedMillis, deadlineElapsedMillis)
+        } else {
+            startExtensionGrace(granted)
+        }
+        extensionsUsedThisProcess++
+        pendingExtensionRequestId = null
+        savePersonalCycle(activity, rule)
+    }
+
+    private fun recoverPersonalExtensionReceipt(activity: Activity, rule: HookRule) {
+        if (rule.groupEnabled || !rule.perLaunchEnabled || extensionActionInFlight ||
+            (BuildConfig.MODERN_XPOSED_ENABLED && existingRuleClient == null)) return
+        val day = pendingExtensionDay ?: return
+        val round = pendingExtensionCycleId ?: return
+        if (round != personalCycleId()) return
+        val request = pendingExtensionRequestId ?: return
+        if (BuildConfig.MODERN_XPOSED_ENABLED && ":local-" in request) {
+            if (recoveringLocalReceipt == request) return
+            recoveringLocalReceipt = request
+            localExtensionIo.execute {
+                val receipt = callConnected(RuleContract.METHOD_CLAIM_EXTENSION, Bundle().apply {
+                    putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_LOCAL)
+                    putString(RuleContract.KEY_DAY_TOKEN, day)
+                    putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
+                    putString(RuleContract.KEY_EXTENSION_REQUEST_ID, request)
+                    putBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY, true)
+                })
+                mainHandler.post {
+                    if (recoveringLocalReceipt == request) recoveringLocalReceipt = null
+                    if (pendingExtensionRequestId != request || personalCycleId() != round ||
+                        receipt?.getBoolean(RuleContract.KEY_EXTENSION_ALLOWED) != true
+                    ) return@post
+                    val duration = receipt.getLong(RuleContract.KEY_EXTENSION_RECEIPT_MILLIS)
+                    val deadline = receipt.getLong(RuleContract.KEY_EXTENSION_RECEIPT_DEADLINE)
+                    if (duration > 0L && deadline > 0L) {
+                        recordAppliedExtension(activity, rule, duration, deadline)
+                        val host = activeActivity.get()
+                        if (host != null && resumedActivities.contains(host)) processResumedActivity(host, true, host, false)
+                    }
+                }
+            }
+            return
+        }
+        if (day != LocalDate.now().toString()) return
+        val receipt = consumeExtensionQuota(activity, rule, request, receiptOnly = true)
+        if (receipt.accepted && receipt.grantedMillis > 0L && receipt.deadlineElapsedMillis > 0L) {
+            recordAppliedExtension(activity, rule, receipt.grantedMillis, receipt.deadlineElapsedMillis)
+            diagnostic(activity, event = "EXTENSION_RECEIPT_RECOVERED", message = "request=$request")
+        }
+    }
+
+    private var recoveringLocalReceipt: String? = null
+
+    private fun consumeExtensionQuota(
+        activity: Activity,
+        rule: HookRule,
+        requestId: String = "",
+        receiptOnly: Boolean = false,
+    ): ExtensionClaimResult {
+        val startedAt = SystemClock.elapsedRealtime()
         val quota = runCatching {
             activity.contentResolver.call(
                 RuleContract.CONTENT_URI,
@@ -4802,19 +8277,39 @@ internal class RuntimeLimiter(
                 packageName,
                 Bundle().apply {
                     putString(RuleContract.KEY_DAY_TOKEN, LocalDate.now().toString())
-                    putString(RuleContract.KEY_EXTENSION_SESSION_ID, processSessionId)
+                    putString(RuleContract.KEY_EXTENSION_SESSION_ID, extensionRound(rule).ifBlank { personalCycleId() })
+                    putString("extension_request_id", requestId)
+                    putBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY, receiptOnly)
+                    putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
+                    putString(RuleContract.KEY_PROCESS_SESSION_ID, processSessionId)
+                    putString(RuleContract.KEY_INCIDENT_ID, quotaIncidentId(rule, thresholdStatus(activity, rule)).orEmpty())
+                    pendingExtensionChoice?.takeIf { !receiptOnly }?.let { confirmation ->
+                        putString(RuleContract.KEY_DAY_TOKEN, confirmation.day)
+                        putString(RuleContract.KEY_EXTENSION_SESSION_ID, confirmation.session)
+                        putInt(RuleContract.KEY_EXTENSION_MINUTES, confirmation.minutes)
+                        putLong(RuleContract.KEY_EXTENSION_CONFIRMED_ELAPSED, confirmation.elapsed)
+                    }
                 },
             )
         }.getOrNull()
+        val elapsedMs = SystemClock.elapsedRealtime() - startedAt
         val accepted = quota?.getBoolean(RuleContract.KEY_OK, false) == true &&
             quota.getBoolean(RuleContract.KEY_EXTENSION_ALLOWED, false)
         val providerMessage = quota?.getString(RuleContract.KEY_MESSAGE).orEmpty()
         val remainingCount = quota?.getInt(RuleContract.KEY_EXTENSION_REMAINING_COUNT, -1) ?: -1
         val requiresAd = quota?.getBoolean(RuleContract.KEY_EXTENSION_REQUIRES_AD, false) == true
+        val unavailable = quota == null || providerMessage.isEmpty() &&
+            !quota.getBoolean(RuleContract.KEY_OK, false)
+        if (!unavailable && !accepted && requestId == pendingExtensionRequestId) {
+            pendingExtensionRequestId = null
+            savePersonalCycle(activity, rule)
+        }
         diagnostic(
             activity,
             event = "EXTENSION_QUOTA_RESULT",
-                message = "ok=${quota?.getBoolean(RuleContract.KEY_OK, false) == true}, allowed=$accepted, remaining=$remainingCount${providerMessage.takeIf(String::isNotBlank)?.let { ", reason=${it.take(80)}" }.orEmpty()}",
+                message = "ok=${quota?.getBoolean(RuleContract.KEY_OK, false) == true}, allowed=$accepted, " +
+                    "remaining=$remainingCount, elapsedMs=$elapsedMs, unavailable=$unavailable, request=$requestId" +
+                    providerMessage.takeIf(String::isNotBlank)?.let { ", reason=${it.take(80)}" }.orEmpty(),
         )
         if (!accepted) {
             diagnostic(
@@ -4827,8 +8322,11 @@ internal class RuntimeLimiter(
         return ExtensionClaimResult(
             accepted = accepted,
             requiresAd = requiresAd,
-            quotaExhausted = !accepted && remainingCount == 0,
-            providerUnavailable = quota == null || !quota.getBoolean(RuleContract.KEY_OK, false),
+            quotaExhausted = !accepted && providerMessage == "extension_limit_reached" && remainingCount == 0,
+            providerUnavailable = unavailable,
+            denialCode = providerMessage.takeIf { it.isNotBlank() },
+            grantedMillis = quota?.getLong(RuleContract.KEY_EXTENSION_RECEIPT_MILLIS) ?: 0L,
+            deadlineElapsedMillis = quota?.getLong(RuleContract.KEY_EXTENSION_RECEIPT_DEADLINE) ?: 0L,
         )
     }
 
@@ -4836,6 +8334,7 @@ internal class RuntimeLimiter(
         ((durationMillis.coerceAtLeast(0L) + 59_999L) / 60_000L).coerceAtLeast(1L)
 
     private fun dismissWarning(resetForCurrentLimit: Boolean) {
+        dismissBanner(WarningBannerKind.LIMIT_TIP)
         dismissBanner(WarningBannerKind.TIME_LIMIT)
         if (resetForCurrentLimit) warningShownForExtensionMs = Long.MIN_VALUE
     }
@@ -4860,10 +8359,9 @@ internal class RuntimeLimiter(
 
     private fun performExitWarningVibration(context: Context) {
         val providerResult = runCatching {
-            context.contentResolver.call(
-                RuleContract.CONTENT_URI,
+            automaticRuleCall(
+                context,
                 RuleContract.METHOD_VIBRATE_WARNING,
-                packageName,
                 null,
             )
         }.getOrNull()
@@ -4915,25 +8413,97 @@ internal class RuntimeLimiter(
     private fun dismissBanner(kind: WarningBannerKind) {
         val banner = warningBanner ?: return
         if (banner.kind != kind) return
+        if (openUsageBanner === banner) {
+            openUsageBanner = null
+            openUsageTip = null
+        }
+        val wasVisibilityPending = banner.isVisibilityPending()
+        val finalSnapshot = runCatching { banner.visibilitySnapshot().describe() }
+            .getOrDefault("snapshot_unavailable")
+        val hostActivity = banner.hostActivityOrNull()
         warningCountdown?.let(mainHandler::removeCallbacks)
         warningCountdown = null
         if (kind == WarningBannerKind.USAGE_MILESTONE) {
+            usageMilestoneCancel?.invoke()
+            usageMilestoneCancel = null
             usageMilestoneDismiss?.let(mainHandler::removeCallbacks)
             usageMilestoneDismiss = null
         }
         runCatching { banner.remove() }
         warningBanner = null
+        if (kind == WarningBannerKind.TIME_LIMIT) onWarningRuleReady = null
+        if (wasVisibilityPending) {
+            (hostActivity ?: activeActivity.get() ?: lastPausedActivity.get())?.let { activity ->
+                diagnostic(
+                    activity,
+                    level = "WARN",
+                    event = "BANNER_REMOVED_DURING_VISIBILITY_WAIT",
+                    message = "kind=$kind；activity=${activity.javaClass.name}；snapshot=$finalSnapshot",
+                )
+            }
+        }
     }
 
     private fun isBannerShowing(kind: WarningBannerKind): Boolean {
         val banner = warningBanner ?: return false
-        if (!banner.isAttached) {
-            warningCountdown?.let(mainHandler::removeCallbacks)
-            warningCountdown = null
-            warningBanner = null
+        if (!banner.isVisibilityPending() && !banner.isActuallyVisible()) {
+            dismissBanner(banner.kind)
             return false
         }
         return banner.kind == kind
+    }
+
+    private fun awaitBannerVisibility(
+        activity: Activity,
+        banner: TopWarningBanner,
+        kind: WarningBannerKind,
+        notVisibleEvent: String,
+        onVisible: () -> Unit,
+        onNotVisible: () -> Unit = {},
+    ) {
+        var firstSnapshot: BannerVisibilitySnapshot? = null
+        var lastSnapshot: BannerVisibilitySnapshot? = null
+        fun activityState(): String = buildString {
+            append("activity=${activity.javaClass.name}")
+            append(",active=${activeActivity.get() === activity}")
+            append(",resumed=${resumedActivities.contains(activity)}")
+            append(",finishing=${activity.isFinishing}")
+            append(",destroyed=${activity.isDestroyed}")
+            append(",hasFocus=${activity.hasWindowFocus()}")
+            append(",windowActive=${activity.window?.isActive}")
+        }
+        fun notVisible() {
+            if (warningBanner !== banner) return
+            dismissBanner(kind)
+            diagnostic(
+                activity,
+                level = "WARN",
+                event = notVisibleEvent,
+                message = "reason=banner_visibility_timeout；timeoutMs=$BANNER_VISIBILITY_TIMEOUT_MS；" +
+                    "${activityState()}；first=${firstSnapshot?.describe() ?: "none"}；" +
+                    "last=${lastSnapshot?.describe() ?: "none"}",
+            )
+            onNotVisible()
+        }
+        val scheduled = banner.awaitVisible(
+            timeoutMillis = BANNER_VISIBILITY_TIMEOUT_MS,
+            onSample = { snapshot ->
+                if (firstSnapshot == null) {
+                    firstSnapshot = snapshot
+                    diagnostic(
+                        activity,
+                        level = "DEBUG",
+                        event = "BANNER_VISIBILITY_FIRST_SAMPLE",
+                        message = "${activityState()}；snapshot=${snapshot.describe()}",
+                    )
+                }
+                lastSnapshot = snapshot
+            },
+        ) { visible ->
+            if (warningBanner !== banner) return@awaitVisible
+            if (visible) onVisible() else notVisible()
+        }
+        if (!scheduled && warningBanner === banner) notVisible()
     }
 
     /**
@@ -4941,8 +8511,8 @@ internal class RuntimeLimiter(
      * schedule allows it. Skip intermediate boundaries that do not change the combined result so
      * "next available" remains stable when two blocked windows overlap.
      */
-    private fun evaluateSchedule(rule: HookRule): ScheduleDecision {
-        val constraints = buildList {
+    private fun scheduleConstraints(rule: HookRule): List<ScheduleConstraint> =
+        buildList {
             if (rule.scheduleEnabled && rule.scheduleWindows.any(ScheduleWindow::isValid)) {
                 add(ScheduleConstraint(rule.scheduleMode, rule.scheduleWindows))
             }
@@ -4953,8 +8523,8 @@ internal class RuntimeLimiter(
                 add(ScheduleConstraint(rule.groupScheduleMode, rule.groupScheduleWindows))
             }
         }
-        return ScheduleEvaluator.evaluateAll(constraints, ZonedDateTime.now())
-    }
+    private fun evaluateSchedule(rule: HookRule): ScheduleDecision =
+        ScheduleEvaluator.evaluateAll(scheduleConstraints(rule), ZonedDateTime.now())
 
     private fun HookRule.hasTimedQuota(): Boolean =
         GroupRulePolicy.hasTimedQuota(
@@ -4987,8 +8557,17 @@ internal class RuntimeLimiter(
         },
     )
 
-    private fun effectiveLimitMillis(baseLimitMillis: Long): Long =
-        (baseLimitMillis + grantedExtensionMs).coerceAtMost(Long.MAX_VALUE / 2L)
+    private fun resetGrantedExtension() {
+        grantedExtensionMs = 0L
+        extensionGraceUntilElapsedMillis = 0L
+    }
+
+    /** Keeps every grant's remaining minutes, even the ones stacked while a window is running. */
+    private fun startExtensionGrace(grantedMillis: Long) {
+        if (grantedMillis <= 0L) return
+        val until = SystemClock.elapsedRealtime() + grantedMillis
+        if (until > extensionGraceUntilElapsedMillis) extensionGraceUntilElapsedMillis = until
+    }
 
     private fun exitWarningMessage(
         context: Context,
@@ -4997,15 +8576,11 @@ internal class RuntimeLimiter(
         extensionMillis: Long,
     ): String {
         val seconds = ((remainingMs + 999L) / 1000L).coerceAtLeast(0L)
-        val message = hookText(
-            context,
-            rule,
-            "$seconds 秒后退出 · 可立即退出，或延长 ${formatDuration(context, rule, extensionMillis)}",
-            "Exit in $seconds sec · exit now or extend ${formatDuration(context, rule, extensionMillis)}",
-        )
-        return if (rule.extensionRemainingCount == 0) {
-            hookText(context, rule, "$message · 今日延时次数已用完", "$message · No extensions left today")
-        } else message
+        return if (rule.limitEnforcementMode.usesBreakPage()) {
+            hookText(context, rule, "$seconds 秒后暂停使用", "Usage pauses in $seconds sec")
+        } else if (rule.rootEnhancementEnabled) {
+            hookText(context, rule, "$seconds 秒后限制使用", "Usage is restricted in $seconds sec")
+        } else hookText(context, rule, "$seconds 秒后退出", "Exit in $seconds sec")
     }
 
     private fun formatDuration(context: Context, rule: HookRule, durationMs: Long): String {
@@ -5040,9 +8615,25 @@ internal class RuntimeLimiter(
         val statePrefs = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
         val today = dayToken()
         val savedDay = statePrefs.getInt(KEY_DAY, -1)
-        if (DailyUsageStatePolicy.shouldReset(savedDay, today)) {
-            writeDailyState(context, rule, 0L)
-            return 0L
+        when (DailyUsageStatePolicy.dayChange(savedDay, today)) {
+            DailyUsageStatePolicy.DayChange.Reset -> {
+                writeDailyState(context, rule, 0L)
+                return 0L
+            }
+            // A clock or time-zone rollback must not hand out a second full allowance for the
+            // same day. Keep the bucket and report the anomaly instead of resetting quietly.
+            DailyUsageStatePolicy.DayChange.Rollback -> {
+                if (clockRollbackReportedDay != savedDay) {
+                    clockRollbackReportedDay = savedDay
+                    diagnostic(
+                        context,
+                        level = "WARN",
+                        event = "CLOCK_ROLLBACK_DETECTED",
+                        message = "saved=$savedDay current=$today",
+                    )
+                }
+            }
+            DailyUsageStatePolicy.DayChange.Keep -> Unit
         }
         return statePrefs.getLong(KEY_USED_MS, 0L).coerceAtLeast(0L)
     }
@@ -5071,6 +8662,53 @@ internal class RuntimeLimiter(
         }
     }
 
+    /**
+     * What the world-readable mirror says about today's usage.
+     *
+     * The provider writes these keys after it persists a statistics record, so a hooked process can
+     * size "remaining" even when the provider is temporarily unreachable. The figures are the
+     * module's own measurement (the `max(system, module)` bound exists only inside the provider),
+     * and they are trusted only while fresh — see [MirrorUsagePolicy.isFresh].
+     */
+    private data class MirrorUsage(
+        val state: String,
+        val usedMillis: Long,
+        val day: String,
+        val measuredAtMillis: Long,
+        val ageMillis: Long,
+    )
+
+    private var mirrorUsageCacheKey: String = ""
+    private var mirrorUsageCacheValue: MirrorUsage = MirrorUsage("unknown", -1L, "", 0L, -1L)
+
+    private fun mirrorUsage(context: Context, packageName: String, nowWallMillis: Long): MirrorUsage {
+        val cacheKey = "$packageName|${nowWallMillis / 2_000L}"
+        if (cacheKey == mirrorUsageCacheKey) return mirrorUsageCacheValue
+        val value = runCatching {
+            val prefs = XSharedPreferences(MODULE_PACKAGE_NAME, RuleRepository.PREFS_NAME)
+            val prefix = MirrorUsagePolicy.packagePrefix(packageName)
+            val used = prefs.getLong(prefix + MirrorUsagePolicy.SUFFIX_TODAY_USED_MS, -1L)
+            val day = prefs.getString(prefix + MirrorUsagePolicy.SUFFIX_DAY, null).orEmpty()
+            val measuredAt = prefs.getLong(prefix + MirrorUsagePolicy.SUFFIX_MEASURED_AT_MS, 0L)
+            MirrorUsage(
+                state = MirrorUsagePolicy.stateOf(
+                    measuredDay = day,
+                    measuredAtMillis = measuredAt,
+                    usedMillis = used,
+                    today = LocalDate.now().toString(),
+                    nowWallMillis = nowWallMillis,
+                ),
+                usedMillis = used,
+                day = day,
+                measuredAtMillis = measuredAt,
+                ageMillis = if (measuredAt > 0L) (nowWallMillis - measuredAt).coerceAtLeast(0L) else -1L,
+            )
+        }.getOrDefault(MirrorUsage("unknown", -1L, "", 0L, -1L))
+        mirrorUsageCacheKey = cacheKey
+        mirrorUsageCacheValue = value
+        return value
+    }
+
     private fun authoritativeDailyTotalMillis(
         context: Context,
         rule: HookRule,
@@ -5088,16 +8726,28 @@ internal class RuntimeLimiter(
         } else {
             0L
         }
-        return UsageMath.authoritativeDailyUsedMillis(
-            UsageMath.saturatedAddMillis(
-                localDailyUsedMillis(context, rule),
-                activeTodayMillis,
-            ),
-            UsageMath.projectedSystemUsageMillis(
-                rule.systemTodayUsedMillis,
-                activeAfterSystemMeasurement,
-            ),
+        val localAndActive = UsageMath.saturatedAddMillis(
+            localDailyUsedMillis(context, rule),
+            activeTodayMillis,
         )
+        val projected = UsageMath.projectedSystemUsageMillis(
+            rule.systemTodayUsedMillis,
+            activeAfterSystemMeasurement,
+        )
+        val measured = if (projected >= 0L) {
+            UsageMath.authoritativeDailyUsedMillis(localAndActive, projected)
+        } else {
+            localAndActive
+        }
+        // A fresh mirror figure covers usage this process never saw (other processes and earlier
+        // launches). Without it a just-started process reports "0 used" for an app the user has
+        // been running all day — the optimistic zero this batch removes.
+        val mirror = mirrorUsage(context, packageName, System.currentTimeMillis())
+        return if (mirror.state == "fresh" && mirror.usedMillis >= 0L) {
+            maxOf(measured, mirror.usedMillis)
+        } else {
+            measured
+        }
     }
 
     private fun activeSegmentMillisForToday(): Long {
@@ -5118,13 +8768,21 @@ internal class RuntimeLimiter(
         val currentGroupIdentity = rule.groupIdentity()
         if (loadedGroupIdentity != currentGroupIdentity) {
             loadedGroupIdentity = currentGroupIdentity
-            grantedExtensionMs = 0L
+            resetGrantedExtension()
             warningShownForExtensionMs = Long.MIN_VALUE
             warningVibratedForExtensionMs = Long.MIN_VALUE
             updateGroupSegmentBaseline(rule)
         }
         val activeMs = activeSegmentMillis()
         val thresholds = buildList {
+            if (!rule.groupEnabled && dailyLaunchBlocked(rule)) {
+                add(ThresholdRemaining(
+                    label = hookText(context, rule, "今日启动次数", "Daily opens"),
+                    kind = QuotaKind.APP_DAILY_LAUNCH,
+                    isGroup = false,
+                    remainingMillis = 0L,
+                ))
+            }
             if (!rule.groupEnabled && rule.dailyEnabled) {
                 add(
                     ThresholdRemaining(
@@ -5132,7 +8790,8 @@ internal class RuntimeLimiter(
                         kind = QuotaKind.APP_DAILY,
                         isGroup = false,
                         remainingMillis = quotaRemainingMillis(
-                            effectiveLimitMillis(rule.dailyLimitMillis),
+                            // Daily quota must stay a hard ceiling; extensions apply to this launch only.
+                            rule.dailyLimitMillis,
                             authoritativeDailyTotalMillis(
                                 context,
                                 rule,
@@ -5149,11 +8808,7 @@ internal class RuntimeLimiter(
                         label = hookText(context, rule, "单次打开", "Per launch"),
                         kind = QuotaKind.APP_PER_LAUNCH,
                         isGroup = false,
-                        remainingMillis = quotaRemainingMillis(
-                            effectiveLimitMillis(rule.perLaunchLimitMillis),
-                            perLaunchCommittedMs,
-                            activeMs,
-                        ),
+                        remainingMillis = perLaunchRemainingMillis(rule.perLaunchLimitMillis, perLaunchCommittedMs, activeMs),
                     ),
                 )
             }
@@ -5169,7 +8824,8 @@ internal class RuntimeLimiter(
                         kind = QuotaKind.GROUP_DAILY,
                         isGroup = true,
                         remainingMillis = quotaRemainingMillis(
-                            effectiveLimitMillis(rule.groupDailyLimitMillis),
+                            // Same rule for the shared daily allowance: no extension top-up.
+                            rule.groupDailyLimitMillis,
                             authoritativeGroupTodayUsedMillis(rule),
                             0L,
                         ),
@@ -5187,8 +8843,8 @@ internal class RuntimeLimiter(
                         ),
                         kind = QuotaKind.GROUP_PER_LAUNCH,
                         isGroup = true,
-                        remainingMillis = quotaRemainingMillis(
-                            effectiveLimitMillis(rule.groupPerLaunchLimitMillis),
+                        remainingMillis = perLaunchRemainingMillis(
+                            rule.groupPerLaunchLimitMillis,
                             sharedGroupSessionUsedMs.takeIf {
                                 sharedGroupSessionId.isNotBlank()
                             } ?: perLaunchCommittedMs,
@@ -5200,14 +8856,23 @@ internal class RuntimeLimiter(
         }
         if (thresholds.isEmpty()) {
             val disabled = hookText(context, rule, "未启用", "Disabled")
+            val launchSnapshot = RuleDecisionSnapshot(
+                dailyLaunchLimitReached = rule.dailyLaunchLimitEnabled && dailyLaunchBlocked(rule),
+                dailyLaunchUsed = rule.dailyLaunchUsed.takeIf { rule.dailyLaunchLimitEnabled },
+                dailyLaunchLimit = rule.dailyLaunchLimit.takeIf { rule.dailyLaunchLimitEnabled },
+            )
+            val launchReached = launchSnapshot.dailyLaunchLimitReached
             return ThresholdStatus(
-                remainingMillis = Long.MAX_VALUE / 2L,
-                reached = false,
-                reachedLabels = disabled,
-                nextThresholdLabel = disabled,
+                remainingMillis = if (launchReached) 0L else Long.MAX_VALUE / 2L,
+                reached = launchReached,
+                reachedLabels = if (launchReached) hookText(context, rule,
+                    "今日启动次数已达到上限", "Daily open limit reached") else disabled,
+                nextThresholdLabel = if (launchReached) hookText(context, rule,
+                    "启动次数", "Daily opens") else disabled,
                 groupOnlyReached = false,
-                reachedKinds = emptySet(),
-                hasThreshold = false,
+                reachedKinds = launchSnapshot.reachedKinds,
+                hasThreshold = launchReached,
+                snapshot = launchSnapshot,
             )
         }
         val remainingByKind = thresholds.associate { it.kind to it.remainingMillis }
@@ -5217,9 +8882,12 @@ internal class RuntimeLimiter(
             groupDailyRemainingMillis = remainingByKind[QuotaKind.GROUP_DAILY],
             groupPerLaunchRemainingMillis = remainingByKind[QuotaKind.GROUP_PER_LAUNCH],
             grouped = rule.groupEnabled,
+            dailyLaunchLimitReached = dailyLaunchBlocked(rule),
+            dailyLaunchUsed = rule.dailyLaunchUsed.takeIf { rule.dailyLaunchLimitEnabled },
+            dailyLaunchLimit = rule.dailyLaunchLimit.takeIf { rule.dailyLaunchLimitEnabled },
         )
-        val earliestRemaining = snapshot.quotaRemainingMillis ?: Long.MAX_VALUE / 2L
-        val earliest = thresholds.first { it.remainingMillis == earliestRemaining }
+        val earliest = thresholds.minBy { it.remainingMillis }
+        val earliestRemaining = earliest.remainingMillis
         val reached = thresholds.filter { it.kind in snapshot.reachedKinds }
         val reachedLabels = reached.joinToString("、") { it.label }
         return ThresholdStatus(
@@ -5241,6 +8909,14 @@ internal class RuntimeLimiter(
     ): Long = QuotaBoundaryPolicy.normalizeRemainingMillis(
         UsageMath.remainingMillis(limitMillis, committedMillis, activeMillis),
     )
+
+    private fun perLaunchRemainingMillis(limitMillis: Long, committedMillis: Long, activeMillis: Long): Long {
+        val now = SystemClock.elapsedRealtime()
+        val deadline = extensionGraceUntilElapsedMillis
+        if (deadline <= 0L) return quotaRemainingMillis(limitMillis, committedMillis, activeMillis)
+        val originalRemaining = quotaRemainingMillis(limitMillis, committedMillis, activeMillis)
+        return maxOf(originalRemaining, (deadline - now).coerceAtLeast(0L))
+    }
 
     private fun authoritativeGroupTodayUsedMillis(rule: HookRule): Long {
         if (!rule.groupDailyEnabled) return 0L
@@ -5292,9 +8968,16 @@ internal class RuntimeLimiter(
     }.joinToString("，")
 
     private fun writeDailyState(context: Context, rule: HookRule, usedMillis: Long) {
-        context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+        val statePrefs = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+        // After a clock rollback the stored day is the only one that may survive: writing the raw
+        // current token would move the bucket backwards and skip the next real reset.
+        val savedDay = DailyUsageStatePolicy.savedDayTokenAfter(
+            statePrefs.getInt(KEY_DAY, -1),
+            dayToken(),
+        )
+        statePrefs
             .edit()
-            .putInt(KEY_DAY, dayToken())
+            .putInt(KEY_DAY, savedDay)
             .putLong(KEY_VERSION, rule.version)
             .putLong(KEY_USED_MS, usedMillis.coerceAtLeast(0L))
             .commit()
@@ -5419,6 +9102,10 @@ internal class RuntimeLimiter(
             extensionBootstrapPoll = null
             if (recovered) providerFailureLogged = false
             callback(recovered, detail)
+            if (activityHandoffPending && resumedActivities.isEmpty) {
+                mainHandler.removeCallbacks(activityHandoffFinalize)
+                mainHandler.post(activityHandoffFinalize)
+            }
         }
         val poll = object : Runnable {
             override fun run() {
@@ -5475,7 +9162,28 @@ internal class RuntimeLimiter(
         val connection = object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
                 if (!isCurrentProviderAccessRecovery(this)) return
-                val result = runCatching {
+                logger.log("AppTimeLimiter: RULE_PROVIDER_ACCESS_BRIDGE package=$packageName process=$processName stage=connected")
+                val connection = this
+                providerBootstrapIo.execute {
+                    val result = requestBridgeGrant(service)
+                    mainHandler.post {
+                        if (!isCurrentProviderAccessRecovery(connection)) return@post
+                        val error = result.exceptionOrNull()
+                        if (error != null) {
+                            val detail = error.message.orEmpty().ifBlank { error.javaClass.simpleName }
+                            finishProviderAccessRecovery(appContext, false, "ensure:${detail.take(120)}", connection)
+                        } else {
+                            providerFailureLogged = false
+                            val detail = result.getOrThrow()
+                            logger.log("AppTimeLimiter: RULE_PROVIDER_ACCESS_RECOVERED package=$packageName process=$processName $detail")
+                            finishProviderAccessRecovery(appContext, true, detail, connection)
+                        }
+                    }
+                }
+            }
+
+            private fun requestBridgeGrant(service: IBinder?): Result<String> =
+                runCatching {
                     checkNotNull(service) { "missing_bridge_binder" }
                     val request = Parcel.obtain()
                     val reply = Parcel.obtain()
@@ -5494,41 +9202,18 @@ internal class RuntimeLimiter(
                         val granted = reply.readInt() != 0
                         val detail = reply.readString().orEmpty()
                         check(granted) { detail.ifBlank { "bridge_grant_failed" } }
-                        val verification = appContext.contentResolver.call(
-                            RuleContract.CONTENT_URI,
-                            RuleContract.METHOD_GET_RULE,
-                            packageName,
-                            null,
-                        )
-                        check(verification?.getBoolean(RuleContract.KEY_OK, false) == true) {
-                            verification?.getString(RuleContract.KEY_MESSAGE).orEmpty()
-                                .ifBlank { "provider_verification_failed" }
-                        }
+                        // Notify the actual caller now. Reading the Provider here can stall the
+                        // bridge on the same cold authority that the gate is trying to reach.
                         detail.ifBlank { "temporary_grant_restored" }
                     } finally {
                         request.recycle()
                         reply.recycle()
                     }
                 }
-                if (result.isFailure) {
-                    val error = result.exceptionOrNull()
-                    val detail = error?.message.orEmpty()
-                        .ifBlank { error?.javaClass?.simpleName ?: "ensure_failed" }
-                    logger.log(
-                        "AppTimeLimiter: RULE_PROVIDER_ACCESS_RECOVERY_FAILED package=$packageName process=$processName stage=ensure detail=${detail.take(120)}",
-                    )
-                    finishProviderAccessRecovery(appContext, false, detail, this)
-                    return
-                }
-                providerFailureLogged = false
-                val detail = result.getOrThrow()
-                logger.log(
-                    "AppTimeLimiter: RULE_PROVIDER_ACCESS_RECOVERED package=$packageName process=$processName $detail",
-                )
-                finishProviderAccessRecovery(appContext, true, detail, this)
-            }
 
-            override fun onServiceDisconnected(name: ComponentName?) = Unit
+            override fun onServiceDisconnected(name: ComponentName?) {
+                finishProviderAccessRecovery(appContext, false, "service_disconnected", this)
+            }
 
             override fun onBindingDied(name: ComponentName?) {
                 finishProviderAccessRecovery(appContext, false, "binding_died", this)
@@ -5558,6 +9243,7 @@ internal class RuntimeLimiter(
             finishProviderAccessRecovery(appContext, false, "bind_rejected")
             return
         }
+        logger.log("AppTimeLimiter: RULE_PROVIDER_ACCESS_BRIDGE package=$packageName process=$processName stage=bind_accepted")
         val timeout = Runnable {
             finishProviderAccessRecovery(appContext, false, "timeout", connection)
         }
@@ -5575,6 +9261,9 @@ internal class RuntimeLimiter(
             expectedConnection != null &&
             providerBridgeConnection !== expectedConnection
         ) return
+        if (!recovered && providerBootstrapInFlight) {
+            logger.log("AppTimeLimiter: RULE_PROVIDER_ACCESS_RECOVERY_FAILED package=$packageName process=$processName detail=$detail")
+        }
         providerBootstrapTimeout?.let(mainHandler::removeCallbacks)
         providerBootstrapTimeout = null
         providerBridgeConnection?.let { connection ->
@@ -5590,9 +9279,68 @@ internal class RuntimeLimiter(
     private fun isCurrentProviderAccessRecovery(connection: ServiceConnection): Boolean =
         providerBootstrapInFlight && providerBridgeConnection === connection
 
-    private fun readRule(context: Context, reloadFallback: Boolean): HookRule {
+    private fun ensureTimeEnvironmentReceiver(context: Context) {
+        if (timeEnvironmentReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            addAction(Intent.ACTION_DATE_CHANGED)
+        }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(
+                    timeEnvironmentReceiver,
+                    filter,
+                    Context.RECEIVER_NOT_EXPORTED,
+                )
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(timeEnvironmentReceiver, filter)
+            }
+        }.onSuccess {
+            timeEnvironmentReceiverRegistered = true
+        }.onFailure {
+            diagnostic(
+                context,
+                level = "WARN",
+                event = "TIME_RECEIVER_REGISTER_FAILED",
+                message = "error=${it.javaClass.simpleName}",
+            )
+        }
+    }
+
+    /**
+     * Manual clock changes, timezone switches and date rollovers change which daily bucket and
+     * which schedule window apply. Re-read the rule and re-evaluate the current foreground once;
+     * never poll for them.
+     */
+    private fun onTimeEnvironmentChanged(action: String) {
+        mainHandler.post {
+            val activity = currentResumedActivity() ?: return@post
+            diagnostic(
+                activity,
+                event = "TIME_ENVIRONMENT_CHANGED",
+                message = "action=$action",
+            )
+            // Split the open segment at the new day first; processResumedActivity re-reads the rule
+            // itself, so an extra readRule here would only cost one more IPC round trip.
+            checkMidnightRollover()
+            processResumedActivity(activity, true, activity, false)
+        }
+    }
+
+    private fun readRule(
+        context: Context, reloadFallback: Boolean, requireProvider: Boolean = false, providerSnapshot: Bundle? = null,
+    ): HookRule {
+        if (reloadFallback) preferences.reload()
+        val mirror = readXSharedRule()
+        val routeHint = mirror ?: lastLoadedRule ?: if (BuildConfig.MODERN_XPOSED_ENABLED) readCachedRule(context) else null
+        val personalOffline = !requireProvider && BuildConfig.MODERN_XPOSED_ENABLED &&
+            routeHint?.let { !it.groupEnabled && !it.dailyLaunchLimitEnabled &&
+                !(it.preOpenWaitEnabled && it.preOpenWaitEscalationEnabled) } != false
+        val noConnectedClient = providerSnapshot == null && personalOffline && existingRuleClient == null
         val providerAttempt = runCatching {
-            context.contentResolver.call(
+            providerSnapshot ?: if (personalOffline) callConnected(RuleContract.METHOD_GET_RULE, null) else context.contentResolver.call(
                 RuleContract.CONTENT_URI,
                 RuleContract.METHOD_GET_RULE,
                 packageName,
@@ -5602,6 +9350,21 @@ internal class RuntimeLimiter(
         providerAttempt.getOrNull()
             ?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) }
             ?.let { result ->
+            // `-1` means the provider could not measure today's launches. Keep it out of the
+            // "limit reached" decision instead of letting `coerceAtLeast(0)` turn it into "zero
+            // launches so far", which used to read as an open gate.
+            val providerLaunchUsed = result.getInt(RuleContract.KEY_DAILY_LAUNCH_USED, -1)
+            val providerLaunchLimit = result.getInt(RuleContract.KEY_DAILY_LAUNCH_LIMIT, 5).coerceIn(1, 50)
+            val providerLaunchEnabled = result.getBoolean(RuleContract.KEY_DAILY_LAUNCH_LIMIT_ENABLED, false)
+            val providerLaunchUnknown = providerLaunchUsed < 0
+            if (providerLaunchUnknown && providerLaunchEnabled && dailyLaunchUnknownLoggedPackages.add(packageName)) {
+                diagnostic(
+                    context,
+                    level = "WARN",
+                    event = "DAILY_LAUNCH_UNKNOWN",
+                    message = "source=provider;package=$packageName;surface=rule_read",
+                )
+            }
             val rule = HookRule(
                 protectionMode = ProtectionModePolicy.parse(
                     storedValue = result.getString(RuleContract.KEY_PROTECTION_MODE),
@@ -5621,7 +9384,20 @@ internal class RuntimeLimiter(
                     RuleContract.KEY_SESSION_PLANNING_ENABLED,
                     false,
                 ),
+                preOpenWaitEnabled = result.getBoolean(RuleContract.KEY_PRE_OPEN_WAIT_ENABLED, false),
+                preOpenWaitSeconds = result.getLong(RuleContract.KEY_PRE_OPEN_WAIT_SECONDS, 0L).coerceIn(0L, 300L),
+                preOpenWaitEscalationEnabled = result.getBoolean(RuleContract.KEY_PRE_OPEN_WAIT_ESCALATION_ENABLED, false),
+                preOpenWaitStepSeconds = result.getLong(RuleContract.KEY_PRE_OPEN_WAIT_STEP_SECONDS, 5L).coerceIn(0L, 300L),
+                preOpenWaitMaxSeconds = result.getLong(RuleContract.KEY_PRE_OPEN_WAIT_MAX_SECONDS, 60L).coerceIn(0L, 300L),
+                preOpenSkipAllowed = result.getBoolean(RuleContract.KEY_PRE_OPEN_SKIP_ALLOWED, true),
+                dailyLaunchLimitEnabled = result.getBoolean(RuleContract.KEY_DAILY_LAUNCH_LIMIT_ENABLED, false),
+                dailyLaunchLimit = providerLaunchLimit,
+                dailyLaunchUsed = com.liuml.apptimelimiter.core.DailyLaunchCountPolicy
+                    .displayUsed(providerLaunchUsed, 0),
+                dailyLaunchLimitReached = com.liuml.apptimelimiter.core.DailyLaunchCountPolicy
+                    .reached(providerLaunchEnabled, providerLaunchUsed, providerLaunchLimit),
                 dailyEnabled = result.getBoolean(RuleContract.KEY_DAILY_ENABLED, false),
+                dailyReductionPlan = com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(result.getString("daily_reduction")),
                 dailyLimitMillis = result.getLong(
                     RuleContract.KEY_DAILY_LIMIT_SECONDS,
                     RuleRepository.DEFAULT_LIMIT_SECONDS,
@@ -5662,6 +9438,7 @@ internal class RuntimeLimiter(
                 ),
                 groupVersion = result.getLong(RuleContract.KEY_GROUP_VERSION, 0L),
                 groupDayToken = result.getString(RuleContract.KEY_GROUP_DAY_TOKEN).orEmpty(),
+                groupUsageVerified = result.getBoolean(RuleContract.KEY_GROUP_USAGE_VERIFIED),
                 groupMeasuredAtElapsedMillis = result.getLong(
                     RuleContract.KEY_GROUP_MEASURED_AT_ELAPSED_MS,
                     SystemClock.elapsedRealtime(),
@@ -5738,7 +9515,20 @@ internal class RuntimeLimiter(
                     RuleRepository.MAX_COOLDOWN_SECONDS,
                 ) * 1000L,
                 version = result.getLong(RuleContract.KEY_VERSION, 0L),
+                runtimeRevision = result.getLong(
+                    RuleContract.KEY_RUNTIME_REVISION,
+                    RuntimeChangePolicy.UNKNOWN_REVISION,
+                ),
+                groupRuntimeRevision = result.getLong(RuleContract.KEY_GROUP_RUNTIME_REVISION, 0L),
+                groupMembershipRevision = result.getLong(
+                    RuleContract.KEY_GROUP_MEMBERSHIP_REVISION,
+                    0L,
+                ),
                 exitWarningEnabled = result.getBoolean(RuleContract.KEY_EXIT_WARNING_ENABLED, true),
+                sessionReplan = SessionReplanPolicy.Setting(
+                    result.getBoolean(RuleContract.KEY_SESSION_REPLAN_ENABLED, true),
+                    result.getLong(RuleContract.KEY_SESSION_REPLAN_REVISION, 0L),
+                ),
                 fullScreenExitWarningEnabled = result.getBoolean(
                     RuleContract.KEY_FULL_SCREEN_EXIT_WARNING_ENABLED,
                     false,
@@ -5803,6 +9593,15 @@ internal class RuntimeLimiter(
                     false,
                 ),
                 diagnosticsEnabled = result.getBoolean(RuleContract.KEY_DIAGNOSTICS_ENABLED, true),
+                pomodoroBlocked = result.getBoolean(RuleContract.KEY_POMODORO_BLOCKED, false),
+                pomodoroSnapshot = com.liuml.apptimelimiter.ipc.PomodoroSnapshotCodec.decode(
+                    result.getString(RuleContract.KEY_POMODORO_SNAPSHOT), packageName)?.copy(
+                        snapshotConfirmedElapsed = SystemClock.elapsedRealtime(),
+                        snapshotConfirmedBoot = runCatching { android.provider.Settings.Global.getInt(
+                            context.contentResolver, android.provider.Settings.Global.BOOT_COUNT, -1) }.getOrDefault(-1)),
+                controlPresentation = runCatching { com.liuml.apptimelimiter.core.ControlPresentation.valueOf(
+                    result.getString("control_presentation").orEmpty()) }.getOrDefault(
+                        com.liuml.apptimelimiter.core.ControlPresentation.EXTERNAL_COMPAT),
                 usageStatsEnabled = result.getBoolean(RuleContract.KEY_USAGE_STATS_ENABLED, true),
                 rulesetGeneration = result.getLong(
                     RuleContract.KEY_RULESET_GENERATION,
@@ -5811,14 +9610,18 @@ internal class RuntimeLimiter(
                 source = "provider",
             )
             diagnosticsEnabled = rule.diagnosticsEnabled
-            cacheRule(context, rule)
-            lastLoadedRule = rule
-            return rule
+            val effectiveRule = advanceDailyReduction(context, rule).copy(
+                sessionReplan = selectSessionReplan(rule, mirror, readCachedRule(context)),
+            )
+            cacheRule(context, effectiveRule)
+            lastLoadedRule = effectiveRule
+            return effectiveRule
         }
 
-        providerAttempt.exceptionOrNull()?.let {
+        providerAttempt.exceptionOrNull()?.takeUnless { personalOffline || unifiedGate?.active == true }?.let {
             requestProviderAccessRecovery(context, force = false) { recovered, detail ->
                 if (!recovered) return@requestProviderAccessRecovery
+                if (unifiedGate?.active == true) return@requestProviderAccessRecovery
                 val activity = activeActivity.get()?.takeIf { current ->
                     !current.isFinishing &&
                         !current.isDestroyed &&
@@ -5842,13 +9645,12 @@ internal class RuntimeLimiter(
             val detail = providerAttempt.exceptionOrNull()?.let {
                 "${it.javaClass.simpleName}:${it.message.orEmpty().take(120)}"
             } ?: providerAttempt.getOrNull()?.getString(RuleContract.KEY_MESSAGE).orEmpty()
-                .ifBlank { "empty_or_denied" }
+                .ifBlank { if (noConnectedClient) "no_connected_client" else "empty_or_denied" }
             logger.log(
                 "AppTimeLimiter: PROVIDER_UNAVAILABLE package=$packageName process=$processName detail=$detail fallback=XSharedPreferences/local_cache",
             )
         }
-        if (reloadFallback) preferences.reload()
-        val rawSharedRule = readXSharedRule()
+        val rawSharedRule = mirror
         val cachedRule = readCachedRule(context)
         val sharedRule = if (
             rawSharedRule?.groupEnabled == true &&
@@ -5886,16 +9688,55 @@ internal class RuntimeLimiter(
                 cachedGeneration = cachedRule?.rulesetGeneration,
                 cachedVersion = cachedRule?.version,
             ) -> {
-                cacheRule(context, sharedRule)
                 sharedRule
             }
             cachedRule != null -> cachedRule
-            else -> unavailableRule()
+            else -> unavailableRule().also {
+                // All three sources are gone: fail open (no restriction) but leave a trace so the
+                // missing channel is diagnosable instead of silently looking like "no rule".
+                diagnostic(
+                    context,
+                    level = "WARN",
+                    event = "RULE_FAIL_OPEN",
+                    message = "source=unavailable; cached=false; shared=false",
+                )
+            }
         }
         diagnosticsEnabled = rule.diagnosticsEnabled
-        lastLoadedRule = rule
-        return rule
+        val effectiveRule = advanceDailyReduction(context, rule).let { current ->
+            val previous = lastLoadedRule ?: cachedRule
+            if (current.pomodoroSnapshot == null && previous != null &&
+                previous.rulesetGeneration == current.rulesetGeneration &&
+                previous.version == current.version && previous.groupId == current.groupId &&
+                previous.groupVersion == current.groupVersion &&
+                previous.protectionModeGeneration == current.protectionModeGeneration) {
+                current.copy(pomodoroSnapshot = previous.pomodoroSnapshot)
+            } else current
+        }.copy(sessionReplan = selectSessionReplan(rawSharedRule, cachedRule))
+        lastLoadedRule = effectiveRule
+        // Never persist a degraded placeholder: "enabled = false" written here would outlive the
+        // outage and turn into a silent cache hit once the authority is reachable again.
+        if (effectiveRule.isDegradedSnapshot()) {
+            diagnostic(
+                context,
+                level = "WARN",
+                event = "RULE_CACHE_SKIPPED",
+                message = "source=${effectiveRule.source}",
+            )
+        } else {
+            cacheRule(context, effectiveRule)
+        }
+        return effectiveRule
     }
+
+    private fun selectSessionReplan(vararg rules: HookRule?): SessionReplanPolicy.Setting? {
+        val snapshots = rules.filterNotNull().filterNot { it.isDegradedSnapshot() }.map { it.sessionReplan }
+        if (snapshots.none { it != null }) return null
+        return SessionReplanPolicy.newest(lastLoadedRule?.sessionReplan, *snapshots.toTypedArray())
+    }
+
+    private fun HookRule.isDegradedSnapshot(): Boolean =
+        source == "unavailable" || source == "xsharedpreferences_reset"
 
     private fun readXSharedRule(): HookRule? {
         val prefix = "rule.$packageName."
@@ -5982,13 +9823,25 @@ internal class RuntimeLimiter(
             enabled = if (groupAssigned) {
                 groupEnabled
             } else {
-                legacyEnabled && (dailyEnabled || perLaunchEnabled || scheduleEnabled)
+                legacyEnabled && (dailyEnabled || perLaunchEnabled || scheduleEnabled ||
+                    preferences.getBoolean("${prefix}session_planning_enabled", false) ||
+                    preferences.getBoolean("${prefix}pre_open_wait_enabled", false) ||
+                    preferences.getBoolean("${prefix}daily_launch_limit_enabled", false))
             },
             sessionPlanningEnabled = !groupAssigned && preferences.getBoolean(
                 "${prefix}session_planning_enabled",
                 false,
             ),
+            preOpenWaitEnabled = preferences.getBoolean("${if (groupAssigned) groupPrefix else prefix}pre_open_wait_enabled", false),
+            preOpenWaitSeconds = preferences.getLong("${if (groupAssigned) groupPrefix else prefix}pre_open_wait_seconds", 0L).coerceIn(0L, 300L),
+            preOpenWaitEscalationEnabled = preferences.getBoolean("${if (groupAssigned) groupPrefix else prefix}pre_open_wait_escalation_enabled", false),
+            preOpenWaitStepSeconds = preferences.getLong("${if (groupAssigned) groupPrefix else prefix}pre_open_wait_step_seconds", 5L).coerceIn(0L, 300L),
+            preOpenWaitMaxSeconds = preferences.getLong("${if (groupAssigned) groupPrefix else prefix}pre_open_wait_max_seconds", 60L).coerceIn(0L, 300L),
+            preOpenSkipAllowed = preferences.getBoolean("${if (groupAssigned) groupPrefix else prefix}pre_open_skip_allowed", true),
+            dailyLaunchLimitEnabled = !groupAssigned && preferences.getBoolean("${prefix}daily_launch_limit_enabled", false),
+            dailyLaunchLimit = preferences.getInt("${prefix}daily_launch_limit", 5).coerceIn(1, 50),
             dailyEnabled = dailyEnabled,
+            dailyReductionPlan = com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(preferences.getString("${prefix}daily_reduction", null)),
             dailyLimitMillis = (if (dailyLimitSeconds >= 0L) dailyLimitSeconds else legacyLimitSeconds)
                 .coerceIn(
                     RuleRepository.MIN_LIMIT_SECONDS,
@@ -5998,7 +9851,7 @@ internal class RuntimeLimiter(
             systemUsageMeasuredAtElapsedMillis = SystemClock.elapsedRealtime(),
             systemUsagePending = false,
             groupEnabled = groupEnabled,
-            groupId = groupId,
+            groupId = groupId.takeIf { groupAssigned }.orEmpty(),
             groupName = preferences.getString("${groupPrefix}name", "").orEmpty(),
             groupDailyEnabled = groupDailyEnabled,
             groupDailyLimitMillis = preferences.getLong(
@@ -6012,7 +9865,9 @@ internal class RuntimeLimiter(
             groupVersion = if (groupEnabled) {
                 preferences.getLong("${groupPrefix}version", membershipVersion.coerceAtLeast(0L))
             } else {
-                membershipVersion.coerceAtLeast(0L)
+                // Membership edits remain evidence that the mirror has a record. They do not
+                // constitute a group quota version for an ungrouped or inactive rule.
+                0L
             },
             groupDayToken = LocalDate.now().toString(),
             groupMeasuredAtElapsedMillis = SystemClock.elapsedRealtime(),
@@ -6091,7 +9946,25 @@ internal class RuntimeLimiter(
                 RuleRepository.MAX_COOLDOWN_SECONDS,
             ) * 1000L,
             version = version,
+            runtimeRevision = preferences.getLong(
+                "${prefix}${RuleContract.KEY_RUNTIME_REVISION}",
+                RuntimeChangePolicy.UNKNOWN_REVISION,
+            ),
+            groupRuntimeRevision = if (groupAssigned) {
+                preferences.getLong("${groupPrefix}${RuleContract.KEY_GROUP_RUNTIME_REVISION}", 0L)
+            } else {
+                0L
+            },
+            groupMembershipRevision = if (groupAssigned) {
+                preferences.getLong(
+                    "${groupPrefix}${RuleContract.KEY_GROUP_MEMBERSHIP_REVISION}",
+                    0L,
+                )
+            } else {
+                0L
+            },
             exitWarningEnabled = preferences.getBoolean(RuleRepository.KEY_EXIT_WARNING_ENABLED, true),
+            sessionReplan = runCatching { preferences.readSessionReplan() }.getOrNull(),
             fullScreenExitWarningEnabled = preferences.getBoolean(
                 RuleRepository.KEY_FULL_SCREEN_EXIT_WARNING_ENABLED,
                 false,
@@ -6128,7 +10001,8 @@ internal class RuntimeLimiter(
             customTimeQuotes = TimeQuotePolicy.parseCustomQuotes(
                 preferences.getString(RuleRepository.KEY_CUSTOM_TIME_QUOTES, "").orEmpty(),
             ),
-            extensionEnabled = preferences.getBoolean(RuleRepository.KEY_EXTENSION_ENABLED, true),
+            extensionEnabled = preferences.getBoolean(RuleRepository.KEY_EXTENSION_ENABLED, true) &&
+                (groupId.isNotEmpty() || preferences.getBoolean("${prefix}allow_ordinary_extension", true)),
             extensionMillis = preferences.getLong(
                 RuleRepository.KEY_EXTENSION_SECONDS,
                 RuleRepository.DEFAULT_EXTENSION_SECONDS,
@@ -6151,6 +10025,7 @@ internal class RuntimeLimiter(
             limitEnforcementMode = LimitEnforcementPolicy.parseMode(
                 preferences.getString(RuleRepository.KEY_LIMIT_ENFORCEMENT_MODE, null),
             ),
+            rootEnhancementEnabled = preferences.getBoolean(RuleRepository.KEY_XPOSED_ROOT_ENHANCEMENT_ENABLED, false),
             diagnosticsEnabled = preferences.getBoolean(RuleRepository.KEY_DIAGNOSTICS_ENABLED, true),
             usageStatsEnabled = preferences.getBoolean(RuleRepository.KEY_USAGE_STATS_ENABLED, true),
             rulesetGeneration = rulesetGeneration,
@@ -6158,8 +10033,37 @@ internal class RuntimeLimiter(
         )
     }
 
+    private fun advanceDailyReduction(context: Context, rule: HookRule): HookRule {
+        val p = rule.dailyReductionPlan ?: return rule
+        val today = LocalDate.now()
+        return runCatching {
+            LocalDailyReductionStore(context).use { store ->
+                var next = store.advance(p, rule.version, today)
+                if (rule.source == "provider" && next != p) {
+                    val response = runCatching { automaticRuleCall(context,
+                        "confirm_daily_reduction_progress", Bundle().apply {
+                            putString("daily_reduction", com.liuml.apptimelimiter.core.DailyReductionPolicy.encode(next))
+                            putLong("rule_version", rule.version)
+                        }) }.getOrNull()
+                    val confirmed = com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(response?.getString("daily_reduction"))
+                    if (confirmed != null) next = store.advance(confirmed, rule.version, today)
+                }
+                rule.copy(dailyReductionPlan = next,
+                    dailyLimitMillis = com.liuml.apptimelimiter.core.DailyReductionPolicy.confirmedLimitSeconds(next) * 1000L)
+            }
+        }.getOrElse {
+            rule.copy(dailyLimitMillis =
+                com.liuml.apptimelimiter.core.DailyReductionPolicy.confirmedLimitSeconds(p) * 1000L)
+        }
+    }
+
     private fun cacheRule(context: Context, rule: HookRule) {
+        val pomodoroSnapshot = rule.pomodoroSnapshot?.let {
+            com.liuml.apptimelimiter.ipc.PomodoroSnapshotCodec.encode(it, packageName)
+        }
         val signature = listOf(
+            pomodoroSnapshot,
+            rule.controlPresentation,
             rule.protectionMode,
             rule.protectionModeGeneration,
             rule.childLockEnabled,
@@ -6197,7 +10101,11 @@ internal class RuntimeLimiter(
             rule.cooldownEnabled,
             rule.cooldownMillis,
             rule.version,
+            rule.runtimeRevision,
+            rule.groupRuntimeRevision,
+            rule.groupMembershipRevision,
             rule.exitWarningEnabled,
+            rule.sessionReplan,
             rule.fullScreenExitWarningEnabled,
             rule.exitWarningVibrationEnabled,
             rule.usageMilestoneReminderEnabled,
@@ -6221,13 +10129,19 @@ internal class RuntimeLimiter(
         if (prefs.getString(CACHE_SIGNATURE, null) == signature) return
         prefs.edit()
             .putBoolean(CACHE_PRESENT, true)
+            .putString(RuleContract.KEY_POMODORO_SNAPSHOT, pomodoroSnapshot)
+            .putString("control_presentation", rule.controlPresentation.name)
             .putString(CACHE_PROTECTION_MODE, rule.protectionMode.name)
             .putLong(CACHE_PROTECTION_MODE_GENERATION, rule.protectionModeGeneration)
             .putBoolean(CACHE_CHILD_LOCK_ENABLED, rule.childLockEnabled)
             .putBoolean(CACHE_ENABLED, rule.enabled)
             .putBoolean(CACHE_SESSION_PLANNING_ENABLED, rule.sessionPlanningEnabled)
+            .putBoolean("cache_daily_launch_limit_enabled", rule.dailyLaunchLimitEnabled)
+            .putInt("cache_daily_launch_limit", rule.dailyLaunchLimit)
+            .putInt("cache_daily_launch_used", rule.dailyLaunchUsed)
             .putBoolean(CACHE_DAILY_ENABLED, rule.dailyEnabled)
             .putLong(CACHE_DAILY_LIMIT_MS, rule.dailyLimitMillis)
+            .putString("cache_daily_reduction", com.liuml.apptimelimiter.core.DailyReductionPolicy.encode(rule.dailyReductionPlan))
             .putBoolean(CACHE_GROUP_ENABLED, rule.groupEnabled)
             .putString(CACHE_GROUP_ID, rule.groupId)
             .putString(CACHE_GROUP_NAME, rule.groupName)
@@ -6267,7 +10181,12 @@ internal class RuntimeLimiter(
             .putBoolean(CACHE_COOLDOWN_ENABLED, rule.cooldownEnabled)
             .putLong(CACHE_COOLDOWN_MS, rule.cooldownMillis)
             .putLong(CACHE_RULE_VERSION, rule.version)
+            .putLong(CACHE_RUNTIME_REVISION, rule.runtimeRevision)
+            .putLong(CACHE_GROUP_RUNTIME_REVISION, rule.groupRuntimeRevision)
+            .putLong(CACHE_GROUP_MEMBERSHIP_REVISION, rule.groupMembershipRevision)
             .putBoolean(CACHE_EXIT_WARNING_ENABLED, rule.exitWarningEnabled)
+            .putBoolean(SessionReplanPolicy.ENABLED_KEY, rule.sessionReplan?.enabled == true)
+            .putLong(SessionReplanPolicy.REVISION_KEY, rule.sessionReplan?.revision ?: -1L)
             .putBoolean(
                 CACHE_FULL_SCREEN_EXIT_WARNING_ENABLED,
                 rule.fullScreenExitWarningEnabled,
@@ -6298,6 +10217,7 @@ internal class RuntimeLimiter(
             .putInt(CACHE_EXTENSION_SESSION_LIMIT, rule.extensionSessionLimit)
             .putInt(CACHE_EXTENSION_FREE_DAILY_LIMIT, rule.extensionFreeDailyLimit)
             .putString(CACHE_LIMIT_ENFORCEMENT_MODE, rule.limitEnforcementMode.name)
+            .putBoolean(RuleRepository.KEY_XPOSED_ROOT_ENHANCEMENT_ENABLED, rule.rootEnhancementEnabled)
             .putBoolean(CACHE_DIAGNOSTICS_ENABLED, rule.diagnosticsEnabled)
             .putBoolean(CACHE_USAGE_STATS_ENABLED, rule.usageStatsEnabled)
             .putLong(CACHE_RULESET_GENERATION, rule.rulesetGeneration)
@@ -6335,7 +10255,13 @@ internal class RuntimeLimiter(
             enabled = prefs.getBoolean(CACHE_ENABLED, false),
             sessionPlanningEnabled = !groupAssigned &&
                 prefs.getBoolean(CACHE_SESSION_PLANNING_ENABLED, false),
+            dailyLaunchLimitEnabled = prefs.getBoolean("cache_daily_launch_limit_enabled", false),
+            dailyLaunchLimit = prefs.getInt("cache_daily_launch_limit", 5).coerceIn(1, 50),
+            dailyLaunchUsed = prefs.getInt("cache_daily_launch_used", 0).coerceAtLeast(0),
+            dailyLaunchLimitReached = prefs.getBoolean("cache_daily_launch_limit_enabled", false) &&
+                prefs.getInt("cache_daily_launch_used", 0) >= prefs.getInt("cache_daily_launch_limit", 5).coerceIn(1, 50),
             dailyEnabled = dailyEnabled,
+            dailyReductionPlan = com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(prefs.getString("cache_daily_reduction", null)),
             dailyLimitMillis = prefs.getLong(
                 CACHE_DAILY_LIMIT_MS,
                 RuleRepository.DEFAULT_LIMIT_SECONDS * 1000L,
@@ -6432,7 +10358,14 @@ internal class RuntimeLimiter(
                 RuleRepository.MAX_COOLDOWN_SECONDS * 1000L,
             ),
             version = prefs.getLong(CACHE_RULE_VERSION, 0L),
+            runtimeRevision = prefs.getLong(
+                CACHE_RUNTIME_REVISION,
+                RuntimeChangePolicy.UNKNOWN_REVISION,
+            ),
+            groupRuntimeRevision = prefs.getLong(CACHE_GROUP_RUNTIME_REVISION, 0L),
+            groupMembershipRevision = prefs.getLong(CACHE_GROUP_MEMBERSHIP_REVISION, 0L),
             exitWarningEnabled = prefs.getBoolean(CACHE_EXIT_WARNING_ENABLED, true),
+            sessionReplan = SessionReplanPolicy.read(prefs.all),
             fullScreenExitWarningEnabled = prefs.getBoolean(
                 CACHE_FULL_SCREEN_EXIT_WARNING_ENABLED,
                 false,
@@ -6483,10 +10416,16 @@ internal class RuntimeLimiter(
             limitEnforcementMode = LimitEnforcementPolicy.parseMode(
                 prefs.getString(CACHE_LIMIT_ENFORCEMENT_MODE, null),
             ),
+            rootEnhancementEnabled = prefs.getBoolean(RuleRepository.KEY_XPOSED_ROOT_ENHANCEMENT_ENABLED, false),
             diagnosticsEnabled = prefs.getBoolean(CACHE_DIAGNOSTICS_ENABLED, true),
             usageStatsEnabled = prefs.getBoolean(CACHE_USAGE_STATS_ENABLED, true),
             rulesetGeneration = prefs.getLong(CACHE_RULESET_GENERATION, 0L),
             source = "local_cache",
+            controlPresentation = runCatching { com.liuml.apptimelimiter.core.ControlPresentation.valueOf(
+                prefs.getString("control_presentation", "EXTERNAL_COMPAT").orEmpty()) }
+                .getOrDefault(com.liuml.apptimelimiter.core.ControlPresentation.EXTERNAL_COMPAT),
+            pomodoroSnapshot = com.liuml.apptimelimiter.ipc.PomodoroSnapshotCodec.decode(
+                prefs.getString(RuleContract.KEY_POMODORO_SNAPSHOT, null), packageName),
         )
     }
 
@@ -6563,18 +10502,68 @@ internal class RuntimeLimiter(
     ) {
         if (!diagnosticsEnabled) return
         logger.log("AppTimeLimiter: $event package=$packageName process=$processName $message")
+        if (appendDiagnostic(context, level, event, message)) {
+            // Provider is reachable again: replay what accumulated while it was not.
+            flushDiagnosticsBuffer(context)
+            return
+        }
+        synchronized(diagnosticsLock) {
+            val offered = diagnosticsBuffer.offer(
+                com.liuml.apptimelimiter.core.HookDiagnostic(
+                    event = event,
+                    level = level,
+                    message = message,
+                    scope = packageName,
+                ),
+            )
+            diagnosticsBuffer = offered.buffer
+            if (offered.announcePending) {
+                // Announce through logcat only: a normal diagnostic here would recurse.
+                logger.log(
+                    "AppTimeLimiter: HOOK_DIAGNOSTICS_BUFFERED pending=${offered.pending} " +
+                        "dropped=${offered.dropped} package=$packageName process=$processName",
+                )
+            }
+        }
+    }
+
+    private fun appendDiagnostic(
+        context: Context,
+        level: String,
+        event: String,
+        message: String,
+    ): Boolean {
         val extras = Bundle().apply {
             putString(RuleContract.KEY_LEVEL, level)
             putString(RuleContract.KEY_EVENT, event)
             putString(RuleContract.KEY_MESSAGE, message)
         }
-        runCatching {
-            context.contentResolver.call(
-                RuleContract.CONTENT_URI,
+        return runCatching {
+            automaticRuleCall(
+                context,
                 RuleContract.METHOD_APPEND_LOG,
-                packageName,
                 extras,
-            )
+            ) != null
+        }.getOrDefault(false)
+    }
+
+    private fun flushDiagnosticsBuffer(context: Context) {
+        val snapshot = synchronized(diagnosticsLock) { diagnosticsBuffer }
+        if (snapshot.entries.isEmpty()) return
+        var firstUndelivered = snapshot.entries.size
+        for (index in snapshot.entries.indices) {
+            val entry = snapshot.entries[index]
+            if (!appendDiagnostic(context, entry.level, entry.event, entry.message)) {
+                firstUndelivered = index
+                break
+            }
+        }
+        synchronized(diagnosticsLock) {
+            diagnosticsBuffer = if (firstUndelivered >= snapshot.entries.size) {
+                snapshot.drained()
+            } else {
+                snapshot.restored(snapshot.entries.drop(firstUndelivered))
+            }
         }
     }
 
@@ -6600,8 +10589,19 @@ internal class RuntimeLimiter(
         val childLockEnabled: Boolean,
         val enabled: Boolean,
         val sessionPlanningEnabled: Boolean,
+        val preOpenWaitEnabled: Boolean = false,
+        val preOpenWaitSeconds: Long = 0L,
+        val preOpenWaitEscalationEnabled: Boolean = false,
+        val preOpenWaitStepSeconds: Long = 5L,
+        val preOpenWaitMaxSeconds: Long = 60L,
+        val preOpenSkipAllowed: Boolean = true,
+        val dailyLaunchLimitEnabled: Boolean = false,
+        val dailyLaunchLimit: Int = 5,
+        val dailyLaunchUsed: Int = 0,
+        val dailyLaunchLimitReached: Boolean = false,
         val dailyEnabled: Boolean,
         val dailyLimitMillis: Long,
+        val dailyReductionPlan: com.liuml.apptimelimiter.core.DailyReductionPlan? = null,
         val systemTodayUsedMillis: Long,
         val systemUsageMeasuredAtElapsedMillis: Long,
         val systemUsagePending: Boolean,
@@ -6613,6 +10613,7 @@ internal class RuntimeLimiter(
         val groupTodayUsedMillis: Long,
         val groupVersion: Long,
         val groupDayToken: String,
+        val groupUsageVerified: Boolean = false,
         val groupMeasuredAtElapsedMillis: Long,
         val groupPerLaunchEnabled: Boolean,
         val groupPerLaunchLimitMillis: Long,
@@ -6634,8 +10635,16 @@ internal class RuntimeLimiter(
         val scheduleWindows: List<ScheduleWindow>,
         val cooldownEnabled: Boolean,
         val cooldownMillis: Long,
+        /**
+         * Control-semantic fingerprints. [RuntimeChangePolicy.UNKNOWN_REVISION] means the sender is
+         * older than this build, never "no change". See [RuleRuntimeIdentity] and [applyRuntimeChange].
+         */
+        val runtimeRevision: Long = RuntimeChangePolicy.UNKNOWN_REVISION,
+        val groupRuntimeRevision: Long = 0L,
+        val groupMembershipRevision: Long = 0L,
         val version: Long,
         val exitWarningEnabled: Boolean,
+        val sessionReplan: SessionReplanPolicy.Setting? = null,
         val fullScreenExitWarningEnabled: Boolean,
         val exitWarningVibrationEnabled: Boolean,
         val usageMilestoneReminderEnabled: Boolean = false,
@@ -6650,14 +10659,22 @@ internal class RuntimeLimiter(
         val extensionDailyLimit: Int,
         val extensionSessionLimit: Int,
         val extensionFreeDailyLimit: Int,
-        val extensionRemainingCount: Int = Int.MAX_VALUE,
+        // -1 means "not reported by the authority"; a positive sentinel here leaked into the panel
+        // as "today 2147483647 extensions left" when a cached rule was built without the field.
+        val extensionRemainingCount: Int = -1,
         val limitEnforcementMode: LimitEnforcementMode,
         val rootEnhancementEnabled: Boolean = false,
         val diagnosticsEnabled: Boolean,
         val usageStatsEnabled: Boolean,
         val rulesetGeneration: Long,
         val source: String,
-    )
+        val pomodoroBlocked: Boolean = false,
+        val pomodoroSnapshot: com.liuml.apptimelimiter.core.PomodoroState? = null,
+        val controlPresentation: com.liuml.apptimelimiter.core.ControlPresentation =
+            com.liuml.apptimelimiter.core.ControlPresentation.EXTERNAL_COMPAT,
+    ) {
+        val preOpenGateEnabled: Boolean get() = enabled && (sessionPlanningEnabled || preOpenWaitEnabled)
+    }
 
     private data class ThresholdRemaining(
         val label: String,
@@ -6696,6 +10713,9 @@ internal class RuntimeLimiter(
         val requiresAd: Boolean,
         val quotaExhausted: Boolean,
         val providerUnavailable: Boolean,
+        val grantedMillis: Long = 0L,
+        val deadlineElapsedMillis: Long = 0L,
+        val denialCode: String? = null,
     )
 
     private enum class ExtensionActionResult {
@@ -6717,7 +10737,11 @@ internal class RuntimeLimiter(
         val groupVersion: Long = Long.MIN_VALUE,
         val cooldownEndsAtMillis: Long = 0L,
         val reachedKinds: Set<QuotaKind> = emptySet(),
+        val roundAtBlock: String = "",
+        val warningExtension: WarningExtension? = null,
     )
+
+    private data class WarningExtension(val openedAt: Long, val deadline: Long)
 
     private data class QuotaIncidentClaim(
         val incidentId: String,
@@ -6728,6 +10752,9 @@ internal class RuntimeLimiter(
     )
 
     private companion object {
+        /** Module package holding the world-readable mirror; duplicated here because the hook's
+         *  own companion is private to [AppTimeLimitHook]. */
+        const val MODULE_PACKAGE_NAME = "com.liuml.apptimelimiter"
         const val NOT_RUNNING = -1L
         const val ACTIVITY_HANDOFF_GRACE_MS = 350L
         const val GROUP_SESSION_HANDOFF_REFRESH_MS = 600L
@@ -6777,6 +10804,9 @@ internal class RuntimeLimiter(
         const val CACHE_COOLDOWN_ENABLED = "cooldown_enabled"
         const val CACHE_COOLDOWN_MS = "cooldown_ms"
         const val CACHE_RULE_VERSION = "rule_version"
+        const val CACHE_RUNTIME_REVISION = "runtime_revision"
+        const val CACHE_GROUP_RUNTIME_REVISION = "group_runtime_revision"
+        const val CACHE_GROUP_MEMBERSHIP_REVISION = "group_membership_revision"
         const val CACHE_EXIT_WARNING_ENABLED = "exit_warning_enabled"
         const val CACHE_FULL_SCREEN_EXIT_WARNING_ENABLED = "full_screen_exit_warning_enabled"
         const val CACHE_EXIT_WARNING_VIBRATION_ENABLED = "exit_warning_vibration_enabled"
@@ -6815,6 +10845,8 @@ internal class RuntimeLimiter(
         const val FINAL_STATS_RETRY_DELAY_MS = 250L
         const val EXIT_RECOVERY_DELAY_MS = 2_000L
         const val WARNING_LEAD_MS = 5_000L
+        const val BANNER_VISIBILITY_TIMEOUT_MS = 2_000L
+        const val EXTERNAL_BREAK_PAGE_VISIBILITY_TIMEOUT_MS = 2_500L
         const val USAGE_MILESTONE_BANNER_DURATION_MS = 5_000L
         const val EXIT_WARNING_VIBRATION_MS = 1_200L
         const val COUNTDOWN_REFRESH_MS = 1_000L
@@ -6823,9 +10855,19 @@ internal class RuntimeLimiter(
         const val PARENT_OVERRIDE_RESUME_TIMEOUT_MS = 5_000L
         const val PARENT_AUTH_BOOTSTRAP_REQUEST_CODE = 0x5453
         const val EXTENSION_BOOTSTRAP_REQUEST_CODE = 0x5454
+        const val EXTENSION_PROVIDER_RETRY_DELAY_MILLIS = 250L
+        const val EXTENSION_PROVIDER_RETRY_LIMIT = 12
+        const val RESTRICTION_HOST_RECHECK_MILLIS = 300L
+        const val RESTRICTION_FOCUS_FALLBACK_MILLIS = 900L
+        // The authority needs 1.8-2.0 s on a cold start; four 600 ms retries cover it.
+        const val BREAK_PAGE_TOKEN_ATTEMPTS = 4
+        const val BREAK_PAGE_TOKEN_RETRY_DELAY_MILLIS = 600L
         const val PARENT_AUTH_BOOTSTRAP_POLL_MILLIS = 150L
-        const val PARENT_AUTH_BOOTSTRAP_TIMEOUT_MILLIS = 3_000L
-        const val PROVIDER_BOOTSTRAP_TIMEOUT_MILLIS = 2_500L
+        // REV-C4 / A-26: one bootstrap budget on both sides of the process boundary. The manager
+        // side already waits up to 8 s (AuthorityStartup.awaitReady), so the old 3 s / 2.5 s
+        // deadlines could only ever report a slow cold start as a failure.
+        const val PARENT_AUTH_BOOTSTRAP_TIMEOUT_MILLIS = 8_000L
+        const val PROVIDER_BOOTSTRAP_TIMEOUT_MILLIS = 8_000L
         const val PROVIDER_BOOTSTRAP_RETRY_MILLIS = 30_000L
         const val SCHEDULE_RECHECK_MAX_MS = 60_000L
         const val RULE_RECHECK_MAX_MS = 60_000L

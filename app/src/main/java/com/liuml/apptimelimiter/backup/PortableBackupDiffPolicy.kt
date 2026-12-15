@@ -32,7 +32,7 @@ object PortableBackupDiffPolicy {
         val old = configuration(before)
         val new = configuration(after)
         return PortableBackupDiff(
-            entries(index(old.getJSONArray("rules"), "packageName"), index(new.getJSONArray("rules"), "packageName")),
+            entries(displayRules(before), displayRules(after)),
             entries(index(old.getJSONArray("groups"), "id"), index(new.getJSONArray("groups"), "id")),
             entries(settings(old.getJSONObject("settings")), settings(new.getJSONObject("settings"))),
         )
@@ -53,6 +53,19 @@ object PortableBackupDiffPolicy {
     private fun index(array: JSONArray, key: String): Map<String, JSONObject> =
         (0 until array.length()).map { array.getJSONObject(it) }.associateBy { it.getString(key) }
 
+    private fun displayRules(backup: PortableBackupV1): Map<String, JSONObject> {
+        val indexed = index(configuration(backup).getJSONArray("rules"), "packageName")
+        backup.rules.forEach { rule ->
+            rule.dailyReductionPlan?.let { p ->
+                val effective = com.liuml.apptimelimiter.core.DailyReductionPolicy.forRule(p, rule.dailyEnabled,
+                    backup.groups.any { rule.packageName in it.packageNames })
+                indexed[rule.packageName]?.put("dailyReductionPlan", com.liuml.apptimelimiter.core.DailyReductionPolicy.encode(effective))
+                    ?.put("effectiveDailyLimitSeconds", com.liuml.apptimelimiter.core.DailyReductionPolicy.view(effective).limitSeconds)
+            }
+        }
+        return indexed
+    }
+
     private fun settings(value: JSONObject): Map<String, JSONObject> =
         value.keys().asSequence().associateWith { JSONObject().put(it, value.get(it)) }
 
@@ -62,7 +75,7 @@ object PortableBackupDiffPolicy {
             val new = after[key]
             val fields = (old?.keys()?.asSequence()?.toSet().orEmpty() +
                 new?.keys()?.asSequence()?.toSet().orEmpty()).sorted().map { field ->
-                BackupFieldDiff(field, old?.get(field)?.let(::canonical), new?.get(field)?.let(::canonical))
+                BackupFieldDiff(field, old?.opt(field)?.let(::canonical), new?.opt(field)?.let(::canonical))
             }
             val change = when {
                 old == null -> BackupChange.ADDED

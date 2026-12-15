@@ -85,6 +85,19 @@ object ScheduleEvaluator {
         return ScheduleDecision(allowedNow, transition)
     }
 
+    /** Identity of the active combined prohibition, shared by foreground and background checks. */
+    fun currentBlockedInterval(constraints: List<ScheduleConstraint>, now: ZonedDateTime): Long? {
+        val valid = constraints.map { it.copy(windows = it.windows.filter(ScheduleWindow::isValid)) }
+            .filter { it.windows.isNotEmpty() }
+        fun allowed(at: ZonedDateTime) = valid.all { isAllowed(it.mode, it.windows, at) }
+        if (allowed(now)) return null
+        val windows = valid.flatMap { it.windows }
+        return transitionCandidates(windows, now.toLocalDate().minusDays(7), now.zone)
+            .asSequence()
+            .filter { !it.isAfter(now) && allowed(it.minusNanos(1)) && !allowed(it) }
+            .maxOrNull()?.toInstant()?.toEpochMilli() ?: Long.MIN_VALUE
+    }
+
     private fun contains(window: ScheduleWindow, now: ZonedDateTime): Boolean {
         if (!window.isValid()) return false
         val day = now.dayOfWeek.value
@@ -104,15 +117,26 @@ object ScheduleEvaluator {
         zone: java.time.ZoneId,
     ): List<ZonedDateTime> {
         if (windows.isEmpty()) return emptyList()
+        val rules = zone.rules
         return buildList {
             for (offset in -1L..8L) {
                 val date = today.plusDays(offset)
                 val day = date.dayOfWeek.value
                 windows.filter { day in it.daysOfWeek }.forEach { window ->
-                    add(date.atMinute(window.startMinute).atZone(zone))
+                    val start = date.atMinute(window.startMinute)
+                    rules.getValidOffsets(start).forEach { add(ZonedDateTime.ofStrict(start, it, zone)) }
                     val endDate = if (window.crossesMidnight) date.plusDays(1) else date
-                    add(endDate.atMinute(window.endMinute).atZone(zone))
+                    val end = endDate.atMinute(window.endMinute)
+                    rules.getValidOffsets(end).forEach { add(ZonedDateTime.ofStrict(end, it, zone)) }
                 }
+            }
+            // The local clock can enter/leave a window at the offset change itself,
+            // including a skipped boundary in spring or the repeated hour in autumn.
+            val horizon = today.plusDays(10).atStartOfDay(zone).toInstant()
+            var transition = rules.nextTransition(today.minusDays(1).atStartOfDay(zone).toInstant())
+            while (transition != null && transition.instant.isBefore(horizon)) {
+                add(transition.instant.atZone(zone))
+                transition = rules.nextTransition(transition.instant)
             }
         }
     }

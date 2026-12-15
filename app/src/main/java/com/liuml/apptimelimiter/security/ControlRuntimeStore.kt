@@ -1,6 +1,9 @@
 package com.liuml.apptimelimiter.security
 
 import android.content.SharedPreferences
+import com.liuml.apptimelimiter.core.ClaimDecision
+import com.liuml.apptimelimiter.core.ClaimLease
+import com.liuml.apptimelimiter.core.ClaimLeasePolicy
 import com.liuml.apptimelimiter.core.ControlRuntimeMachine
 import com.liuml.apptimelimiter.core.ControlRuntimeState
 import com.liuml.apptimelimiter.core.ControlSessionToken
@@ -15,6 +18,27 @@ class ControlRuntimeStore(private val prefs: SharedPreferences, private val boot
         elapsedClock: () -> Long = { android.os.SystemClock.elapsedRealtime() }) :
         this(database.preferences(PREFS_NAME), bootCount, database, elapsedClock)
     data class Record(val token: ControlSessionToken, val incident: String, val state: ControlRuntimeState)
+
+    private data class Lease(val pid: Int, val savedAtMillis: Long, val expiresAtMillis: Long) {
+        fun ageMillis(now: Long): Long = (now - savedAtMillis).coerceAtLeast(0L)
+        fun expired(now: Long): Boolean = now >= expiresAtMillis
+    }
+
+    /**
+     * Lease view without the token: used by takeover decisions and by `claim_lease_state`
+     * diagnostics, so a stuck slot can be identified from logcat alone.
+     */
+    private fun leaseInfo(packageName: String, now: Long): Lease? = runCatching {
+        val json = JSONObject(prefs.getString(packageName, null) ?: return null)
+        if (bootCount < 0 || json.getInt("boot") != bootCount) return null
+        Lease(json.optInt("pid", -1), json.getLong("saved"), json.getLong("expires"))
+    }.getOrNull()
+
+    fun leaseState(packageName: String, now: Long): String {
+        val lease = leaseInfo(packageName, now) ?: return "slot=$packageName state=absent"
+        return "slot=$packageName state=held holder_pid=${lease.pid} " +
+            "age_ms=${lease.ageMillis(now)} expired=${lease.expired(now)}"
+    }
 
     // Production never acquires the legacy preferences monitor while holding/awaiting SQLite.
     // The complete read/modify/write operation belongs to one DB transaction, including pruning.
@@ -38,7 +62,25 @@ class ControlRuntimeStore(private val prefs: SharedPreferences, private val boot
             if (old.token == token) return@authority if (save(old, transactionNow)) old else null
             if (old.token.ruleVersion == token.ruleVersion && old.token.groupVersion == token.groupVersion &&
                 old.token.groupId == token.groupId && old.token.modeGeneration == token.modeGeneration &&
-                old.token.protectionMode == token.protectionMode && !replaceSession) return@authority null
+                old.token.protectionMode == token.protectionMode && !replaceSession) {
+                // The owner may be gone without releasing: the manager process was force-stopped
+                // while its page held the lease, and the restart produces a new pid. A fresh
+                // session of the same restriction must be able to take over, otherwise the target
+                // app is silently closed on every reopen until the ten-minute lease runs out.
+                val lease = leaseInfo(token.packageName, transactionNow)
+                val decision = ClaimLeasePolicy.decide(
+                    lease = lease?.let { ClaimLease(it.pid, it.savedAtMillis, bootCount) },
+                    currentPid = android.os.Process.myPid(),
+                    nowElapsedMillis = transactionNow,
+                    currentBootCount = bootCount,
+                )
+                if (decision == ClaimDecision.Suppress) return@authority null
+                android.util.Log.w(
+                    "ControlRuntimeStore",
+                    "claim_takeover slot=${token.packageName} previous_pid=${lease?.pid ?: -1} " +
+                        "age_ms=${lease?.ageMillis(transactionNow) ?: -1} expired=${lease?.expired(transactionNow) ?: true}",
+                )
+            }
         }
         if (!prefs.contains(token.packageName) && prefs.all.size >= 128) {
             val editor = prefs.edit()
@@ -50,6 +92,24 @@ class ControlRuntimeStore(private val prefs: SharedPreferences, private val boot
         if (!machine.transition(ControlRuntimeState.LIMIT_CLAIMED, token)) return@authority null
         val record = Record(token, incident, machine.state())
         if (save(record, transactionNow)) record else null
+    }
+
+    fun adoptSessionForIncident(token: ControlSessionToken, incident: String, now: Long): Record? = authority {
+        val transactionNow = elapsedClock?.invoke() ?: now
+        if (database == null && prefs in poisoned) return@authority null
+        if (!ControlSessionTokenPolicy.isStructurallyValid(token) || incident.isBlank() ||
+            incident.length > 240 || bootCount < 0) return@authority null
+        val old = readCurrent(token.packageName, transactionNow) ?: return@authority null
+        if (old.state == ControlRuntimeState.CANCELLED ||
+            !ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                old.token,
+                old.incident,
+                token,
+                incident,
+            )
+        ) return@authority null
+        val adopted = old.copy(token = token)
+        if (save(adopted, transactionNow)) adopted else null
     }
 
     fun transition(token: ControlSessionToken, incident: String, next: ControlRuntimeState, now: Long): Boolean = authority {
@@ -76,6 +136,7 @@ class ControlRuntimeStore(private val prefs: SharedPreferences, private val boot
     private fun save(record: Record, now: Long): Boolean = runCatching {
         val t = record.token
         val json = JSONObject().put("boot", bootCount).put("saved", now).put("expires", now + LEASE_MILLIS)
+            .put("pid", android.os.Process.myPid())
             .put("group", t.groupId).put("session", t.sessionId).put("rule", t.ruleVersion)
             .put("groupVersion", t.groupVersion).put("mode", t.protectionMode.name).put("generation", t.modeGeneration)
             .put("foregroundGeneration", t.foregroundGeneration)

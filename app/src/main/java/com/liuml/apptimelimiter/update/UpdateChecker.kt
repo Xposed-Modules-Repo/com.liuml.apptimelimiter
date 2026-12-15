@@ -13,57 +13,24 @@ import com.liuml.apptimelimiter.localization.SupportedLanguage
 import org.json.JSONArray
 import java.io.File
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 import kotlin.concurrent.thread
 
-data class ReleaseInfo(
-    val version: String,
-    val pageUrl: String,
-    val notes: String,
-    val apkName: String,
-    val apkDownloadUrl: String,
-)
-
-sealed interface UpdateCheckResult {
-    data class Available(val release: ReleaseInfo) : UpdateCheckResult
-    data class UpToDate(val latestVersion: String) : UpdateCheckResult
-    data class Error(val message: String) : UpdateCheckResult
-}
-
 object UpdateChecker {
-    private val requests = SingleFlightCallbacks<UpdateCheckResult>()
+    private fun runner(name: String) = UpdateCheckRunner<UpdateCheckResult>(
+        launch = { work -> thread(name = name, isDaemon = true) { work() }; Unit },
+        dispatch = { work -> check(Handler(Looper.getMainLooper()).post { work() }) { "update_dispatch_failed" } },
+        failure = { UpdateCheckResult.Error(it.message ?: "更新检查失败，请重试") },
+    )
+    private val requests = runner("github-update-check")
+    private val migrationRequests = runner("github-modern-upgrade-check")
     fun isChecking(): Boolean = requests.isRunning()
     fun check(context: Context, callback: (UpdateCheckResult) -> Unit) {
-        if (!requests.join(callback)) return
-        val english = isEnglish(context)
-        thread(name = "github-update-check", isDaemon = true) {
-            android.util.Log.i("TimeStopUpdate", "request_started")
-            val result = runCatching { requestLatestRelease(english) }
-                .getOrElse {
-                    UpdateCheckResult.Error(
-                        it.message ?: if (english) "Unable to connect to GitHub" else "无法连接 GitHub",
-                    )
-                }
-            Handler(Looper.getMainLooper()).post {
-                android.util.Log.i("TimeStopUpdate", "request_completed=${result.javaClass.simpleName}")
-                val callbacks = requests.drain()
-                callbacks.forEach { runCatching { it(result) } }
-            }
-        }
+        requests.check(operation = { requestLatestRelease(isEnglish(context)) }, callback = callback)
     }
 
     fun checkModernUpgrade(context: Context, callback: (UpdateCheckResult) -> Unit) {
-        val english = isEnglish(context)
-        thread(name = "github-modern-upgrade-check", isDaemon = true) {
-            val result = runCatching { requestModernMigrationRelease(english) }
-                .getOrElse {
-                    UpdateCheckResult.Error(
-                        it.message ?: if (english) "Unable to find the Modern upgrade" else "暂时找不到 Modern 升级版本",
-                    )
-                }
-            Handler(Looper.getMainLooper()).post { callback(result) }
-        }
+        migrationRequests.check(operation = { requestModernMigrationRelease(isEnglish(context)) }, callback = callback)
     }
 
     fun download(context: Context, release: ReleaseInfo): Long {
@@ -160,45 +127,16 @@ object UpdateChecker {
         return try {
             if (connection.responseCode !in 200..299) error("GitHub HTTP ${connection.responseCode}")
             val releases = JSONArray(readBoundedText(connection, MAX_RELEASE_RESPONSE_BYTES))
-            val release = (0 until releases.length())
-                .asSequence()
-                .map(releases::getJSONObject)
-                .firstOrNull { value ->
-                    !value.optBoolean("draft", false) &&
-                        versionParts(value.optString("tag_name")) == versionParts(MODERN_VERSION)
-                }
-                ?: return UpdateCheckResult.UpToDate(BuildConfig.VERSION_NAME)
-            val assets = release.optJSONArray("assets") ?: JSONArray()
-            val apkAsset = (0 until assets.length())
-                .asSequence()
-                .map(assets::getJSONObject)
-                .firstOrNull {
-                    isPublishableApkAsset(it.optString("name")) &&
-                        isTrustedReleaseAssetUrl(it.optString("browser_download_url"))
-                }
-                ?: return UpdateCheckResult.Error(
-                    if (english) "The Modern release has no installable APK" else "Modern 版本没有可安装 APK",
-                )
-            UpdateCheckResult.Available(
-                ReleaseInfo(
-                    version = release.optString("tag_name", MODERN_VERSION),
-                    pageUrl = release.optString("html_url", REPOSITORY_URL),
-                    notes = release.optString("body"),
-                    apkName = apkAsset.getString("name"),
-                    apkDownloadUrl = apkAsset.getString("browser_download_url"),
-                ),
-            )
+            selectModernMigrationRelease(releases, english)
         } finally {
             connection.disconnect()
         }
     }
 
-    const val REPOSITORY_URL =
-        "https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter"
+    const val REPOSITORY_URL = OFFICIAL_REPOSITORY_URL
     private const val RELEASES_API =
         "https://api.github.com/repos/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases?per_page=10"
     private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
-    private const val MODERN_VERSION = "0.11.14"
 
     private fun isEnglish(context: Context): Boolean = AppLocaleController.resolvedLanguage(
         context,
@@ -222,50 +160,4 @@ object UpdateChecker {
     }
 
     private const val MAX_RELEASE_RESPONSE_BYTES = 512 * 1024
-}
-
-internal fun isStableRelease(draft: Boolean, prerelease: Boolean): Boolean = !draft && !prerelease
-
-internal fun isPublishableApkAsset(name: String): Boolean {
-    val normalized = name.trim().lowercase()
-    return normalized.endsWith(".apk") &&
-        "debug" !in normalized &&
-        "unsigned" !in normalized
-}
-
-internal fun isTrustedReleaseAssetUrl(value: String): Boolean {
-    val uri = runCatching { URI(value.trim()) }.getOrNull() ?: return false
-    return uri.scheme.equals("https", ignoreCase = true) &&
-        uri.host.equals("github.com", ignoreCase = true) &&
-        uri.userInfo == null &&
-        uri.port in setOf(-1, 443) &&
-        uri.path.orEmpty().startsWith(OFFICIAL_RELEASE_DOWNLOAD_PREFIX)
-}
-
-internal fun isVersionNewer(candidate: String, current: String, currentCode: Int? = null): Boolean {
-    val candidateCode = candidate.substringBefore('-', "").toIntOrNull()
-    if (currentCode != null && candidateCode != null) return candidateCode > currentCode
-    val candidateParts = versionParts(candidate)
-    val currentParts = versionParts(current)
-    val size = maxOf(candidateParts.size, currentParts.size)
-    repeat(size) { index ->
-        val candidatePart = candidateParts.getOrElse(index) { 0 }
-        val currentPart = currentParts.getOrElse(index) { 0 }
-        if (candidatePart != currentPart) return candidatePart > currentPart
-    }
-    return false
-}
-
-private const val OFFICIAL_RELEASE_DOWNLOAD_PREFIX =
-    "/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/download/"
-
-private fun versionParts(value: String): List<Int> {
-    val normalized = value.trim().removePrefix("v").removePrefix("V")
-    val releaseName = normalized.substringAfter('-', missingDelimiterValue = normalized)
-        .takeIf { normalized.substringBefore('-').all(Char::isDigit) }
-        ?: normalized
-    return releaseName
-        .substringBefore('-')
-        .split('.')
-        .map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
 }

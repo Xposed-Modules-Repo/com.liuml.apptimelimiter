@@ -74,6 +74,22 @@ class PerLaunchRestPolicyTest {
     }
 
     @Test
+    fun `extension granted while restriction page is open is not a rest`() {
+        val decision = PerLaunchRestPolicy.evaluate(
+            hasPerLaunchQuota = true,
+            configuredCooldownMillis = 0L,
+            backgroundedAtElapsedMillis = 1_000L,
+            nowElapsedMillis = 91_000L,
+            blockingStateActive = false,
+            activeCooldownRemainingMillis = 0L,
+            extensionGrantedDuringBackground = true,
+        )
+
+        assertFalse(decision.shouldStartNewCycle)
+        assertEquals(90_000L, decision.backgroundGapMillis)
+    }
+
+    @Test
     fun `missing quota keeps cycle and disabled cooldown uses thirty seconds`() {
         val noQuota = PerLaunchRestPolicy.evaluate(
             hasPerLaunchQuota = false,

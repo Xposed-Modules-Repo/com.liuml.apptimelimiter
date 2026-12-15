@@ -9,13 +9,39 @@ data class UsageReminderDisplay(
 
 /** Display only: consumes the same immutable balances used by enforcement. */
 object UsageReminderTextPolicy {
+    fun milestone(appLabel: String, index: Int, snapshot: RuleDecisionSnapshot,
+        scheduleRemainingMillis: Long?, english: Boolean): String {
+        val minutes = index * 30
+        val title = if (english) "$appLabel · Used $minutes min today" else "$appLabel · 今日累计使用 $minutes 分钟"
+        if (!snapshot.availabilityKnown || snapshot.firstReason != null) return title
+        val candidates = buildList {
+            if (snapshot.grouped) {
+                add(Triple(snapshot.groupDailyRemainingMillis, "分组共享额度还剩", "Shared group daily allowance"))
+                add(Triple(snapshot.groupPerLaunchRemainingMillis, "分组本轮还可用", "Shared group session allowance"))
+            } else {
+                add(Triple(snapshot.appDailyRemainingMillis, "今日额度还剩", "Daily allowance"))
+                add(Triple(snapshot.appPerLaunchRemainingMillis, "本轮还可用", "Session allowance"))
+            }
+            add(Triple(snapshot.planRemainingMillis, "本次计划还剩", "Current plan"))
+        }
+        val (remaining, zh, en) = candidates.filter { (value) ->
+            value != null && value > 0L && !QuotaDisplayPolicy.isUnlimited(value)
+        }.minByOrNull { checkNotNull(it.first) } ?: return title
+        val millis = checkNotNull(remaining)
+        if (scheduleRemainingMillis != null && scheduleRemainingMillis <= millis) return title
+        val time = duration(millis, english)
+        return title + "\n" + if (english) "$en: $time left" else "$zh $time"
+    }
+
     fun message(data: UsageReminderDisplay, english: Boolean): String = buildList {
         data.todayMillis?.takeIf { it >= 0L }?.let {
             add(if (english) "${data.appLabel} · Used today: ${duration(it, true)}"
                 else "${data.appLabel} · 今日累计使用 ${duration(it, false)}")
         }
         fun balance(zh: String, en: String, value: Long?) {
-            value?.takeIf { it >= 0L && it < Long.MAX_VALUE / 2 }?.let {
+            // A sentinel balance (no ceiling / granted grace window) is not a quota: print nothing
+            // instead of "24 hours left", which the parent reads as a real, day-long allowance.
+            value?.takeIf { it >= 0L && !QuotaDisplayPolicy.isUnlimited(it) }?.let {
                 add(if (it == 0L) { if (english) "$en: exhausted" else "$zh：已用完" }
                     else if (english) "$en: ${duration(it, true)} left" else "$zh：还剩 ${duration(it, false)}")
             }
@@ -38,20 +64,5 @@ object UsageReminderTextPolicy {
         }
     }.joinToString("\n")
 
-    private fun duration(value: Long, english: Boolean): String {
-        val minutes = value.coerceIn(0L, 86_400_000L) / 60_000L
-        val hours = minutes / 60
-        val rest = minutes % 60
-        return if (english) when {
-            minutes == 0L -> "less than 1 min"
-            hours == 0L -> "$rest min"
-            rest == 0L -> "$hours h"
-            else -> "$hours h $rest min"
-        } else when {
-            minutes == 0L -> "不足 1 分钟"
-            hours == 0L -> "$rest 分钟"
-            rest == 0L -> "$hours 小时"
-            else -> "$hours 小时 $rest 分钟"
-        }
-    }
+    private fun duration(value: Long, english: Boolean): String = QuotaDisplayPolicy.duration(value, english)
 }

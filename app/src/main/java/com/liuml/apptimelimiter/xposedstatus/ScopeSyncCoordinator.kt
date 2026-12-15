@@ -1,6 +1,9 @@
 package com.liuml.apptimelimiter.xposedstatus
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import java.util.concurrent.TimeUnit
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.core.DesiredScopePolicy
 import com.liuml.apptimelimiter.core.ScopeReconciliationPolicy
@@ -28,16 +31,35 @@ class ScopeSyncCoordinator private constructor(context: Context) {
     private val diagnosticsRepository = DiagnosticsRepository(appContext)
     private val statusRepository = XposedStatusRepository.instance
     private val preferences = appContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
+    private val executor = java.util.concurrent.ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+        java.util.concurrent.LinkedBlockingQueue()) { runnable ->
         Thread(runnable, "scope-sync").apply { isDaemon = true }
     }
     private val initialized = AtomicBoolean(false)
-    private val running = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _snapshot = MutableStateFlow(ScopeSyncSnapshot())
-    private val pendingLock = Any()
-    private var pendingAutomatic = false
-    private val pendingCallbacks = mutableListOf<(ScopeSyncResult) -> Unit>()
+    private var snapshotRequestId = 0L // Accessed only by the scope worker.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val timeoutExecutor = Executors.newSingleThreadScheduledExecutor { Thread(it, "scope-timeout").apply { isDaemon = true } }
+    private val scheduler = ScopeSyncScheduler(
+        execute = { work -> executor.execute { work() } },
+        scheduleTimeout = { work ->
+            val future = timeoutExecutor.schedule({ work() }, 90L, TimeUnit.SECONDS)
+            val cancel: () -> Unit = { future.cancel(false); Unit }
+            cancel
+        },
+        dispatch = { work -> check(mainHandler.post { work() }) { "scope_callback_dispatch_failed" } },
+        perform = ::performReconciliation,
+        settled = { ticket, result ->
+            executor.execute {
+                if (snapshotRequestId == ticket.id) {
+                    snapshotRequestId = 0L
+                    _snapshot.value = _snapshot.value.copy(syncing = false, lastError = result.errorMessage,
+                        updatedAtMillis = System.currentTimeMillis())
+                }
+            }
+        },
+    )
 
     val snapshot: StateFlow<ScopeSyncSnapshot> = _snapshot.asStateFlow()
 
@@ -48,9 +70,13 @@ class ScopeSyncCoordinator private constructor(context: Context) {
         appendDiagnostic("SCOPE_SYNC_COORDINATOR_INITIALIZED", "application=true")
         scope.launch {
             statusRepository.snapshot.collectLatest { framework ->
-                publishFrameworkState(framework)
-                if (framework.connected && !framework.stale) {
-                    reconcile(automatic = true)
+                executor.execute {
+                    if (statusRepository.snapshot.value.revision != framework.revision) return@execute
+                    runCatching {
+                        if (!framework.connected || framework.stale) scheduler.invalidate("scope_service_unavailable")
+                        publishFrameworkState(framework)
+                        if (framework.connected && !framework.stale) reconcile(automatic = true)
+                    }.onFailure { scheduler.invalidate("scope_state_refresh_failed") }
                 }
             }
         }
@@ -58,18 +84,20 @@ class ScopeSyncCoordinator private constructor(context: Context) {
     }
 
     fun notifyConfigurationChanged() {
-        if (!BuildConfig.MODERN_XPOSED_ENABLED) {
-            if (BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) {
-                MigrationCoordinator.get(appContext).refreshLegacyExport()
-            }
-            return
+        // This API is called from Compose too. Enumeration, migration and commits stay here.
+        executor.execute {
+            runCatching {
+                scheduler.invalidate("scope_configuration_changed")
+                if (!BuildConfig.MODERN_XPOSED_ENABLED) {
+                    if (BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) MigrationCoordinator.get(appContext).refreshLegacyExport()
+                } else {
+                    val desired = desiredPackages()
+                    targetGeneration(desired, ruleRepository.getGlobalSettings().protectionModeGeneration)
+                    statusRepository.syncRulePreferences()
+                    reconcile(automatic = true)
+                }
+            }.onFailure { scheduler.invalidate("scope_configuration_failed") }
         }
-        val desired = desiredPackages()
-        val settings = ruleRepository.getGlobalSettings()
-        // Capture every effective target-set transition before the asynchronous reconcile runs.
-        targetGeneration(desired, settings.protectionModeGeneration)
-        statusRepository.syncRulePreferences()
-        reconcile(automatic = true)
     }
 
     fun syncNow(callback: (ScopeSyncResult) -> Unit = {}) {
@@ -85,17 +113,12 @@ class ScopeSyncCoordinator private constructor(context: Context) {
         callback: ((ScopeSyncResult) -> Unit)? = null,
     ) {
         initialize()
-        synchronized(pendingLock) {
-            if (callback != null) pendingCallbacks += callback
-            if (!running.compareAndSet(false, true)) {
-                pendingAutomatic = pendingAutomatic || automatic
-                return
-            }
-        }
-        executor.execute { performReconciliation(automatic) }
+        scheduler.request(automatic, callback)
     }
 
-    private fun performReconciliation(automatic: Boolean) {
+    private fun performReconciliation(ticket: ScopeSyncScheduler.Ticket) {
+        snapshotRequestId = ticket.id
+        val automatic = ticket.automatic
         statusRepository.syncRulePreferences()
         val desired = desiredPackages()
         val settings = ruleRepository.getGlobalSettings()
@@ -105,6 +128,7 @@ class ScopeSyncCoordinator private constructor(context: Context) {
         )
         val framework = statusRepository.snapshot.value
         val actual = framework.scopePackages
+        scheduler.ifCurrent(ticket) {
         val persistedFailed = readFailedPackages()
         val remainingFailed = persistedFailed - actual
         if (persistedFailed != remainingFailed) {
@@ -128,6 +152,11 @@ class ScopeSyncCoordinator private constructor(context: Context) {
                 pendingPackages = desired - actual,
                 failedPackages = remainingFailed.intersect(desired),
                 lastError = framework.errorMessage ?: "Xposed service unavailable",
+                requestState = requestStateFor(
+                    pending = desired - actual,
+                    failed = remainingFailed.intersect(desired),
+                    error = null,
+                ),
                 targetGeneration = generation,
                 updatedAtMillis = System.currentTimeMillis(),
             )
@@ -137,8 +166,8 @@ class ScopeSyncCoordinator private constructor(context: Context) {
                 signature = "${framework.stale}:$generation",
                 message = "connected=${framework.connected} stale=${framework.stale} desired=${desired.size}",
             )
-            finish(ScopeSyncResult(emptySet(), desired - actual, framework.errorMessage))
-            return
+            finish(ticket, ScopeSyncResult(emptySet(), desired - actual, framework.errorMessage))
+            return@ifCurrent
         }
 
         val plan = ScopeReconciliationPolicy.resolve(
@@ -148,8 +177,20 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             protectionMode = settings.protectionMode,
             frameworkReadable = true,
         )
-        val autoAlreadyAttempted = automatic &&
-            preferences.getString(KEY_LAST_AUTO_REQUEST_GENERATION, null) == generation
+        // T-SCOPE：自动同步要跳过的情况有两种——
+        // 1) 本代次已经“全部批准”过（正常跳过）；
+        // 2) 刚刚发过申请、还在等用户点通知（避免每次快照刷新都重复弹 LSPosed 通知）。
+        // 只有 1) 是持久的；2) 是限时退避，超过冷却窗口后自动同步会重试，保证能自愈。
+        val requestingInFlight = ScopeAutoRequestPolicy.isInRetryWindow(
+            generation,
+            preferences.getString(KEY_LAST_REQUEST_GENERATION, null),
+            preferences.getLong(KEY_LAST_REQUEST_AT_MILLIS, 0L),
+            System.currentTimeMillis(),
+        )
+        val autoAlreadyAttempted = automatic && (
+            preferences.getString(KEY_LAST_AUTO_REQUEST_GENERATION, null) == generation ||
+                requestingInFlight
+            )
         val requestPackages = if (autoAlreadyAttempted) emptySet() else plan.requestPackages
 
         _snapshot.value = ScopeSyncSnapshot(
@@ -159,6 +200,11 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             actualPackages = actual,
             pendingPackages = desired - actual,
             failedPackages = remainingFailed.intersect(desired),
+            requestState = requestStateFor(
+                pending = desired - actual,
+                failed = remainingFailed.intersect(desired),
+                error = null,
+            ),
             targetGeneration = generation,
             updatedAtMillis = System.currentTimeMillis(),
         )
@@ -168,10 +214,19 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             message = "mode=${settings.protectionMode} desired=${desired.size} actual=${actual.size} request=${plan.requestPackages.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")} remove=${plan.removePackages.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")} autoSkipped=$autoAlreadyAttempted",
         )
 
-        val afterRemoval: (String?) -> Unit = { removeError ->
+        val afterRemoval: (String?) -> Unit = afterRemoval@{ removeError ->
+            if (!scheduler.isCurrent(ticket)) return@afterRemoval
+            val latestFramework = statusRepository.snapshot.value
+            val latestDesired = desiredPackages()
+            val latestGeneration = targetGeneration(latestDesired, ruleRepository.getGlobalSettings().protectionModeGeneration)
+            if (!latestFramework.connected || latestFramework.stale || latestGeneration != generation) {
+                publishFrameworkState(latestFramework)
+                finish(ticket, ScopeSyncResult(emptySet(), latestDesired - latestFramework.scopePackages, "scope_request_superseded"))
+                return@afterRemoval
+            }
             if (removeError != null) {
                 publishFailure(desired, actual, generation, plan.removePackages, removeError)
-                finish(ScopeSyncResult(emptySet(), desired - actual, removeError))
+                finish(ticket, ScopeSyncResult(emptySet(), desired - actual, removeError))
             } else {
                 val retainedManaged = managed - plan.removePackages - (managed - desired - actual)
                 persistManagedPackages(retainedManaged)
@@ -190,20 +245,18 @@ class ScopeSyncCoordinator private constructor(context: Context) {
                         generation = generation,
                         error = error,
                     )
-                    finish(ScopeSyncResult(emptySet(), desired - actual, error))
+                    finish(ticket, ScopeSyncResult(emptySet(), desired - actual, error))
                 } else {
-                    if (automatic) {
-                        preferences.edit()
-                            .putString(KEY_LAST_AUTO_REQUEST_GENERATION, generation)
-                            .commit()
-                    }
+                    // T-SCOPE：代次只在批准成功后落盘（见 requestScopeInternal 的回调）。
+                    // 提前记录会把“用户没点 LSPosed 通知”变成永久跳过自动申请。
                     requestScopeInternal(
+                        ticket = ticket,
                         packages = requestPackages,
                         automatic = automatic,
                         generation = generation,
                         desired = desired,
                         actual = actual - plan.removePackages,
-                        callback = ::finish,
+                        callback = { finish(ticket, it) },
                     )
                 }
             }
@@ -212,11 +265,13 @@ class ScopeSyncCoordinator private constructor(context: Context) {
         if (plan.removePackages.isEmpty()) {
             afterRemoval(null)
         } else {
-            statusRepository.removeScope(plan.removePackages, afterRemoval)
+            statusRepository.removeScope(plan.removePackages) { error -> continueRequest(ticket) { afterRemoval(error) } }
+        }
         }
     }
 
     private fun requestScopeInternal(
+        ticket: ScopeSyncScheduler.Ticket,
         packages: Set<String>,
         automatic: Boolean,
         generation: String? = null,
@@ -235,18 +290,38 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             callback(ScopeSyncResult(emptySet(), packages, "当前框架暂不可读"))
             return
         }
-        if (automatic) {
-            preferences.edit()
-                .putString(KEY_LAST_AUTO_REQUEST_GENERATION, resolvedGeneration)
-                .commit()
-        }
+        // 由出票时的同步请求写入。审批回调只更新批准结果，不覆盖新请求的退避时间。
+        preferences.edit()
+            .putString(KEY_LAST_REQUEST_GENERATION, resolvedGeneration)
+            .putLong(KEY_LAST_REQUEST_AT_MILLIS, System.currentTimeMillis())
+            .apply()
         statusRepository.requestScope(packages) { approved, error ->
+            continueRequest(ticket) {
+            val live = statusRepository.snapshot.value
+            val currentDesired = desiredPackages()
+            val currentGeneration = targetGeneration(currentDesired, ruleRepository.getGlobalSettings().protectionModeGeneration)
+            if (!live.connected || live.stale || currentGeneration != resolvedGeneration) {
+                publishFrameworkState(live)
+                callback(ScopeSyncResult(emptySet(), currentDesired - live.scopePackages, "scope_request_superseded"))
+                return@continueRequest
+            }
             val approval = ScopeApprovalPolicy.resolve(packages, approved)
             val accepted = approval.approvedPackages
             val remaining = approval.pendingPackages
             val managed = preferences.getStringSet(KEY_MANAGED_PACKAGES, emptySet()).orEmpty() +
                 accepted
             persistManagedPackages(managed)
+            // T-SCOPE：只有全部批准且无错误才把本代次记为“已自动申请过”；
+            // 未批准 / 只批了一部分 / 报错都清掉该键，下一次自动同步因此仍会重试。
+            if (ScopeAutoRequestPolicy.shouldConsumeGeneration(automatic, accepted.size, remaining.size, error)) {
+                preferences.edit()
+                    .putString(KEY_LAST_AUTO_REQUEST_GENERATION, resolvedGeneration)
+                    .apply()
+            } else if (preferences.getString(KEY_LAST_AUTO_REQUEST_GENERATION, null) != null) {
+                preferences.edit()
+                    .remove(KEY_LAST_AUTO_REQUEST_GENERATION)
+                    .apply()
+            }
             if (remaining.isEmpty() && error == null) {
                 preferences.edit()
                     .remove(KEY_FAILED_PACKAGES)
@@ -266,6 +341,11 @@ class ScopeSyncCoordinator private constructor(context: Context) {
                 pendingPackages = resolvedDesired - (resolvedActual + accepted),
                 failedPackages = remaining,
                 lastError = error ?: if (remaining.isNotEmpty()) "部分应用未批准" else null,
+                requestState = requestStateFor(
+                    pending = resolvedDesired - (resolvedActual + accepted),
+                    failed = remaining,
+                    error = error,
+                ),
                 targetGeneration = resolvedGeneration,
                 updatedAtMillis = System.currentTimeMillis(),
             )
@@ -280,6 +360,7 @@ class ScopeSyncCoordinator private constructor(context: Context) {
                 message = "requested=${packages.size} approved=${accepted.size} pending=${remaining.sorted().take(MAX_DIAGNOSTIC_PACKAGES).joinToString(",")} error=${error.orEmpty().take(300)}",
             )
             callback(ScopeSyncResult(accepted, remaining, error))
+            }
         }
     }
 
@@ -314,6 +395,11 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             pendingPackages = desired - actual,
             failedPackages = (readFailedPackages() - actual).intersect(desired),
             lastError = error,
+            requestState = requestStateFor(
+                pending = desired - actual,
+                failed = (readFailedPackages() - actual).intersect(desired),
+                error = error,
+            ),
             targetGeneration = generation,
             updatedAtMillis = System.currentTimeMillis(),
         )
@@ -347,6 +433,11 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             pendingPackages = desired - actual,
             failedPackages = failed,
             lastError = error,
+            requestState = requestStateFor(
+                pending = desired - actual,
+                failed = failed,
+                error = error,
+            ),
             targetGeneration = generation,
             updatedAtMillis = System.currentTimeMillis(),
         )
@@ -358,19 +449,40 @@ class ScopeSyncCoordinator private constructor(context: Context) {
         )
     }
 
-    private fun finish(result: ScopeSyncResult) {
-        val callbacks: List<(ScopeSyncResult) -> Unit>
-        val runAgain: Boolean
-        synchronized(pendingLock) {
-            running.set(false)
-            callbacks = pendingCallbacks.toList()
-            pendingCallbacks.clear()
-            runAgain = pendingAutomatic
-            pendingAutomatic = false
-        }
-        callbacks.forEach { callback -> runCatching { callback(result) } }
-        if (runAgain) reconcile(automatic = true)
+    private fun finish(ticket: ScopeSyncScheduler.Ticket, result: ScopeSyncResult) = scheduler.complete(ticket, result)
+
+    private fun continueRequest(ticket: ScopeSyncScheduler.Ticket, work: () -> Unit) {
+        try {
+            executor.execute {
+                try { scheduler.ifCurrent(ticket, work) }
+                catch (error: Exception) { finish(ticket, ScopeSyncResult(emptySet(), emptySet(), error.message ?: "scope_callback_failed")) }
+            }
+        } catch (error: Exception) { finish(ticket, ScopeSyncResult(emptySet(), emptySet(), "scope_dispatch_failed")) }
     }
+
+    /**
+     * T-SCOPE：人工“重新申请作用域”。
+     *
+     * 先丢掉本代次的“已自动申请过”记录，再以手动方式对账——这是自动申请被跳过时唯一的人工出口，
+     * 界面上的“重新同步作用域 / 请求加入作用域”都走这里。
+     */
+    fun retryScopeRequests(callback: (ScopeSyncResult) -> Unit = {}) {
+        executor.execute {
+            preferences.edit().remove(KEY_LAST_AUTO_REQUEST_GENERATION).apply()
+        }
+        reconcile(automatic = false, callback = callback)
+    }
+
+    private fun requestStateFor(
+        pending: Set<String>,
+        failed: Set<String>,
+        error: String?,
+    ): ScopeRequestState? = ScopeRequestStatePolicy.resolve(
+        pendingCount = pending.size,
+        failedCount = failed.size,
+        lastError = error,
+        lastRequestAtMillis = preferences.getLong(KEY_LAST_REQUEST_AT_MILLIS, 0L),
+    )
 
     private fun persistManagedPackages(packages: Set<String>) {
         preferences.edit().putStringSet(KEY_MANAGED_PACKAGES, packages).commit()
@@ -416,11 +528,17 @@ class ScopeSyncCoordinator private constructor(context: Context) {
     }
 
     companion object {
+        internal fun initializedWorkIdle(): Boolean = instance?.let {
+            it.executor.activeCount == 0 && it.executor.queue.isEmpty() && !it.snapshot.value.syncing
+        } ?: !BuildConfig.MODERN_XPOSED_ENABLED
         private const val PREFERENCES_NAME = "scope_sync"
         private const val KEY_MANAGED_PACKAGES = "managed_packages"
         private const val KEY_FAILED_PACKAGES = "failed_packages"
         private const val KEY_LAST_ERROR = "last_error"
         private const val KEY_LAST_AUTO_REQUEST_GENERATION = "last_auto_request_generation"
+        private const val KEY_LAST_REQUEST_AT_MILLIS = "last_request_at_millis"
+
+        private const val KEY_LAST_REQUEST_GENERATION = "last_request_generation"
         private const val KEY_TARGET_FINGERPRINT = "target_fingerprint"
         private const val KEY_TARGET_GENERATION_COUNTER = "target_generation_counter"
         private const val MAX_DIAGNOSTIC_PACKAGES = 20
@@ -435,9 +553,3 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             }
     }
 }
-
-data class ScopeSyncResult(
-    val approvedPackages: Set<String>,
-    val pendingPackages: Set<String>,
-    val errorMessage: String?,
-)

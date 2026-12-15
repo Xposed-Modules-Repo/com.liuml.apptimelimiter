@@ -19,6 +19,8 @@ data class TargetUiColors(
     val textSecondary: Int,
     val outline: Int,
     val scrim: Int,
+    /** Error tone: an exhausted allowance is a block, not a warning. */
+    val danger: Int,
 )
 
 object TargetUiPalette {
@@ -80,6 +82,7 @@ object TargetUiPalette {
         textSecondary = 0xFF414943.toInt(),
         outline = 0xFFC1C9C2.toInt(),
         scrim = 0x660F1511,
+        danger = 0xFFBA1A1A.toInt(),
     )
 
     private val GREEN_DARK = TargetUiColors(
@@ -95,6 +98,7 @@ object TargetUiPalette {
         textSecondary = 0xFFC1C9C2.toInt(),
         outline = 0xFF414943.toInt(),
         scrim = 0x99070B08.toInt(),
+        danger = 0xFFFFB4AB.toInt(),
     )
 
     private val BLUE_LIGHT = TargetUiColors(
@@ -110,6 +114,7 @@ object TargetUiPalette {
         textSecondary = 0xFF43474E.toInt(),
         outline = 0xFFC3C7CF.toInt(),
         scrim = 0x66111418,
+        danger = 0xFFBA1A1A.toInt(),
     )
 
     private val BLUE_DARK = TargetUiColors(
@@ -125,6 +130,7 @@ object TargetUiPalette {
         textSecondary = 0xFFC3C7CF.toInt(),
         outline = 0xFF43474E.toInt(),
         scrim = 0x99070A0D.toInt(),
+        danger = 0xFFFFB4AB.toInt(),
     )
 
     private val PURPLE_LIGHT = TargetUiColors(
@@ -140,6 +146,7 @@ object TargetUiPalette {
         textSecondary = 0xFF49454E.toInt(),
         outline = 0xFFCBC4CF.toInt(),
         scrim = 0x66151218,
+        danger = 0xFFBA1A1A.toInt(),
     )
 
     private val PURPLE_DARK = TargetUiColors(
@@ -155,5 +162,6 @@ object TargetUiPalette {
         textSecondary = 0xFFCBC4CF.toInt(),
         outline = 0xFF49454E.toInt(),
         scrim = 0x9909070B.toInt(),
+        danger = 0xFFFFB4AB.toInt(),
     )
 }

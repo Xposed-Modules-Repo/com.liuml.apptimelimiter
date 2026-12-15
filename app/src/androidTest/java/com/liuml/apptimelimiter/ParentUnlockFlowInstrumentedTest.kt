@@ -11,6 +11,7 @@ import androidx.test.uiautomator.UiDevice
 import androidx.test.uiautomator.Until
 import com.liuml.apptimelimiter.data.AppLanguageMode
 import com.liuml.apptimelimiter.data.AppRule
+import com.liuml.apptimelimiter.data.GlobalSettings
 import com.liuml.apptimelimiter.data.LimitEnforcementMode
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.ipc.RuleContract
@@ -29,9 +30,17 @@ class ParentUnlockFlowInstrumentedTest {
     private val repository = RuleRepository(context)
     private val childLockRepository = ChildLockRepository(context)
     private val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())
+    private lateinit var originalRule: AppRule
+    private lateinit var originalSettings: GlobalSettings
+    private var originalConfigured = false
 
     @Before
     fun setUp() {
+        // This suite borrows a real system package as its fixture. Remember what the device
+        // already had, so a test run never leaves that app managed afterwards.
+        originalRule = repository.getRule(TARGET_PACKAGE)
+        originalSettings = repository.getGlobalSettings()
+        originalConfigured = TARGET_PACKAGE in repository.configuredPackages()
         ParentAuthStore.clear()
         assertTrue(
             repository.save(
@@ -58,13 +67,22 @@ class ParentUnlockFlowInstrumentedTest {
     fun tearDown() {
         ParentAuthStore.clear()
         childLockRepository.disableAfterAuthentication()
+        if (originalConfigured) {
+            repository.save(originalRule)
+        } else {
+            // Saves an empty tombstone and drops the package from configured/portable state.
+            repository.deletePortableConfiguration(TARGET_PACKAGE)
+        }
         repository.saveGlobalSettings(
-            repository.getGlobalSettings().copy(childLockEnabled = false),
+            repository.getGlobalSettings().copy(
+                childLockEnabled = originalSettings.childLockEnabled,
+                languageMode = originalSettings.languageMode,
+            ),
         )
     }
 
     @Test
-    fun pinActivityConsumesChallengeAndGrantsMatchingSession() {
+    fun pinActivityConsumesChallengeAndPendsMatchingOverride() {
         val challenge = context.contentResolver.call(
             RuleContract.CONTENT_URI,
             RuleContract.METHOD_CREATE_PARENT_AUTH_CHALLENGE,
@@ -85,17 +103,17 @@ class ParentUnlockFlowInstrumentedTest {
                 putExtra(ParentUnlockActivity.EXTRA_TOKEN, token)
             },
         )
-        assertTrue(device.wait(Until.hasObject(By.text("Parent temporary unlock")), UI_TIMEOUT_MS))
+        assertTrue(device.wait(Until.hasObject(By.text("Unlock with PIN")), UI_TIMEOUT_MS))
         val pinField = device.wait(Until.findObject(By.clazz("android.widget.EditText")), UI_TIMEOUT_MS)
         assertTrue(pinField != null)
         pinField.text = PIN
-        val unlock = device.wait(Until.findObject(By.text("Unlock")), UI_TIMEOUT_MS)
+        val unlock = device.wait(Until.findObject(By.textContains("Verify and allow")), UI_TIMEOUT_MS)
         assertTrue(unlock != null)
         unlock.click()
 
         assertTrue(
             device.wait(
-                Until.gone(By.text("Parent temporary unlock")),
+                Until.gone(By.text("Unlock with PIN")),
                 UI_TIMEOUT_MS,
             ),
         )
@@ -107,12 +125,11 @@ class ParentUnlockFlowInstrumentedTest {
                 putString(RuleContract.KEY_PROCESS_SESSION_ID, SESSION_ID)
             },
         )
-        assertTrue(override?.getBoolean(RuleContract.KEY_OK, false) == true)
-        assertTrue(override?.getBoolean(RuleContract.KEY_PARENT_AUTH_GRANTED, false) == true)
+        assertOverridePended(override)
     }
 
     @Test
-    fun restrictionPagePinButtonOpensVerificationAndGrantsOverride() {
+    fun restrictionPagePinButtonOpensVerificationAndPendsOverride() {
         assertTrue(
             repository.saveGlobalSettings(
                 repository.getGlobalSettings().copy(
@@ -138,7 +155,12 @@ class ParentUnlockFlowInstrumentedTest {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(LimitBlockActivity.EXTRA_TARGET_PACKAGE, TARGET_PACKAGE)
                 putExtra(LimitBlockActivity.EXTRA_BREAK_SESSION_TOKEN, breakToken)
-                putExtra(LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID, "instrumented-break-page")
+                // A per-launch attempt id keeps the provider from treating this page as a
+                // duplicate of a page that an earlier test already claimed.
+                putExtra(
+                    LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID,
+                    "instrumented-break-page-${System.nanoTime()}",
+                )
                 putExtra(LimitBlockActivity.EXTRA_RULE_VERSION, rule.version)
                 putExtra(LimitBlockActivity.EXTRA_GROUP_VERSION, 0L)
                 putExtra(LimitBlockActivity.EXTRA_REACHED_KINDS, "APP_DAILY")
@@ -149,7 +171,7 @@ class ParentUnlockFlowInstrumentedTest {
             },
         )
         val unlockEntry = device.wait(
-            Until.findObject(By.text("Parent temporary unlock")),
+            Until.findObject(By.text("Unlock with PIN")),
             UI_TIMEOUT_MS,
         )
         assertTrue(unlockEntry != null)
@@ -164,8 +186,7 @@ class ParentUnlockFlowInstrumentedTest {
                 putString(RuleContract.KEY_PROCESS_SESSION_ID, SESSION_ID)
             },
         )
-        assertTrue(override?.getBoolean(RuleContract.KEY_OK, false) == true)
-        assertTrue(override?.getBoolean(RuleContract.KEY_PARENT_AUTH_GRANTED, false) == true)
+        assertOverridePended(override)
     }
 
     @Test
@@ -195,6 +216,10 @@ class ParentUnlockFlowInstrumentedTest {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 putExtra(LimitBlockActivity.EXTRA_TARGET_PACKAGE, TARGET_PACKAGE)
                 putExtra(LimitBlockActivity.EXTRA_BREAK_SESSION_TOKEN, breakToken)
+                putExtra(
+                    LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID,
+                    "instrumented-stale-page-${System.nanoTime()}",
+                )
                 putExtra(LimitBlockActivity.EXTRA_RULE_VERSION, rule.version)
                 putExtra(LimitBlockActivity.EXTRA_GROUP_VERSION, 0L)
                 putExtra(LimitBlockActivity.EXTRA_REACHED_KINDS, "APP_DAILY")
@@ -206,7 +231,7 @@ class ParentUnlockFlowInstrumentedTest {
         )
 
         assertTrue(device.wait(Until.hasObject(By.textContains("older Hook")), UI_TIMEOUT_MS))
-        assertTrue(device.findObject(By.text("Parent temporary unlock")) == null)
+        assertTrue(device.findObject(By.text("Unlock with PIN")) == null)
     }
 
     @Test
@@ -228,11 +253,11 @@ class ParentUnlockFlowInstrumentedTest {
     }
 
     private fun enterPinAndUnlock() {
-        assertTrue(device.wait(Until.hasObject(By.text("Parent temporary unlock")), UI_TIMEOUT_MS))
+        assertTrue(device.wait(Until.hasObject(By.text("Unlock with PIN")), UI_TIMEOUT_MS))
         val pinField = device.wait(Until.findObject(By.clazz("android.widget.EditText")), UI_TIMEOUT_MS)
         assertTrue(pinField != null)
         pinField.text = PIN
-        val unlock = device.wait(Until.findObject(By.text("Unlock")), UI_TIMEOUT_MS)
+        val unlock = device.wait(Until.findObject(By.textContains("Verify and allow")), UI_TIMEOUT_MS)
         assertTrue(unlock != null)
         unlock.click()
         assertTrue(
@@ -241,6 +266,24 @@ class ParentUnlockFlowInstrumentedTest {
                 UI_TIMEOUT_MS,
             ),
         )
+    }
+
+    /**
+     * The provider answers a denied override with a bare `ok=false` bundle, so a failing assertion
+     * has to name the preconditions it saw instead of only reporting a boolean.
+     *
+     * A verified PIN only *pends* the override; the provider activates it once the target process
+     * reports foreground evidence, which an instrumented test cannot produce.
+     */
+    private fun assertOverridePended(override: Bundle?) {
+        val settings = repository.getGlobalSettings()
+        val detail = "override=$override childLockEnabled=${settings.childLockEnabled} " +
+            "pinReady=${childLockRepository.isEnabled()} " +
+            "configured=${TARGET_PACKAGE in repository.configuredPackages()}"
+        assertTrue(detail, override?.getBoolean(RuleContract.KEY_OK, false) == true)
+        val pended = override?.getBoolean(RuleContract.KEY_PARENT_OVERRIDE_PENDING, false) == true
+        val granted = override?.getBoolean(RuleContract.KEY_PARENT_AUTH_GRANTED, false) == true
+        assertTrue(detail, pended || granted)
     }
 
     private companion object {

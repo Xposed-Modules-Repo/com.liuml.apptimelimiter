@@ -13,7 +13,7 @@ class ScopeSyncPoliciesTest {
         val result = DesiredScopePolicy.compute(
             rules = listOf(
                 AppRule("example.daily", enabled = true, dailyEnabled = true),
-                AppRule("example.plan", sessionPlanningEnabled = true),
+                AppRule("example.plan", enabled = true, sessionPlanningEnabled = true),
                 AppRule("example.off"),
                 AppRule("com.liuml.apptimelimiter", enabled = true, dailyEnabled = true),
             ),

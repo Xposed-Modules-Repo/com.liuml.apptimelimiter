@@ -6,6 +6,8 @@ import com.liuml.apptimelimiter.BuildConfig
 /** Prevents Modern remote preferences from being populated before migration is complete. */
 internal object MigrationStorageGate {
     fun maySynchronizeMirror(context: Context): Boolean {
+        if (PrivateRecoveryJournal(context, PrivateRecoveryJournal.MIGRATION).exists() ||
+            PrivateRecoveryJournal(context, PrivateRecoveryJournal.PORTABLE).exists()) return false
         if (!BuildConfig.MODERN_XPOSED_ENABLED) return true
         val state = context.applicationContext.getSharedPreferences(
             STATE_PREFS,

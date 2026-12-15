@@ -2,117 +2,231 @@ package com.liuml.apptimelimiter.xposed
 
 import android.app.Activity
 import android.app.Dialog
-import android.view.KeyEvent
-import android.view.ViewGroup
-import android.view.Window
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import com.liuml.apptimelimiter.LocalPlanActivity
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
+import com.liuml.apptimelimiter.ipc.LocalPlanBridge
+import com.liuml.apptimelimiter.core.SessionPlanDialogGatePolicy
+import com.liuml.apptimelimiter.ui.LocalPlanPanelFactory
+import com.liuml.apptimelimiter.ui.PlanPopup
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
-import com.liuml.apptimelimiter.ui.SessionPlanPanelCopy
-import com.liuml.apptimelimiter.ui.TargetUiPalette
+import java.lang.ref.WeakReference
+import java.util.UUID
 
-internal enum class SessionPlanDialogMode {
-    INITIAL,
-    REPLAN,
-}
+internal enum class SessionPlanDialogMode { INITIAL, REPLAN }
 
+/** One local choice survives host replacement and a one-way independent-page fallback.
+ * The choice never grants extra quota: Hook revalidates it after the target resumes.
+ */
 internal class SessionPlanDialog private constructor(
-    private val dialog: Dialog,
+    initialActivity: Activity, snapshot: Bundle,
+    private val valid: () -> Boolean,
+    private val trace: (String) -> Unit, private val onVisibility: (Boolean) -> Unit,
+    private val onPresentationClosed: () -> Unit,
+    private val onStart: (Long) -> Unit, private val onWithoutPlan: () -> Unit,
+    private val onExit: () -> Unit,
 ) {
-    val isShowing: Boolean get() = dialog.isShowing
+    private var activity = WeakReference(initialActivity)
+    private var popup: Dialog? = null
+    private var panel: SessionPlanPanel? = null
+    private var owner = 0L
+    private var foreground = true
+    private var closed = false
+    private var external = false
+    private val main = Handler(Looper.getMainLooper())
+    private val visibilityHeartbeat = object : Runnable {
+        override fun run() {
+            if (!foreground || closed || popup?.isShowing != true) return
+            onVisibility(true)
+            main.postDelayed(this, 2_000L)
+        }
+    }
+    private var pending: Pair<String, Long>? = null
+    private var draft: Long? = snapshot.getLong("draftMillis", -1L).takeIf { it > 0L }
+    private val sessionId = snapshot.getString("sessionId").orEmpty()
+    private val session = LocalPlanBridge.Session(
+        // A target process may be denied visibility of the module package (Android 11+). That must
+        // never abort the in-process local dialog: -1 makes the binder path reject every caller.
+        ModuleUid.resolve(initialActivity),
+        snapshot, { !closed && valid() },
+        { action, millis -> pending = action to millis; if (foreground) deliver() },
+        { closeFromPresentation() },
+    )
+
+    val isShowing: Boolean get() = !closed
+    fun draftMillis(): Long? = panel?.draftMillis() ?: draft
+
+    fun pause(current: Activity) {
+        if (activity.get() !== current || closed) return
+        foreground = false
+        draft = panel?.draftMillis() ?: draft
+        session.updateDraft(draft)
+        clearPopup()
+    }
+
+    fun resume(current: Activity): Boolean {
+        if (closed || !valid()) { dismiss(); return false }
+        val changed = activity.get() !== current
+        activity = WeakReference(current)
+        foreground = true
+        if (pending != null) { deliver(); return true }
+        if (external) return launchExternal(current)
+        if (!changed && popup?.isShowing == true) return true
+        draft = panel?.draftMillis() ?: draft
+        clearPopup()
+        val shown = runCatching {
+            session.updateDraft(draft)
+            owner = session.claimLocal()
+            if (owner <= 0L) { dismiss(); return false }
+            val expectedOwner = owner
+            val snapshot = session.readLocal()
+            val view = LocalPlanPanelFactory.create(current, snapshot, onClose = ::closePopupPresentation) { action, millis ->
+                if (!foreground || closed || expectedOwner != owner || popup?.isShowing != true) return@create
+                session.updateDraft(panel?.draftMillis())
+                panel?.setActionState(true)
+                val result = session.submitLocal(expectedOwner, UUID.randomUUID().toString(), action, millis)
+                if (!result.getBoolean(LocalPlanBridge.KEY_OK)) panel?.setActionState(false,
+                    if (snapshotEnglish()) "This choice expired. Reopen the app." else "本次选择已失效，请重新进入应用。")
+            }
+            panel = view
+            val dialog = checkNotNull(PlanPopup.show(current, view, LocalPlanPanelFactory.colors(current, snapshot)))
+            popup = dialog
+            check(dialog.isShowing)
+            trace("replan_presentation=target_dialog")
+            visibilityHeartbeat.run()
+        }.onFailure { trace("replan_target_dialog_failed=${it.javaClass.simpleName}") }.isSuccess
+        if (!shown) fallback()
+        return !closed
+    }
+
+    private fun closePopupPresentation() {
+        if (foreground && !closed) session.closePresentationLocal()
+    }
+
+    private fun clearPopup() {
+        val dialog = popup
+        popup = null
+        panel = null
+        main.removeCallbacks(visibilityHeartbeat)
+        if (dialog == null) return
+        runCatching { dialog.dismiss() }
+        onVisibility(false)
+    }
+
+    private fun snapshotEnglish() = session.readLocal().getBoolean("english")
+
+    private fun deliver() {
+        val decision = pending ?: return
+        if (!foreground || closed) return
+        pending = null
+        dismiss()
+        when (decision.first) {
+            "CONFIRM" -> onStart(decision.second)
+            "SKIP" -> onWithoutPlan()
+            else -> onExit()
+        }
+    }
+
+    private fun fallback() {
+        if (closed) return
+        draft = panel?.draftMillis() ?: draft
+        session.updateDraft(draft)
+        session.claimLocal() // Revoke callbacks from the embedded owner immediately.
+        external = true
+        clearPopup()
+        if (foreground) activity.get()?.let(::launchExternal)
+    }
+
+    private fun launchExternal(current: Activity): Boolean {
+        // Multi-resume may keep the target Activity resumed while the manager gains focus.
+        // A selected action is applied only at an explicit target resume continuation.
+        foreground = false
+        val ok = runCatching { current.startActivity(LocalPlanActivity.createIntent(current, session.binder, sessionId)) }.isSuccess
+        if (ok) trace("replan_presentation=external")
+        else { foreground = true; trace("replan_external_failed"); dismiss(); onExit() }
+        return ok
+    }
 
     fun dismiss() {
-        runCatching { dialog.dismiss() }
+        if (closed) return
+        draft = panel?.draftMillis() ?: draft
+        closed = true
+        session.invalidate()
+        clearPopup()
+        activity.clear()
+    }
+
+    private fun closeFromPresentation() {
+        if (closed) return
+        draft = panel?.draftMillis() ?: draft
+        closed = true
+        clearPopup()
+        activity.clear()
+        trace("replan_presentation_closed")
+        runCatching(onPresentationClosed).onFailure {
+            trace("replan_presentation_close_callback_failed")
+        }
     }
 
     companion object {
-        fun show(
-            activity: Activity,
-            mode: SessionPlanDialogMode,
-            english: Boolean,
-            themeMode: AppThemeMode,
-            themeColor: AppThemeColor,
-            quote: String?,
-            includeDebugChoice: Boolean,
-            maxAllowedMillis: Long?,
-            onStart: (Long) -> Unit,
-            onWithoutPlan: () -> Unit,
-            onExit: () -> Unit,
+        @Suppress("UNUSED_PARAMETER")
+        fun show(activity: Activity, mode: SessionPlanDialogMode, english: Boolean,
+            themeMode: AppThemeMode, themeColor: AppThemeColor, quote: String?,
+            includeDebugChoice: Boolean, maxAllowedMillis: Long?, waitSeconds: Long = 0L,
+            allowSkip: Boolean = true, planningEnabled: Boolean = true,
+            usageLines: List<String> = emptyList(), preferEmbedded: Boolean = false,
+            draftMillis: Long? = null, onVisibility: (Boolean) -> Unit = {},
+            feedback: String? = null,
+            trace: (String) -> Unit = {}, isCurrent: () -> Boolean = { true },
+            onPresentationClosed: () -> Unit = {},
+            onStart: (Long) -> Unit, onWithoutPlan: () -> Unit, onExit: () -> Unit,
         ): SessionPlanDialog? {
-            if (activity.isFinishing || activity.isDestroyed) return null
-            var holder: SessionPlanDialog? = null
-            val panel = SessionPlanPanel(
-                context = activity,
-                colors = TargetUiPalette.resolve(activity, themeMode, themeColor),
-                english = english,
-                copy = SessionPlanPanelCopy(
-                    eyebrow = if (english) "TIME STOP · THIS SESSION" else "时停 · 本次使用",
-                    title = if (english) {
-                        if (mode == SessionPlanDialogMode.INITIAL) "Plan this session" else "Replan this session"
-                    } else {
-                        if (mode == SessionPlanDialogMode.INITIAL) "制定本次使用计划" else "重新制定本次计划"
-                    },
-                    description = if (english) {
-                        "Only foreground time counts. The plan pauses in the background or with the screen off."
-                    } else {
-                        "只计算前台使用时间，切到后台或息屏后暂停。"
-                    },
-                    skipLabel = if (english) {
-                        if (mode == SessionPlanDialogMode.INITIAL) "Skip this time" else "Cancel plan"
-                    } else {
-                        if (mode == SessionPlanDialogMode.INITIAL) "本次不计划" else "取消本次计划"
-                    },
-                ),
-                quote = quote,
-                includeDebugChoice = includeDebugChoice,
-                maxAllowedMillis = maxAllowedMillis,
-                onStart = {
-                    holder?.dismiss()
-                    onStart(it)
-                },
-                onSkip = {
-                    holder?.dismiss()
-                    onWithoutPlan()
-                },
-                onExit = {
-                    holder?.dismiss()
-                    onExit()
-                },
-                onClose = {
-                    holder?.dismiss()
-                    onWithoutPlan()
-                },
-            )
-            val dialog = Dialog(activity).apply {
-                requestWindowFeature(Window.FEATURE_NO_TITLE)
-                setContentView(panel)
-                setCancelable(false)
-                setCanceledOnTouchOutside(false)
-                setOnKeyListener { _, keyCode, event ->
-                    if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
-                        panel.handleBack()
-                    } else {
-                        false
-                    }
-                }
-            }
-            holder = SessionPlanDialog(dialog)
+            // Degraded (INITIAL) and REPLAN prompts are both legitimate hosts of this dialog.
+            // Only the activity lifecycle may block it; see SessionPlanDialogGatePolicy.
+            if (!SessionPlanDialogGatePolicy.shouldShow(mode, activity.isFinishing, activity.isDestroyed)) return null
             return runCatching {
-                dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-                dialog.show()
-                dialog.window?.apply {
-                    setBackgroundDrawableResource(android.R.color.transparent)
-                    val displayWidth = activity.resources.displayMetrics.widthPixels
-                    val density = activity.resources.displayMetrics.density
-                    fun dp(value: Int): Int = (value * density + 0.5f).toInt()
-                    setLayout(
-                        (displayWidth - dp(28)).coerceAtMost(dp(430)),
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                    )
-                    setDimAmount(0.38f)
-                }
-                holder
-            }.getOrNull()
+                SessionPlanDialog(activity, Bundle().apply {
+                    putString("package", activity.packageName)
+                    putString("sessionId", UUID.randomUUID().toString())
+                    putBoolean("english", english)
+                    putString("themeMode", themeMode.name)
+                    putString("themeColor", themeColor.name)
+                    putString("quote", quote)
+                    putStringArrayList("usageLines", ArrayList(usageLines))
+                    putLong("maxPlanMillis", maxAllowedMillis ?: -1L)
+                    putLong("draftMillis", draftMillis ?: -1L)
+                    putString("feedback", feedback)
+                    putBoolean("replan", mode == SessionPlanDialogMode.REPLAN)
+                    putBoolean("allowSkip", allowSkip)
+                }, isCurrent, trace, onVisibility, onPresentationClosed,
+                    onStart, onWithoutPlan, onExit)
+                    .let { dialog ->
+                        if (dialog.resume(activity)) {
+                            dialog
+                        } else {
+                            // Silent nulls here used to look like "the dialog vanished": resume()
+                            // rejects non-current hosts (valid()) as well as finished activities.
+                            android.util.Log.w(
+                                "AppTimeLimiter",
+                                "session_plan_resume_rejected valid=${isCurrent()} " +
+                                    "finishing=${activity.isFinishing} destroyed=${activity.isDestroyed}",
+                            )
+                            null
+                        }
+                    }
+            }.getOrElse { failure ->
+                // Swallowing this used to leave "prompt failed" with no cause: the fallback path is
+                // exactly when the local dialog must render, so the reason has to reach the log.
+                val summary = failure.javaClass.simpleName + ":" + failure.message?.take(200)
+                trace("session_plan_show_failed=" + summary)
+                // The trace channel goes through the provider, which is dead exactly when this
+                // fallback runs. Logcat must carry the cause on its own.
+                android.util.Log.w("AppTimeLimiter", "session_plan_show_failed=$summary", failure)
+                null
+            }
         }
     }
 }

@@ -124,6 +124,67 @@ class QuotaIncidentPolicyTest {
         assertEquals(160_000L, claim.record.endsAtMillis)
     }
 
+    @Test
+    fun `legacy versioned daily incident does not start a second cooldown`() {
+        val handled = listOf("app-daily|app.a|1794984562805|2026-11-18")
+
+        val duplicate = SharedCooldownPolicy.claim(
+            existingRecord = SharedCooldownRecord(),
+            handledIncidentIds = handled,
+            incidentId = "app-daily|app.a|2026-11-18",
+            sourcePackage = "app.a",
+            occurredAtMillis = 100_000L,
+            durationMillis = 60_000L,
+            nowMillis = 100_000L,
+        )
+
+        assertEquals(SharedCooldownClaimStatus.ALREADY_HANDLED, duplicate.status)
+        assertFalse(duplicate.cooldownStarted)
+        assertEquals(0L, duplicate.record.endsAtMillis)
+    }
+
+    @Test
+    fun `daily incident does not change with rule or group edits`() {
+        val personal = incident(kinds = setOf(QuotaKind.APP_DAILY))
+        val group = incident(kinds = setOf(QuotaKind.GROUP_DAILY))
+
+        assertEquals("app-daily|app.a|2026-07-24", personal)
+        assertEquals("group-daily|group|2026-07-24", group)
+    }
+
+    @Test
+    fun `unknown boot identity decays the wall deadline instead of restarting it`() {
+        val end = 1_000_000L
+        val record = SharedCooldownRecord(
+            startedAtMillis = end - 300_000L,
+            endsAtMillis = end,
+            incidentId = "incident",
+            sourcePackage = "app.a",
+        )
+
+        assertEquals(100_000L, SharedCooldownPolicy.remainingMillisDual(record, end - 100_000L, 5L, -1))
+        assertEquals(200_000L, SharedCooldownPolicy.remainingMillisDual(record, end - 200_000L, 5L, -1))
+        assertEquals(0L, SharedCooldownPolicy.remainingMillisDual(record, end + 1L, 5L, -1))
+    }
+
+    @Test
+    fun `unknown boot identity keeps the deadline and never re-anchors a fresh window`() {
+        val end = 1_000_000L
+        val record = SharedCooldownRecord(
+            startedAtMillis = end - 300_000L,
+            endsAtMillis = end,
+            incidentId = "incident",
+            sourcePackage = "app.a",
+        )
+
+        val rebased = SharedCooldownPolicy.rebase(record, end - 100_000L, 7L, -1)
+
+        assertEquals(end, rebased.endsAtMillis)
+        assertEquals(record.startedAtMillis, rebased.startedAtMillis)
+        assertEquals(0L, rebased.startedAtElapsedMillis)
+        assertEquals(-1, rebased.validatedBootCount)
+    }
+
     private fun incident(
         packageName: String = "app.a",
         processSession: String = "session",
@@ -131,9 +192,7 @@ class QuotaIncidentPolicyTest {
         kinds: Set<QuotaKind>,
     ): String? = QuotaIncidentPolicy.incidentId(
         packageName = packageName,
-        ruleVersion = 10L,
         groupId = "group",
-        groupVersion = 20L,
         dayToken = day,
         processSessionId = processSession,
         reachedKinds = kinds,

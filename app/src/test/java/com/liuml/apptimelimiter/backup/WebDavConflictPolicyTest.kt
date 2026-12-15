@@ -12,7 +12,12 @@ class WebDavConflictPolicyTest {
         assertFalse(WebDavConflictPolicy.isConflict(backup(1), backup(1)))
     }
 
+    @Test fun `timestamp only changes are not conflicts`() {
+        assertFalse(WebDavConflictPolicy.isConflict(backup(1), backup(2)))
+    }
+
     @Test fun `changed content is a conflict`() {
-        assertTrue(WebDavConflictPolicy.isConflict(backup(1), backup(2)))
+        assertTrue(WebDavConflictPolicy.isConflict(backup(1), backup(2,
+            listOf(com.liuml.apptimelimiter.data.AppRule("test.reader", dailyEnabled = true)))))
     }
 }

@@ -7,13 +7,6 @@ import org.junit.Test
 
 class ExtensionQuotaPolicyTest {
     @Test
-    fun `migrates only the former three-per-day default`() {
-        assertTrue(ExtensionQuotaPolicy.shouldMigrateLegacyDefaults(3, false, false))
-        assertFalse(ExtensionQuotaPolicy.shouldMigrateLegacyDefaults(3, true, false))
-        assertFalse(ExtensionQuotaPolicy.shouldMigrateLegacyDefaults(10, false, false))
-    }
-
-    @Test
     fun allDailyExtensionsAreFreeAndLegacyRewardsAreRejected() {
         val day = "2026-09-13"
         var state = ExtensionQuotaState()
@@ -65,29 +58,71 @@ class ExtensionQuotaPolicyTest {
     }
 
     @Test
-    fun rewardedExtensionIsNotEligibleAfterTheUsageRoundLimitIsReached() {
+    fun legacySettingsKeepDailyUsageAndAllowOnlyOneExtensionInEachRound() {
         val day = "2026-09-13"
-        var state = ExtensionQuotaState()
-        repeat(3) {
-            val claim = ExtensionQuotaPolicy.claimFree(state, day, "same", 10, 3, 3)
-            assertTrue(claim.allowed)
-            state = claim.nextState
-        }
-
-        val rewarded = ExtensionQuotaPolicy.claimRewarded(state, day, "same", 10, 3, 3)
-
-        assertFalse(rewarded.allowed)
-        assertFalse(rewarded.requiresAd)
-        assertEquals(7, rewarded.remainingCount)
-        assertEquals(0, rewarded.remainingSessionCount)
+        val state = ExtensionQuotaState(day, 9, 9, "same", 2)
+        val blocked = ExtensionQuotaPolicy.claimFree(state, day, "same", 50, 10, 3)
+        assertFalse(blocked.allowed)
+        assertEquals(state, blocked.nextState)
+        assertEquals(0, blocked.remainingSessionCount)
+        val last = ExtensionQuotaPolicy.claimFree(state, day, "new", 50, 10, 3)
+        assertTrue(last.allowed)
+        assertEquals(10, last.nextState.dailyUsedCount)
+        assertEquals(0, last.remainingCount)
+        assertFalse(ExtensionQuotaPolicy.claimFree(last.nextState, day, "other", 50, 10, 3).allowed)
+        assertEquals(3, ExtensionQuotaPolicy.normalizeDailyLimit(3))
     }
 
     @Test
     fun newDayClearsBothDailyAndFreeCounters() {
-        val old = ExtensionQuotaState("old", 10, 3, "session", 3)
-        val claim = ExtensionQuotaPolicy.claimFree(old, "new", "new-session", 10, 3, 3)
+        val old = ExtensionQuotaState("2026-11-17", 10, 3, "session", 3)
+        val claim = ExtensionQuotaPolicy.claimFree(old, "2026-11-18", "new-session", 10, 3, 3)
         assertTrue(claim.allowed)
         assertEquals(9, claim.remainingCount)
         assertEquals(9, claim.remainingFreeCount)
+    }
+
+    @Test fun rollbackAndReturnToHighestDayDoNotReissueQuota() {
+        val full = ExtensionQuotaState("2026-11-17", 10, 10, "same", 3)
+        val back = ExtensionQuotaPolicy.claimFree(full, "2026-11-16", "same", 10, 3, 10)
+        assertFalse(back.allowed)
+        assertEquals(full, back.nextState)
+        val restored = ExtensionQuotaPolicy.claimFree(back.nextState, "2026-11-17", "same", 10, 3, 10)
+        assertFalse(restored.allowed)
+        assertEquals(full, restored.nextState)
+        assertFalse(ExtensionQuotaPolicy.claimFree(full, "2026-11-16", "new", 10, 3, 10).allowed)
+    }
+
+    @Test fun rollbackUsesRemainingQuotaWithoutLoweringHighestDay() {
+        val state = ExtensionQuotaState("2026-11-17", 8, 8, "same", 1)
+        val back = ExtensionQuotaPolicy.claimFree(state, "2026-11-16", "second", 10, 3, 10)
+        assertTrue(back.allowed)
+        assertEquals("2026-11-17", back.nextState.dayToken)
+        assertEquals(9, back.nextState.dailyUsedCount)
+        assertEquals(1, back.nextState.sessionUsedCount)
+        val restored = ExtensionQuotaPolicy.claimFree(back.nextState, "2026-11-17", "third", 10, 3, 10)
+        assertEquals(10, restored.nextState.dailyUsedCount)
+        assertFalse(ExtensionQuotaPolicy.claimFree(restored.nextState, "2026-11-16", "same", 10, 3, 10).allowed)
+    }
+
+    @Test fun midnightResetsDailyQuotaButNotAnOngoingRound() {
+        val full = ExtensionQuotaState("2026-12-31", 10, 10, "same", 3)
+        val midnight = ExtensionQuotaPolicy.claimFree(full, "2027-01-01", "same", 10, 3, 10)
+        assertFalse(midnight.allowed)
+        assertEquals(0, midnight.nextState.dailyUsedCount)
+        assertEquals(3, midnight.nextState.sessionUsedCount)
+        val nextRound = ExtensionQuotaPolicy.claimFree(midnight.nextState, "2027-01-01", "new", 10, 3, 10)
+        assertTrue(nextRound.allowed)
+        assertEquals(1, nextRound.nextState.dailyUsedCount)
+        assertEquals(1, nextRound.nextState.sessionUsedCount)
+    }
+
+    @Test fun invalidDateCannotResetCountersAndLegacyMissingDayKeepsUsage() {
+        val full = ExtensionQuotaState("2026-11-17", 10, 10, "same", 3)
+        assertFalse(ExtensionQuotaPolicy.claimFree(full, "invalid", "new", 10, 3, 10).allowed)
+        val legacy = ExtensionQuotaPolicy.claimFree(full.copy(dayToken = ""), "2026-11-17", "new", 10, 3, 10)
+        assertFalse(legacy.allowed)
+        assertEquals(10, legacy.nextState.dailyUsedCount)
+        assertEquals("2026-11-17", legacy.nextState.dayToken)
     }
 }

@@ -4,10 +4,11 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WindowRestrictionPolicyTest {
-    @Test fun windowedRestrictionDoesNotCreateAnotherActivity() {
-        assertTrue(WindowRestrictionPolicy.useEmbeddedPanel(TargetWindowMode.WINDOWED))
-        assertFalse(WindowRestrictionPolicy.useEmbeddedPanel(TargetWindowMode.FULLSCREEN))
-        assertFalse(WindowRestrictionPolicy.useEmbeddedPanel(TargetWindowMode.UNKNOWN))
+    @Test fun windowedTargetForcesEmbeddedPanelRegardlessOfPresentation() {
+        assertTrue(WindowRestrictionPolicy.useEmbeddedPanel(ControlPresentation.EMBEDDED_FIRST))
+        assertFalse(WindowRestrictionPolicy.useEmbeddedPanel(ControlPresentation.EXTERNAL_COMPAT))
+        assertTrue(WindowRestrictionPolicy.useEmbeddedPanel(ControlPresentation.EMBEDDED_FIRST, windowed = true))
+        assertTrue(WindowRestrictionPolicy.useEmbeddedPanel(ControlPresentation.EXTERNAL_COMPAT, windowed = true))
         assertTrue(WindowRestrictionPolicy.configurationIsWindowed("winConfig={mWindowingMode=freeform mActivityType=standard}"))
         assertTrue(WindowRestrictionPolicy.configurationIsWindowed("mWindowingMode=zoom}"))
         assertFalse(WindowRestrictionPolicy.configurationIsWindowed("mWindowingMode=fullscreen}"))
@@ -30,5 +31,15 @@ class WindowRestrictionPolicyTest {
         val legacy = com.liuml.apptimelimiter.nonroot.TargetTaskSnapshot.parse("123|5")
         assertNull(legacy?.bounds)
         assertEquals(bounds, com.liuml.apptimelimiter.nonroot.TargetTaskSnapshot.parse("123|5|20|30|320|500")?.bounds)
+    }
+    @Test fun visibilityRequiresAttachmentLayoutAndNonZeroAlpha() {
+        val visible = WindowVisibilitySnapshot(true, true, 320, 500, 1f)
+        assertTrue(visible.isActuallyVisible())
+        assertFalse(visible.copy(attachedToWindow = false).isActuallyVisible())
+        assertFalse(visible.copy(shown = false).isActuallyVisible())
+        assertFalse(visible.copy(width = 0).isActuallyVisible())
+        assertFalse(visible.copy(height = 0).isActuallyVisible())
+        assertFalse(visible.copy(alpha = 0f).isActuallyVisible())
+        assertTrue(visible.copy(hasWindowFocus = false).isActuallyVisible())
     }
 }

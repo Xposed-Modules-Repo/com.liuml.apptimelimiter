@@ -10,6 +10,10 @@ object SessionPlanPolicy {
     fun sanitizeDurationMillis(durationMillis: Long): Long =
         durationMillis.coerceIn(MIN_DURATION_MILLIS, MAX_DURATION_MILLIS)
 
+    /** Provider-confirmed remainder must never be rounded up to a full minute. */
+    fun authorizedDurationMillis(durationMillis: Long): Long? =
+        durationMillis.takeIf { it in 1L..MAX_DURATION_MILLIS }
+
     fun selectedDurationMillis(
         requestedDurationMillis: Long?,
         allowDebugShortChoice: Boolean = false,
@@ -49,6 +53,22 @@ object SessionPlanPolicy {
     /** A plan may be offered when no timed quota exists or the earliest quota still has time left. */
     fun canOfferPlan(earliestQuotaRemainingMillis: Long?): Boolean =
         earliestQuotaRemainingMillis == null || earliestQuotaRemainingMillis > 0L
+
+    /** The same quota and prohibition boundary constrain both the choices and confirmation. */
+    data class ReplanCap(val quotaMillis: Long?, val untilProhibitionMillis: Long?) {
+        val millis: Long? get() = listOfNotNull(quotaMillis, untilProhibitionMillis).minOrNull()
+
+        fun needsConfirmationAgain(shown: ReplanCap): Boolean {
+            val now = millis ?: return false
+            val before = shown.millis ?: MAX_DURATION_MILLIS
+            if (now >= before) return false
+            if (SessionPlanDurationPolicy.maxSelectableMinutes(now) <
+                SessionPlanDurationPolicy.maxSelectableMinutes(before)) return true
+            // The sub-minute action explicitly chooses the remainder. Its live wall-clock
+            // countdown can tick between rendering and tapping, but a newly lower quota requotes.
+            return now < MIN_DURATION_MILLIS && now == quotaMillis
+        }
+    }
 
     fun shouldRetryPrompt(failedAttempts: Int): Boolean =
         failedAttempts in 1 until MAX_PROMPT_ATTEMPTS

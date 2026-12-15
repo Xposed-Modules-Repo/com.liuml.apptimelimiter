@@ -9,7 +9,11 @@ import org.junit.Test
 /** Read-only checks against the installed manager; never changes rules, PIN or quota. */
 class NoAdsCompatibilityInstrumentedTest {
     @Test fun legacyAdvertisingMethodsAlwaysReject() {
-        val resolver = InstrumentationRegistry.getInstrumentation().targetContext.contentResolver
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        // A cold process serves gate responses without a message until the authority finishes
+        // initializing; wait for it so this test checks the method contract, not startup timing.
+        assertTrue("control authority not ready", AuthorityStartup.awaitReady(context))
+        val resolver = context.contentResolver
         listOf(
             RuleContract.METHOD_CHECK_REWARDED_AD_ELIGIBILITY,
             RuleContract.METHOD_CLAIM_REWARDED_AD,

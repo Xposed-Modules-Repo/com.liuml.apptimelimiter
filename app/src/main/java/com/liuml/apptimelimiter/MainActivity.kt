@@ -18,8 +18,6 @@ import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import android.net.Uri
 import android.provider.Settings
 import android.view.ContextThemeWrapper
@@ -46,17 +44,20 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.runtime.rememberUpdatedState
 import com.liuml.apptimelimiter.statistics.RingUsage
 import com.liuml.apptimelimiter.statistics.StatisticsRingPolicy
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -87,6 +88,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import com.liuml.apptimelimiter.ui.Switch
+import com.liuml.apptimelimiter.localization.UiLanguage
 import androidx.compose.material3.Text as MaterialText
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
@@ -120,6 +122,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.ui.platform.LocalDensity
@@ -129,6 +133,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -151,6 +156,7 @@ import com.liuml.apptimelimiter.data.LimitEnforcementMode
 import com.liuml.apptimelimiter.data.InstalledApp
 import com.liuml.apptimelimiter.data.InstalledAppsRepository
 import com.liuml.apptimelimiter.data.RuleRepository
+import com.liuml.apptimelimiter.data.OnboardingRepository
 import com.liuml.apptimelimiter.data.ScheduleCodec
 import com.liuml.apptimelimiter.data.ScheduleMode
 import com.liuml.apptimelimiter.data.ScheduleWindow
@@ -160,6 +166,11 @@ import com.liuml.apptimelimiter.backup.PortableBackupRepository
 import com.liuml.apptimelimiter.core.GroupUsagePolicy
 import com.liuml.apptimelimiter.core.HookStatusPresentationPolicy
 import com.liuml.apptimelimiter.core.CooldownPolicy
+import com.liuml.apptimelimiter.core.RuleActivationPolicy
+import com.liuml.apptimelimiter.core.PreOpenDecisionGatePolicy
+import com.liuml.apptimelimiter.core.PomodoroPhase
+import com.liuml.apptimelimiter.core.PomodoroPolicy
+import com.liuml.apptimelimiter.core.PomodoroState
 import com.liuml.apptimelimiter.core.ExtensionQuotaPolicy
 import com.liuml.apptimelimiter.core.ProtectionSettingsPolicy
 import com.liuml.apptimelimiter.core.PermissionRepairPromptPolicy
@@ -176,8 +187,13 @@ import com.liuml.apptimelimiter.core.TargetProtectionInput
 import com.liuml.apptimelimiter.core.TargetProtectionStatus
 import com.liuml.apptimelimiter.core.TimeQuotePolicy
 import com.liuml.apptimelimiter.core.RuleSimulationInput
+import com.liuml.apptimelimiter.core.RuleSimulationInputFactory
 import com.liuml.apptimelimiter.core.RuleSimulationPolicy
 import com.liuml.apptimelimiter.core.RuleSimulationReason
+import com.liuml.apptimelimiter.core.SimulationField
+import com.liuml.apptimelimiter.core.SimulationInputs
+import com.liuml.apptimelimiter.core.OnboardingPolicy
+import com.liuml.apptimelimiter.core.OnboardingGateInput
 import com.liuml.apptimelimiter.core.VersionAnnouncementPolicy
 import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.localization.SupportedLanguage
@@ -201,17 +217,23 @@ import com.liuml.apptimelimiter.support.FeedbackSender
 import com.liuml.apptimelimiter.settings.LauncherIconController
 import com.liuml.apptimelimiter.security.ChildLockRepository
 import com.liuml.apptimelimiter.security.ChildLockSnapshot
+import com.liuml.apptimelimiter.security.ChildLockIntegrity
+import com.liuml.apptimelimiter.security.ChildLockDisablePolicy
+import com.liuml.apptimelimiter.security.DailyLaunchCountReadPolicy
+import com.liuml.apptimelimiter.security.ChildLockRebuildPolicy
+import com.liuml.apptimelimiter.security.DeviceCredentialGate
 import com.liuml.apptimelimiter.security.PinVerificationResult
 import com.liuml.apptimelimiter.security.BiometricRecoveryManager
 import com.liuml.apptimelimiter.security.BiometricRecoveryResult
 import com.liuml.apptimelimiter.security.ParentAuthStore
-import com.liuml.apptimelimiter.security.DeviceAdminRepository
 import com.liuml.apptimelimiter.core.ManagerUnlockSessionPolicy
 import com.liuml.apptimelimiter.statistics.AppUsageSummary
 import com.liuml.apptimelimiter.statistics.CalculatedUsageSnapshot
 import com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository
 import com.liuml.apptimelimiter.statistics.UsageSummaryMergePolicy
 import com.liuml.apptimelimiter.statistics.UsageStatsRepository
+import com.liuml.apptimelimiter.security.ManagerControlDatabase
+import com.liuml.apptimelimiter.security.PomodoroRuntimeRepository
 import com.liuml.apptimelimiter.statistics.StatisticsDisplayPolicy
 import com.liuml.apptimelimiter.nonroot.RootExecutor
 import com.liuml.apptimelimiter.statistics.StatisticsDateRangePolicy
@@ -234,6 +256,7 @@ import com.liuml.apptimelimiter.ui.theme.LocalTimeStopExtendedColors
 import com.liuml.apptimelimiter.ui.theme.LocalTimeStopThemeState
 import com.liuml.apptimelimiter.ui.theme.TimeStopTheme
 import com.liuml.apptimelimiter.xposedstatus.ManagedAppHookState
+import com.liuml.apptimelimiter.xposedstatus.ScopeRequestState
 import com.liuml.apptimelimiter.xposedstatus.ScopeSyncCoordinator
 import com.liuml.apptimelimiter.xposedstatus.ScopeSyncSnapshot
 import com.liuml.apptimelimiter.xposedstatus.XposedStatusPolicy
@@ -252,23 +275,62 @@ import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.PI
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 private fun scheduleWebDavUpload(context: Context) {
-    val config = WebDavSettingsRepository(context).load()
-    if (!config.autoSync || config.endpoint.isBlank() || config.syncPassword.isBlank()) return
-    Thread {
-        WebDavRepository(context).upload(
-            WebDavConfig(
-                endpoint = config.endpoint,
-                username = config.username,
-                password = config.password,
-                syncPassword = config.syncPassword.toCharArray(),
-            ),
-        )
-    }.start()
+    ManagementWebDavWorker.requestAutomatic(context.applicationContext)
+}
+
+/** One active operation and one coalesced signal; the mailbox never contains credentials. */
+private object ManagementWebDavWorker {
+    private val requests = Channel<Context>(Channel.CONFLATED)
+    private val operation = Mutex()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    init {
+        scope.launch {
+            for (context in requests) {
+                operation.withLock {
+                    runCatching {
+                        val saved = WebDavSettingsRepository(context).load()
+                        if (saved.autoSync && saved.endpoint.isNotBlank() && saved.syncPassword.isNotBlank()) {
+                            withWebDavCredentials(saved) { WebDavRepository(context).upload(it) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fun requestAutomatic(context: Context) {
+        requests.trySend(context.applicationContext)
+    }
+
+    /** Manual operations are rejected while busy, so no waiting job retains another password. */
+    suspend fun <T> runManual(block: () -> T): T? {
+        if (!operation.tryLock()) return null
+        return try {
+            withContext(Dispatchers.IO) { block() }
+        } finally {
+            operation.unlock()
+        }
+    }
+}
+
+private inline fun <T> withWebDavCredentials(saved: SavedWebDavConfig, block: (WebDavConfig) -> T): T {
+    val secret = saved.syncPassword.toCharArray()
+    return try {
+        block(WebDavConfig(saved.endpoint, saved.username, saved.password, secret))
+    } finally {
+        secret.fill('\u0000')
+    }
 }
 
 @Composable
@@ -331,6 +393,11 @@ private fun MigrationGateScreen(
     }
 }
 
+/** A4 P1-2 收尾：镜像裁剪诊断的串行写入器（镜像同步在 UI 线程，不能就地写盘）。 */
+private val MIRROR_PRUNE_DIAGNOSTICS = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "mirror-prune-diagnostics").apply { isDaemon = true }
+}
+
 class MainActivity : FragmentActivity() {
     companion object {
         const val EXTRA_OPEN_STATISTICS = "com.liuml.apptimelimiter.extra.OPEN_STATISTICS"
@@ -344,11 +411,21 @@ class MainActivity : FragmentActivity() {
     private var stoppedForEntry = false
     private var outboundNavigation = false
 
+    /**
+     * [attachBaseContext] 为了选语言必须读一次全局设置；冷启动首帧解析两个 SharedPreferences 文件
+     * 是这段里最贵的同步工作，[onCreate] 又需要同一份设置判定管控锁状态。这里把它存下来复用一次，
+     * 用完立即丢弃，避免把启动快照当成会话内一直有效的数据。
+     */
+    private var startupSettingsCache: GlobalSettings? = null
+
     override fun attachBaseContext(newBase: Context) {
-        val migration = MigrationCoordinator.get(newBase)
-        val languageMode = if (migration.canInitializeRepositories()) {
-            runCatching { RuleRepository(newBase).getGlobalSettings().languageMode }
-                .getOrDefault(AppLanguageMode.SYSTEM)
+        val languageMode = if (AuthorityStartup.isReady &&
+            MigrationCoordinator.get(newBase).canInitializeRepositories()) {
+            runCatching { RuleRepository(newBase).getGlobalSettings() }
+                .getOrNull()
+                ?.also { startupSettingsCache = it }
+                ?.languageMode
+                ?: AppLanguageMode.SYSTEM
         } else {
             AppLanguageMode.SYSTEM
         }
@@ -361,50 +438,155 @@ class MainActivity : FragmentActivity() {
         hasResumed = savedInstanceState != null && com.liuml.apptimelimiter.update.MainEntryUpdatePolicy.isKnown(mainEntryRevision)
         outboundNavigation = savedInstanceState?.getBoolean("main_outbound_navigation") ?: false
         openStatisticsFromIntent = shouldOpenStatistics(intent)
-        val migrationCoordinator = MigrationCoordinator.get(this)
-        if (!migrationCoordinator.canInitializeRepositories()) {
+        AuthorityStartup.ensureStarted(applicationContext)
+        if (!AuthorityStartup.isReady) {
             setContent {
+                val ready by AuthorityStartup.state.collectAsState()
+                val scope = rememberCoroutineScope()
+                var retrying by remember { mutableStateOf(false) }
+                var retryError by remember { mutableStateOf<MigrationState.Failed?>(null) }
+                LaunchedEffect(ready, retrying) {
+                    if (ready && AuthorityStartup.isReady && !retrying) {
+                        val settings = withContext(Dispatchers.IO) {
+                            RuleRepository(applicationContext).getGlobalSettings()
+                        }
+                        // An explicit locale imported during migration can still require a new
+                        // base context. The usual cold start keeps the existing window.
+                        val activityLanguage = resources.configuration.locales.get(0)?.language
+                        val localeMatches = when (settings.languageMode) {
+                            AppLanguageMode.SYSTEM -> true
+                            AppLanguageMode.ENGLISH -> activityLanguage == Locale.ENGLISH.language
+                            AppLanguageMode.SIMPLIFIED_CHINESE ->
+                                resources.configuration.locales.get(0) == Locale.SIMPLIFIED_CHINESE
+                        }
+                        if (localeMatches) showInitializedHome(settings) else recreate()
+                    }
+                }
                 TimeStopTheme(AppThemeMode.SYSTEM, AppThemeColor.GREEN) {
-                    MigrationGateScreen(
-                        state = migrationCoordinator.state,
-                        onRetry = {
-                            if (BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) {
-                                migrationCoordinator.refreshLegacyExport()
-                            } else {
-                                migrationCoordinator.initialize()
-                            }
-                            recreate()
-                        },
-                    )
+                    // The gate is a failure screen only. While the authority initializes we keep the
+                    // plain themed surface, so startup never flashes a migration page.
+                    val gateFailure = if (ready && !retrying) {
+                        retryError ?: (MigrationCoordinator.get(applicationContext).state as? MigrationState.Failed)
+                    } else {
+                        null
+                    }
+                    if (gateFailure == null) {
+                        Surface(
+                            modifier = Modifier.fillMaxSize(),
+                            color = MaterialTheme.colorScheme.background,
+                        ) {}
+                    } else {
+                        MigrationGateScreen(
+                            state = gateFailure,
+                            onRetry = {
+                                if (!retrying && ready) {
+                                    retrying = true
+                                    scope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                AuthorityStartup.retry(applicationContext)
+                                            }
+                                            retryError = null
+                                        } catch (error: Exception) {
+                                            if (error is kotlinx.coroutines.CancellationException) throw error
+                                            retryError = MigrationState.Failed("initialization_retry_failed")
+                                        } finally {
+                                            retrying = false
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    }
                 }
             }
             return
         }
+        showInitializedHome()
+    }
+
+    private fun showInitializedHome(confirmedSettings: GlobalSettings? = null) {
+        val onboardingRepository = OnboardingRepository(this)
+        val initialOnboardingState = onboardingRepository.loadOrStart()
+        val showOnboardingInitially = !onboardingRepository.isDeferred() && OnboardingPolicy.shouldShow(
+            OnboardingGateInput(
+                status = initialOnboardingState.status,
+                hadPriorRuleStorage = initialOnboardingState.compatibilityBranch,
+            ),
+        )
         if (BuildConfig.MODERN_XPOSED_ENABLED) {
             xposedStatusRepository.initialize(this)
         }
         nonRootStatusRepository = NonRootProtectionStatusRepository.get(this)
         val ruleRepository = RuleRepository(this)
         val diagnosticsRepository = DiagnosticsRepository(this)
+        // A4 P1-2 收尾：镜像裁剪计数由数据层发布，这里异步落诊断。
+        // 不在镜像写入路径里直接写诊断——那会在 RuleRepository 构造期间重入自己。
+        RuleRepository.observeMirrorPruneListener { prunedKeys ->
+            // 镜像同步跑在 UI 线程，诊断写入必须换线程：这里用文件级单线程执行器，
+            // 不依赖 Activity 生命周期，也不会在 Compose/主线程上碰磁盘。
+            MIRROR_PRUNE_DIAGNOSTICS.execute {
+                runCatching {
+                    diagnosticsRepository.appendRateLimited(
+                        level = "WARN",
+                        packageName = packageName,
+                        event = "MIRROR_FIELDS_PRUNED",
+                        stateSignature = "count=$prunedKeys",
+                        message = "count=$prunedKeys reason=unregistered_keys",
+                    )
+                }
+            }
+        }
         val usageStatsRepository = UsageStatsRepository(this)
         val deviceUsageStatsRepository = DeviceUsageStatsRepository(this)
         val installedAppsRepository = InstalledAppsRepository(this)
         val childLockRepository = ChildLockRepository(this)
+        // T07：全局意图仍为开启、但私有 PIN 记录缺失（清数据/还原/迁移异常）时，不再静默写 false。
+        // 保持 childLockEnabled=true 失败关闭（fail-closed），并只按签名记一次诊断事件。
+        // attachBaseContext 已经读过同一份设置，直接复用；读失败时它留空，这里再补读一次。
+        val startupChildLockSettings = confirmedSettings ?: startupSettingsCache ?: ruleRepository.getGlobalSettings()
+        startupSettingsCache = null
         if (
-            ruleRepository.getGlobalSettings().childLockEnabled &&
-            !childLockRepository.isEnabled()
-        ) {
-            ruleRepository.saveGlobalSettings(
-                ruleRepository.getGlobalSettings().copy(childLockEnabled = false),
+            ChildLockIntegrity.isInconsistent(
+                persistedIntentEnabled = startupChildLockSettings.childLockEnabled,
+                lockConfigured = childLockRepository.isEnabled(),
             )
+        ) {
+            val signature = ChildLockIntegrity.diagnosticSignature(
+                persistedIntentEnabled = startupChildLockSettings.childLockEnabled,
+                lockConfigured = false,
+            )
+            val childLockPreferences = getSharedPreferences(UI_PREFERENCES, Context.MODE_PRIVATE)
+            if (
+                ChildLockIntegrity.shouldReport(
+                    childLockPreferences.getString(CHILD_LOCK_INCONSISTENT_SIGNATURE_KEY, null),
+                    signature,
+                )
+            ) {
+                diagnosticsRepository.append(
+                    "WARN",
+                    packageName,
+                    "CHILD_LOCK_STATE_INCONSISTENT",
+                    "$signature;action=fail_closed",
+                )
+                childLockPreferences.edit()
+                    .putString(CHILD_LOCK_INCONSISTENT_SIGNATURE_KEY, signature)
+                    .apply()
+            }
         }
         setContent {
-            val initialSettings = remember { ruleRepository.getGlobalSettings() }
+            val initialSettings = remember { startupChildLockSettings }
+            var onboardingState by remember { mutableStateOf(initialOnboardingState) }
+            var onboardingDismissed by rememberSaveable { mutableStateOf(false) }
+            var onboardingRequested by rememberSaveable { mutableStateOf(false) }
+            var openingOnboarding by remember { mutableStateOf(false) }
+            val onboardingScope = rememberCoroutineScope()
             var themeMode by remember {
                 mutableStateOf(initialSettings.themeMode)
             }
             var themeColor by remember { mutableStateOf(initialSettings.themeColor) }
-            var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+            var appSnapshot by remember { mutableStateOf<ManagementAppSnapshot?>(null) }
+            var appsLoadError by remember { mutableStateOf(false) }
             var appsRefreshing by remember { mutableStateOf(false) }
             var appRefreshRevision by remember { mutableIntStateOf(0) }
             val lifecycleOwner = LocalLifecycleOwner.current
@@ -459,22 +641,56 @@ class MainActivity : FragmentActivity() {
             LaunchedEffect(appRefreshRevision) {
                 appsRefreshing = true
                 try {
-                    apps = withContext(Dispatchers.IO) {
-                        installedAppsRepository.loadLaunchableApps()
+                    appSnapshot = withContext(Dispatchers.IO) {
+                        val loaded = installedAppsRepository.loadLaunchableApps()
+                        ManagementAppSnapshot(loaded,
+                            loaded.associate { it.packageName to ruleRepository.getRule(it.packageName) },
+                            ruleRepository.getGroups(), PortableBackupRepository(applicationContext))
                     }
+                    appsLoadError = false
+                } catch (error: Exception) {
+                    if (error is kotlinx.coroutines.CancellationException) throw error
+                    appsLoadError = true
                 } finally {
                     appsRefreshing = false
                 }
             }
             TimeStopTheme(themeMode, themeColor) {
-                val loadedApps = apps
-                if (loadedApps == null) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator()
+                val loaded = appSnapshot
+                if ((showOnboardingInitially || onboardingRequested) &&
+                    onboardingState.status != com.liuml.apptimelimiter.core.OnboardingStatus.COMPLETED &&
+                    !onboardingDismissed
+                ) {
+                    OnboardingScreen(
+                        initialState = onboardingState,
+                        repository = ruleRepository,
+                        onboardingRepository = onboardingRepository,
+                        installedAppsRepository = installedAppsRepository,
+                        xposedStatusRepository = xposedStatusRepository,
+                        nonRootStatusRepository = nonRootStatusRepository,
+                        onLater = { onboardingDismissed = true },
+                        onCompleted = { _, _ ->
+                            onboardingState = onboardingRepository.load() ?: onboardingState
+                            onboardingDismissed = true
+                        },
+                    )
+                } else if (loaded == null) {
+                    // Loading must paint the same background as the home screen. A transparent
+                    // box exposes the Android window background while the app list is read.
+                    Box(
+                        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (appsLoadError) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                MaterialText("应用和规则读取失败，请重试")
+                                TextButton(onClick = { appRefreshRevision++ }) { MaterialText("重试") }
+                            }
+                        } else CircularProgressIndicator()
                     }
                 } else {
                     TimeLimiterScreen(
-                        loadedApps,
+                        loaded.apps,
                         ruleRepository,
                         diagnosticsRepository,
                         usageStatsRepository,
@@ -482,6 +698,9 @@ class MainActivity : FragmentActivity() {
                         xposedStatusRepository,
                         nonRootStatusRepository,
                         childLockRepository,
+                        initialRules = loaded.rules,
+                        initialGroups = loaded.groups,
+                        portableBackupRepository = loaded.backupRepository,
                         appsRefreshing = appsRefreshing,
                         onRefreshApps = { appRefreshRevision++ },
                         onThemeChanged = { mode, color ->
@@ -491,6 +710,35 @@ class MainActivity : FragmentActivity() {
                         themeColor = themeColor,
                         openStatisticsFromIntent = openStatisticsFromIntent,
                         mainEntryRevision = mainEntryRevision,
+                        onOpenOnboarding = {
+                            if (!openingOnboarding) {
+                                openingOnboarding = true
+                                onboardingScope.launch {
+                                    try {
+                                        val reopened = withContext(Dispatchers.IO) {
+                                            onboardingRepository.resumeOrRestart()
+                                        }
+                                        if (reopened != null) {
+                                            onboardingState = reopened
+                                            onboardingDismissed = false
+                                            onboardingRequested = true
+                                        } else {
+                                            Toast.makeText(this@MainActivity, if (UiLanguage.isEnglish(this@MainActivity))
+                                                "Setup cannot be reopened. The original setup record was kept."
+                                            else "暂时无法重新打开引导，原引导记录已保留。", Toast.LENGTH_LONG).show()
+                                        }
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        Toast.makeText(this@MainActivity, if (UiLanguage.isEnglish(this@MainActivity))
+                                            "Could not load setup. Try again."
+                                        else "读取引导记录失败，请重试。", Toast.LENGTH_LONG).show()
+                                    } finally {
+                                        openingOnboarding = false
+                                    }
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -558,6 +806,13 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+private data class ManagementAppSnapshot(
+    val apps: List<InstalledApp>,
+    val rules: Map<String, AppRule>,
+    val groups: List<AppGroup>,
+    val backupRepository: PortableBackupRepository,
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun TimeLimiterScreen(
@@ -569,48 +824,31 @@ private fun TimeLimiterScreen(
     xposedStatusRepository: XposedStatusRepository,
     nonRootStatusRepository: NonRootProtectionStatusRepository,
     childLockRepository: ChildLockRepository,
+    initialRules: Map<String, AppRule>,
+    initialGroups: List<AppGroup>,
+    portableBackupRepository: PortableBackupRepository,
     appsRefreshing: Boolean,
     onRefreshApps: () -> Unit,
     onThemeChanged: (AppThemeMode, AppThemeColor) -> Unit,
     themeColor: AppThemeColor,
     openStatisticsFromIntent: Boolean,
     mainEntryRevision: Long,
+    onOpenOnboarding: () -> Unit,
 ) {
     val context = LocalContext.current
     val screenScope = rememberCoroutineScope()
-    val deviceAdminRepository = remember(context) { DeviceAdminRepository(context) }
-    var deviceAdminActive by remember { mutableStateOf(deviceAdminRepository.isActive()) }
-    val deviceAdminLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        deviceAdminActive = deviceAdminRepository.isActive()
-        if (!deviceAdminActive) {
-            Toast.makeText(
-                context,
-                localizedText(
-                    context,
-                    "设备管理器未启用，防止直接卸载未生效。请在系统安全设置中确认授权。",
-                    "Device administrator was not enabled. Uninstall protection is inactive; confirm the authorization in Security settings.",
-                ),
-                Toast.LENGTH_LONG,
-            ).show()
-        } else if (result.resultCode != Activity.RESULT_OK) {
-            Toast.makeText(
-                context,
-                localizedText(context, "设备管理器已启用", "Device administrator enabled."),
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-    }
-    val portableBackupRepository = remember(context) { PortableBackupRepository(context) }
     var backupPreview by remember { mutableStateOf<PortableBackupPreview?>(null) }
     var backupPreviewStale by remember { mutableStateOf(false) }
     var backupStatus by remember { mutableStateOf<String?>(null) }
     var showMissingBackupRules by remember { mutableStateOf(false) }
     var pendingMissingBackupRuleDelete by remember { mutableStateOf<String?>(null) }
     var backupRevision by remember { mutableIntStateOf(0) }
-    val missingBackupPackages = remember(apps, backupRevision) {
-        portableBackupRepository.missingConfiguredPackages()
+    var missingBackupPackages by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(apps, backupRevision) {
+        val loaded = withContext(Dispatchers.IO) { runCatching { portableBackupRepository.missingConfiguredPackages() } }
+        loaded.onSuccess { missingBackupPackages = it }.onFailure {
+            backupStatus = localizedText(context, "待安装应用规则读取失败，请重试", "Could not load rules for missing apps. Try again.")
+        }
     }
     val exportBackupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -664,12 +902,18 @@ private fun TimeLimiterScreen(
     val nonRootSnapshot by nonRootStatusRepository.snapshot.collectAsState()
     val nonRootHealthSnapshot by nonRootStatusRepository.healthSnapshot.collectAsState()
     val shizukuRepository = remember(context) { ShizukuExecutionRepository.get(context) }
-    val biometricRecoveryManager = remember(context) { BiometricRecoveryManager(context) }
+    var biometricRecoveryManager by remember(context) { mutableStateOf<BiometricRecoveryManager?>(null) }
+    LaunchedEffect(context) {
+        val initialized = withContext(Dispatchers.IO) { runCatching { BiometricRecoveryManager(context.applicationContext) } }
+        initialized.onSuccess { biometricRecoveryManager = it }.onFailure {
+            Toast.makeText(context, localizedText(context, "生物识别初始化失败，可继续使用 PIN", "Biometric initialization failed. PIN is still available."), Toast.LENGTH_LONG).show()
+        }
+    }
     val shizukuState by shizukuRepository.state.collectAsState()
     val appPackages = remember(apps) { apps.map(InstalledApp::packageName) }
     val rules = remember(appPackages) {
         mutableStateMapOf<String, AppRule>().also { map ->
-            apps.forEach { map[it.packageName] = repository.getRule(it.packageName) }
+            map.putAll(initialRules)
         }
     }
     LaunchedEffect(Unit) {
@@ -697,9 +941,12 @@ private fun TimeLimiterScreen(
     var showFeedbackOptions by remember { mutableStateOf(false) }
     var showFeedbackPreview by remember { mutableStateOf(false) }
     var feedbackDraft by remember { mutableStateOf<FeedbackSender.Draft?>(null) }
-    var showDonation by remember { mutableStateOf(false) }
+    var showDonation by rememberSaveable { mutableStateOf(false) }
+    var donationOpenedFromPrompt by rememberSaveable { mutableStateOf(false) }
+    var showGithubStarPrompt by rememberSaveable { mutableStateOf(false) }
     var showWebDav by remember { mutableStateOf(false) }
     var showWeeklyReport by remember { mutableStateOf(false) }
+    var showPomodoro by remember { mutableStateOf(false) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateResult by remember { mutableStateOf<UpdateCheckResult?>(null) }
     var pendingAutomaticUpdate by remember {
@@ -714,8 +961,10 @@ private fun TimeLimiterScreen(
     LaunchedEffect(openStatisticsFromIntent) {
         if (openStatisticsFromIntent) selectedSection = MainSection.STATS
     }
-    var groups by remember { mutableStateOf(repository.getGroups()) }
+    var groups by remember { mutableStateOf(initialGroups) }
     var editingGroup by remember { mutableStateOf<AppGroup?>(null) }
+    var ruleWriteBusy by remember { mutableStateOf(false) }
+    var ruleWriteError by remember(editingApp?.packageName, editingGroup?.id) { mutableStateOf<String?>(null) }
     var scopeReminderPackages by remember { mutableStateOf<Set<String>>(emptySet()) }
     var scopeRequestInProgress by remember { mutableStateOf(false) }
     var usageRevision by remember { mutableIntStateOf(0) }
@@ -742,23 +991,28 @@ private fun TimeLimiterScreen(
     var showNonRootRepairPrompt by rememberSaveable { mutableStateOf(false) }
     var currentPermissionPromptSignature by rememberSaveable { mutableStateOf("") }
     var suppressCurrentPermissionIssue by rememberSaveable { mutableStateOf(false) }
-    var showDonationPrompt by rememberSaveable {
-        val preferences = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
-        mutableStateOf(
-            VersionAnnouncementPolicy.shouldShow(
-                currentVersionCode = BuildConfig.VERSION_CODE,
-                lastAcknowledgedVersionCode = preferences.getInt(
-                    DONATION_PROMPT_LAST_VERSION_KEY,
-                    -1,
-                ),
-            ),
-        )
-    }
+    var showDonationPrompt by rememberSaveable { mutableStateOf(false) }
     var childLockRevision by remember { mutableIntStateOf(0) }
     val childLockSnapshot = remember(childLockRevision) { childLockRepository.snapshot() }
+    // T07：全局意图为开启但私有 PIN 记录缺失时进入阻断态；保护仍按“已开启”处理（失败关闭）。
+    val childLockStateInconsistent = remember(childLockRevision) {
+        ChildLockIntegrity.isInconsistent(
+            persistedIntentEnabled = repository.getGlobalSettings().childLockEnabled,
+            lockConfigured = childLockRepository.isEnabled(),
+        )
+    }
+    val childLockProtectionActive = childLockSnapshot.enabled || childLockStateInconsistent
+    val childLockCredentialAvailable = remember {
+        DeviceCredentialGate.canAuthenticate(context)
+    }
     var managerUnlocked by remember { mutableStateOf(false) }
     var managerBackgroundAtElapsed by remember { mutableStateOf<Long?>(null) }
     var showManagerPinPrompt by remember { mutableStateOf(false) }
+    // 状态异常时一进管理端就把“重建 PIN”提示摆出来，避免家长只看到被阻断的入口却不知道原因。
+    // 键为布尔值：用户取消后不会再自动弹出，只有再次点击受保护入口时才重新出现。
+    LaunchedEffect(childLockStateInconsistent) {
+        if (childLockStateInconsistent) showManagerPinPrompt = true
+    }
     var showChildPinSetup by remember { mutableStateOf(false) }
     var childPinSaveInProgress by remember { mutableStateOf(false) }
     var pendingChildLockAction by remember { mutableStateOf<String?>(null) }
@@ -788,6 +1042,44 @@ private fun TimeLimiterScreen(
         Unit
     }
 
+    // T07：重建 PIN 前的设备凭据闸门；验证不了只提示“需联系设备管理员”，不提供无凭据通道。
+    val requestChildLockRebuild: (String) -> Unit = rebuild@{ source ->
+        val activity = context as? FragmentActivity
+        if (activity == null || !childLockCredentialAvailable) {
+            diagnosticsRepository.append(
+                "WARN",
+                context.packageName,
+                "CHILD_LOCK_REBUILD_AUTH",
+                "source=$source,decision=${ChildLockRebuildPolicy.Decision.DENIED_NO_CREDENTIAL.name}",
+            )
+            Toast.makeText(
+                context,
+                context.getString(R.string.child_lock_rebuild_unavailable),
+                Toast.LENGTH_LONG,
+            ).show()
+            return@rebuild
+        }
+        DeviceCredentialGate.authenticate(
+            activity,
+            context.getString(R.string.child_lock_credential_title),
+            context.getString(R.string.child_lock_credential_subtitle),
+        ) { result ->
+            val decision = ChildLockRebuildPolicy.decide(result)
+            diagnosticsRepository.append(
+                if (decision == ChildLockRebuildPolicy.Decision.ALLOWED) "INFO" else "WARN",
+                context.packageName,
+                "CHILD_LOCK_REBUILD_AUTH",
+                "source=$source,decision=${decision.name}",
+            )
+            if (decision == ChildLockRebuildPolicy.Decision.ALLOWED) {
+                showManagerPinPrompt = false
+                pendingProtectedAction = null
+                pendingChildLockAction = "rebuild_setup"
+                showChildPinSetup = true
+            }
+        }
+    }
+
     LaunchedEffect(childLockRevision) {
         if (childLockRevision > 0 && BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) {
             withContext(Dispatchers.IO) {
@@ -814,14 +1106,14 @@ private fun TimeLimiterScreen(
         val uiPreferences = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
         val nowMillis = System.currentTimeMillis()
         val settings = repository.getGlobalSettings()
+        val lastCheckAtMillis = uiPreferences.getLong(AUTOMATIC_UPDATE_LAST_CHECK_AT_KEY, 0L)
+        val checkFailures = uiPreferences.getInt(AUTOMATIC_UPDATE_FAILURE_COUNT_KEY, 0)
         if (
             AutomaticUpdatePolicy.shouldCheck(
                 enabled = settings.automaticUpdateCheckEnabled,
                 nowMillis = nowMillis,
-                lastCheckAtMillis = uiPreferences.getLong(
-                    AUTOMATIC_UPDATE_LAST_CHECK_AT_KEY,
-                    0L,
-                ),
+                lastCheckAtMillis = lastCheckAtMillis,
+                consecutiveFailures = checkFailures,
             ) && (com.liuml.apptimelimiter.update.MainEntryUpdatePolicy.claim(mainEntryRevision) || UpdateChecker.isChecking())
         ) {
             android.util.Log.i("TimeStopUpdate", "main_entry=$mainEntryRevision")
@@ -830,11 +1122,15 @@ private fun TimeLimiterScreen(
                     if (continuation.isActive) continuation.resumeWith(Result.success(value))
                 }
             }
-                if (result !is UpdateCheckResult.Error) {
-                    uiPreferences.edit()
-                        .putLong(AUTOMATIC_UPDATE_LAST_CHECK_AT_KEY, System.currentTimeMillis())
-                        .apply()
-                }
+                // 无论成功还是失败都记录本次尝试时间：失败时由 AutomaticUpdatePolicy 退避重试，
+                // 成功时进入 24 小时静默期。
+                uiPreferences.edit()
+                    .putLong(AUTOMATIC_UPDATE_LAST_CHECK_AT_KEY, System.currentTimeMillis())
+                    .putInt(
+                        AUTOMATIC_UPDATE_FAILURE_COUNT_KEY,
+                        if (result is UpdateCheckResult.Error) checkFailures + 1 else 0,
+                    )
+                    .apply()
                 if (result is UpdateCheckResult.Available) {
                     if (checkingUpdate || updateResult != null) return@LaunchedEffect
                     val promptNow = System.currentTimeMillis()
@@ -866,6 +1162,7 @@ private fun TimeLimiterScreen(
             showAbout ||
             showFeedbackOptions ||
             showDonation ||
+            showGithubStarPrompt ||
             showWebDav ||
             checkingUpdate ||
             updateResult != null ||
@@ -925,14 +1222,14 @@ private fun TimeLimiterScreen(
             (showSystemApps || !app.isSystemApp) &&
             (!onlyEnabled || rules[app.packageName]?.let {
                 app.packageName !in groupByPackage &&
-                    (it.enabled || it.sessionPlanningEnabled)
+                    it.enabled
             } == true || app.packageName in activeGroupPackages) &&
                 (search.isBlank() || app.label.contains(search, true) || app.packageName.contains(search, true))
         }.sortedWith(
             compareByDescending<InstalledApp> {
                 rules[it.packageName]?.let { rule ->
                     it.packageName !in groupByPackage &&
-                        (rule.enabled || rule.sessionPlanningEnabled)
+                        rule.enabled
                 } == true || it.packageName in activeGroupPackages
             }
                 .thenBy { it.label.lowercase() },
@@ -941,15 +1238,21 @@ private fun TimeLimiterScreen(
     val enabledPackages = remember(rules.toMap(), groupByPackage, activeGroupPackages) {
         rules.values.filter {
             it.packageName !in groupByPackage &&
-                (it.enabled || it.sessionPlanningEnabled)
+                it.enabled
         }
             .map(AppRule::packageName)
             .toSet() + activeGroupPackages
     }
+    val pomodoroManagedApps = remember(apps, enabledPackages) {
+        val installed = apps.associateBy(InstalledApp::packageName)
+        enabledPackages.sorted().map { packageName ->
+            installed[packageName] ?: InstalledApp(packageName, packageName, false)
+        }
+    }
     val hookFeaturePackages = remember(rules.toMap(), groupByPackage, activeGroupPackages) {
         rules.values.filter {
             it.packageName !in groupByPackage &&
-                (it.enabled || it.sessionPlanningEnabled)
+                it.enabled
         }
             .map(AppRule::packageName)
             .toSet() + activeGroupPackages
@@ -1281,8 +1584,37 @@ private fun TimeLimiterScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     val sensitiveManagerScreenOpen = showSettings || editingApp != null || editingGroup != null
-    LaunchedEffect(sensitiveManagerScreenOpen, childLockSnapshot.enabled, managerUnlocked) {
-        if (sensitiveManagerScreenOpen && childLockSnapshot.enabled && !managerUnlocked) {
+    val canShowSupportPrompt = selectedSection == MainSection.HOME && !anotherDialogVisible &&
+        pendingMigrationUpdate == null && pendingAutomaticUpdate == null
+    LaunchedEffect(appResumeRevision, canShowSupportPrompt) {
+        if (!canShowSupportPrompt) return@LaunchedEffect
+        delay(1_500L)
+        if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return@LaunchedEffect
+        val prefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        val lastVersion = prefs.getInt(DONATION_PROMPT_LAST_VERSION_KEY, -1)
+        val lastPromptAt = prefs.getLong(DONATION_PROMPT_LAST_SHOWN_AT_KEY, 0L)
+        val lastDrawAt = prefs.getLong(DONATION_PROMPT_LAST_DRAW_AT_KEY, 0L)
+        val versionPrompt = lastVersion in 1 until BuildConfig.VERSION_CODE ||
+            (lastVersion == -1 && runCatching {
+                @Suppress("DEPRECATION")
+                val info = context.packageManager.getPackageInfo(context.packageName, 0)
+                info.lastUpdateTime > info.firstInstallTime
+            }.getOrDefault(false))
+        val randomEligible = !versionPrompt &&
+            com.liuml.apptimelimiter.core.SupportPromptPolicy.canDraw(now, lastPromptAt, lastDrawAt)
+        val shouldShow = versionPrompt || (randomEligible && kotlin.random.Random.nextInt(10) == 0)
+        val edit = prefs.edit()
+        if (lastVersion != BuildConfig.VERSION_CODE) {
+            edit.putInt(DONATION_PROMPT_LAST_VERSION_KEY, BuildConfig.VERSION_CODE)
+        }
+        if (shouldShow || lastPromptAt == 0L) edit.putLong(DONATION_PROMPT_LAST_SHOWN_AT_KEY, now)
+        if (randomEligible) edit.putLong(DONATION_PROMPT_LAST_DRAW_AT_KEY, now)
+        edit.apply()
+        showDonationPrompt = shouldShow
+    }
+    LaunchedEffect(sensitiveManagerScreenOpen, childLockProtectionActive, managerUnlocked) {
+        if (sensitiveManagerScreenOpen && childLockProtectionActive && !managerUnlocked) {
             showManagerPinPrompt = true
         }
     }
@@ -1337,10 +1669,11 @@ private fun TimeLimiterScreen(
         if (decision.shouldShow) {
             currentPermissionPromptSignature = decision.signature
             suppressCurrentPermissionIssue = false
+            // T38：只是提示节流记录；丢失不改变任何管控判定，只让修复提示再出现一次，故用 apply()。
             uiPrefs.edit()
                 .putString(NON_ROOT_REPAIR_LAST_SHOWN_SIGNATURE_KEY, decision.signature)
                 .putLong(NON_ROOT_REPAIR_LAST_SHOWN_AT_KEY, System.currentTimeMillis())
-                .commit()
+                .apply()
             if (currentSettings.diagnosticsEnabled) {
                 diagnosticsRepository.append(
                     "INFO",
@@ -1479,6 +1812,12 @@ private fun TimeLimiterScreen(
         }
     }
 
+    if (showPomodoro) {
+        BackHandler { showPomodoro = false }
+        PomodoroScreen(repository, pomodoroManagedApps) { showPomodoro = false }
+        return@TimeLimiterScreen
+    }
+
     if (showWeeklyReport) {
         WeeklyReportScreen(
             apps = statisticsApps,
@@ -1584,6 +1923,7 @@ private fun TimeLimiterScreen(
                 },
                 onOpenGuide = { showSetupGuide = true },
                 onOpenLogs = { showLogs = true },
+                onOpenPomodoro = { showPomodoro = true },
             )
 
             MainSection.APPS -> PullToRefreshBox(
@@ -1634,6 +1974,9 @@ private fun TimeLimiterScreen(
                         groupName = groupByPackage[app.packageName]?.let { group ->
                             if (group.enabled) group.name else "${group.name}（已停用）"
                         },
+                        controlled = com.liuml.apptimelimiter.core.RuleActivationPolicy.hasEffectiveRule(
+                            rule, groupByPackage[app.packageName],
+                        ),
                         hookState = hookStatusByPackage[app.packageName]
                             ?: ManagedAppHookState.COMPATIBILITY_PENDING,
                         showHookIssue = HookStatusPresentationPolicy.shouldShowAppIssue(
@@ -1641,11 +1984,9 @@ private fun TimeLimiterScreen(
                             state = hookStatusByPackage[app.packageName]
                                 ?: ManagedAppHookState.COMPATIBILITY_PENDING,
                         ),
-                        onClick = {
-                            groupByPackage[app.packageName]?.let { editingGroup = it }
-                                ?: run { editingApp = app }
-                        },
+                        onClick = { if (!ruleWriteBusy) editingApp = app },
                         onToggle = { enabled ->
+                            if (ruleWriteBusy) return@AppRow
                             groupByPackage[app.packageName]?.let {
                                 editingGroup = it
                                 return@AppRow
@@ -1654,35 +1995,29 @@ private fun TimeLimiterScreen(
                                 editingApp = app
                             } else {
                                 val disableRule: () -> Unit = action@{
-                                    val updated = rule.copy(
-                                        enabled = false,
-                                        sessionPlanningEnabled = false,
-                                    )
-                                    if (!repository.save(updated)) {
-                                        Toast.makeText(
-                                            context,
-                                            localizedText(
-                                                context,
-                                                "规则保存失败，请重试",
-                                                "Failed to save the rule. Try again.",
-                                            ),
-                                            Toast.LENGTH_LONG,
-                                        ).show()
-                                        return@action
+                                    if (ruleWriteBusy) return@action
+                                    ruleWriteBusy = true
+                                    screenScope.launch {
+                                        try {
+                                            val result = persistEditorChange(
+                                                write = { repository.save(rule.copy(enabled = false)) },
+                                                reload = { repository.getRule(app.packageName) },
+                                                afterWrite = {
+                                                    if (repository.getGlobalSettings().diagnosticsEnabled) {
+                                                        diagnosticsRepository.append("INFO", app.packageName, "RULE_SAVED", "规则已停用")
+                                                    }
+                                                    scopeSyncCoordinator.notifyConfigurationChanged()
+                                                },
+                                            )
+                                            val error = result.error(context, R.string.editor_action_disable_rule)
+                                            if (error == null) {
+                                                rules[app.packageName] = checkNotNull(result.value)
+                                                usageRevision++
+                                            } else Toast.makeText(context, error, Toast.LENGTH_LONG).show()
+                                        } finally { ruleWriteBusy = false }
                                     }
-                                    if (repository.getGlobalSettings().diagnosticsEnabled) {
-                                        diagnosticsRepository.append(
-                                            "INFO",
-                                            app.packageName,
-                                            "RULE_SAVED",
-                                            "规则已停用",
-                                        )
-                                    }
-                                    rules[app.packageName] = repository.getRule(app.packageName)
-                                    scopeSyncCoordinator.notifyConfigurationChanged()
-                                    usageRevision++
                                 }
-                                if (childLockSnapshot.enabled && !managerUnlocked) {
+                                if (childLockProtectionActive && !managerUnlocked) {
                                     pendingProtectedAction = disableRule
                                     showManagerPinPrompt = true
                                 } else {
@@ -1701,12 +2036,12 @@ private fun TimeLimiterScreen(
                 apps = apps,
                 usageByGroupId = groupUsageById,
                 onAdd = {
-                    editingGroup = AppGroup(
+                    if (!ruleWriteBusy) editingGroup = AppGroup(
                         id = repository.newGroupId(),
                         name = "新分组",
                     )
                 },
-                onEdit = { editingGroup = it },
+                onEdit = { if (!ruleWriteBusy) editingGroup = it },
             )
 
             MainSection.STATS -> UsageStatisticsScreen(
@@ -1734,17 +2069,14 @@ private fun TimeLimiterScreen(
                     usageRevision++
                 },
                 onDateChange = { statisticsDateText = it.toString() },
-                onOpenApp = { app ->
-                    groupByPackage[app.packageName]?.let { editingGroup = it }
-                        ?: run { editingApp = app }
-                },
+                onOpenApp = { app -> if (!ruleWriteBusy) editingApp = app },
                 onClear = {
                     val clearAction = {
                         usageStatsRepository.clearAll()
                         usageRevision++
                         Unit
                     }
-                    if (childLockSnapshot.enabled && !managerUnlocked) {
+                    if (childLockProtectionActive && !managerUnlocked) {
                         pendingProtectedAction = clearAction
                         showManagerPinPrompt = true
                     } else {
@@ -1755,78 +2087,108 @@ private fun TimeLimiterScreen(
         }
     }
 
-    editingApp?.takeIf { !childLockSnapshot.enabled || managerUnlocked }?.let { app ->
-        RuleDialog(
-            app = app,
-            initialRule = rules.getValue(app.packageName),
-            onDismiss = { editingApp = null },
-            onSave = saveRule@{ configuredRule ->
-                if (!repository.save(configuredRule)) {
-                    Toast.makeText(
-                        context,
-                        localizedText(
-                            context,
-                            "规则保存失败，请重试",
-                            "Failed to save the rule. Try again.",
-                        ),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    return@saveRule
-                }
-                if (repository.getGlobalSettings().diagnosticsEnabled) {
-                    diagnosticsRepository.append(
-                        "INFO",
-                        app.packageName,
-                        "RULE_SAVED",
-                        "enabled=${configuredRule.enabled}, sessionPlanning=${configuredRule.sessionPlanningEnabled}, daily=${configuredRule.dailyEnabled}/${configuredRule.dailyLimitSeconds}s, perLaunch=${configuredRule.perLaunchEnabled}/${configuredRule.perLaunchLimitSeconds}s, schedule=${configuredRule.scheduleEnabled}/${configuredRule.scheduleMode}/${configuredRule.scheduleWindows.size}, cooldown=${configuredRule.cooldownEnabled}/${configuredRule.cooldownSeconds}s",
-                    )
-                }
-                rules[app.packageName] = repository.getRule(app.packageName)
-                scopeSyncCoordinator.notifyConfigurationChanged()
-                scheduleWebDavUpload(context)
-                editingApp = null
-            },
-        )
+    editingApp?.takeIf { !childLockProtectionActive || managerUnlocked }?.let { app ->
+        val assignedGroup = groupByPackage[app.packageName]
+        if (assignedGroup != null) {
+            GroupMemberDetailsDialog(
+                app = app,
+                group = assignedGroup,
+                onDismiss = { editingApp = null },
+                onEditGroup = { editingApp = null; editingGroup = assignedGroup },
+            )
+        } else {
+            RuleDialog(
+                app = app,
+                initialRule = rules.getValue(app.packageName),
+                asPage = true,
+                onDismiss = { editingApp = null },
+                saving = ruleWriteBusy,
+                saveError = ruleWriteError,
+                onSave = saveRule@{ configuredRule ->
+                    if (ruleWriteBusy) return@saveRule
+                    ruleWriteBusy = true
+                    ruleWriteError = null
+                    val submittedDay = LocalDate.now()
+                    screenScope.launch {
+                        try {
+                            val result = persistEditorChange(
+                                write = { LocalDate.now() == submittedDay && repository.save(configuredRule) },
+                                reload = { repository.getRule(app.packageName) },
+                                afterWrite = {
+                                    if (repository.getGlobalSettings().diagnosticsEnabled) {
+                                        diagnosticsRepository.append("INFO", app.packageName, "RULE_SAVED",
+                                            "enabled=${configuredRule.enabled}, daily=${configuredRule.dailyEnabled}, perLaunch=${configuredRule.perLaunchEnabled}, schedule=${configuredRule.scheduleEnabled}")
+                                    }
+                                    scopeSyncCoordinator.notifyConfigurationChanged()
+                                    scheduleWebDavUpload(context)
+                                },
+                            )
+                            ruleWriteError = result.error(context, R.string.editor_action_save_rule)
+                            ruleWriteError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                            if (ruleWriteError == null) {
+                                rules[app.packageName] = checkNotNull(result.value)
+                                usageRevision++
+                                editingApp = null
+                            }
+                        } finally { ruleWriteBusy = false }
+                    }
+                },
+            )
+        }
     }
 
-    editingGroup?.takeIf { !childLockSnapshot.enabled || managerUnlocked }?.let { group ->
+    editingGroup?.takeIf { !childLockProtectionActive || managerUnlocked }?.let { group ->
         GroupEditorDialog(
             initialGroup = group,
             apps = selectableApps,
             groups = groups,
             rules = rules.toMap(),
-            onDismiss = { editingGroup = null },
-            onSave = { updated ->
-                if (repository.saveGroup(updated)) {
-                    groups = repository.getGroups()
-                    scopeSyncCoordinator.notifyConfigurationChanged()
-                    scheduleWebDavUpload(context)
-                    editingGroup = null
-                    usageRevision++
-                } else {
-                    Toast.makeText(
-                        context,
-                        localizedText(
-                            context,
-                            "保存失败：应用可能已有个人设置或属于其他分组",
-                            "Save failed: an app may have personal settings or belong to another group",
-                        ),
-                        Toast.LENGTH_LONG,
-                    ).show()
+            onDismiss = { if (!ruleWriteBusy) editingGroup = null },
+            saving = ruleWriteBusy,
+            saveError = ruleWriteError,
+            onSave = saveGroup@{ updated ->
+                if (ruleWriteBusy) return@saveGroup
+                ruleWriteBusy = true
+                ruleWriteError = null
+                screenScope.launch {
+                    try {
+                        val result = persistEditorChange(
+                            write = { repository.saveGroup(updated) },
+                            reload = { repository.getGroups() },
+                            afterWrite = {
+                                scopeSyncCoordinator.notifyConfigurationChanged()
+                                scheduleWebDavUpload(context)
+                            },
+                        )
+                        ruleWriteError = result.error(context, R.string.editor_action_save_group)
+                        ruleWriteError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                        if (ruleWriteError == null) {
+                            groups = checkNotNull(result.value)
+                            editingGroup = null
+                            usageRevision++
+                        }
+                    } finally { ruleWriteBusy = false }
                 }
             },
-            onDelete = {
-                if (repository.deleteGroup(group.id)) {
-                    groups = repository.getGroups()
-                    scopeSyncCoordinator.notifyConfigurationChanged()
-                    editingGroup = null
-                    usageRevision++
-                } else {
-                    Toast.makeText(
-                        context,
-                        localizedText(context, "删除分组失败", "Failed to delete group"),
-                        Toast.LENGTH_LONG,
-                    ).show()
+            onDelete = deleteGroup@{
+                if (ruleWriteBusy) return@deleteGroup
+                ruleWriteBusy = true
+                ruleWriteError = null
+                screenScope.launch {
+                    try {
+                        val result = persistEditorChange(
+                            write = { repository.deleteGroup(group.id) },
+                            reload = { repository.getGroups() },
+                            afterWrite = { scopeSyncCoordinator.notifyConfigurationChanged() },
+                        )
+                        ruleWriteError = result.error(context, R.string.editor_action_delete_group)
+                        ruleWriteError?.let { Toast.makeText(context, it, Toast.LENGTH_LONG).show() }
+                        if (ruleWriteError == null) {
+                            groups = checkNotNull(result.value)
+                            editingGroup = null
+                            usageRevision++
+                        }
+                    } finally { ruleWriteBusy = false }
                 }
             },
         )
@@ -1837,7 +2199,7 @@ private fun TimeLimiterScreen(
             repository = diagnosticsRepository,
             onFeedback = { showFeedbackOptions = true },
             onClear = { clear ->
-                if (childLockSnapshot.enabled && !managerUnlocked) {
+                if (childLockProtectionActive && !managerUnlocked) {
                     showLogs = false
                     pendingProtectedAction = clear
                     showManagerPinPrompt = true
@@ -1849,12 +2211,21 @@ private fun TimeLimiterScreen(
         )
     }
 
-    if (showSettings && (!childLockSnapshot.enabled || managerUnlocked)) {
-        SettingsDialog(
-            initialSettings = repository.getGlobalSettings().copy(
+    if (showSettings && (!childLockProtectionActive || managerUnlocked)) {
+        // 读一次设置要解析两个 SharedPreferences 文件，外加一次 getComponentEnabledSetting 的 binder
+        // 往返；放在组合体里，切分类、拖滑块任何 rememberSaveable 变化都会重读一遍。这里按“打开设置页”
+        // 记忆，关闭后槽位随之释放，下次打开重新读。
+        val settingsDialogSeed = remember(showSettings) {
+            repository.getGlobalSettings().copy(
                 launcherIconHidden = LauncherIconController.isHidden(context),
-            ),
+            )
+        }
+        SettingsDialog(
+            initialSettings = settingsDialogSeed,
             childLockSnapshot = childLockSnapshot,
+            childLockStateInconsistent = childLockStateInconsistent,
+            childLockRebuildAvailable = childLockCredentialAvailable,
+            onRebuildChildLock = { requestChildLockRebuild("settings_banner") },
             xposedAvailable = xposedSettingsAvailable,
             usageAccessGranted = usageAccessGranted,
             accessibilityEnabled = nonRootSnapshot.accessibilityEnabled,
@@ -1866,7 +2237,6 @@ private fun TimeLimiterScreen(
             xposedFrameworkConnected = xposedSnapshot.connected,
             xposedSnapshotStale = xposedSnapshot.stale,
             scopeSyncSnapshot = scopeSyncSnapshot,
-            deviceAdminActive = deviceAdminActive,
             missingBackupPackages = missingBackupPackages,
             backupStatus = backupStatus,
             onDismiss = {
@@ -1925,6 +2295,7 @@ private fun TimeLimiterScreen(
                     ),
                 )
             },
+            onOpenOnboarding = onOpenOnboarding,
             onRefreshProtectionStatus = {
                 xposedStatusRepository.initialize(context)
                 xposedStatusRepository.refresh()
@@ -1942,7 +2313,9 @@ private fun TimeLimiterScreen(
             },
             onRequestScope = { packages ->
                 scopeRequestInProgress = true
-                scopeSyncCoordinator.syncNow { result ->
+                // T-SCOPE：人工申请要先丢掉“本代次已自动申请过”的记录，
+                // 否则自动申请被跳过时这个入口也救不回来。
+                scopeSyncCoordinator.retryScopeRequests { result ->
                     scopeRequestInProgress = false
                     if (result.errorMessage != null) {
                         scopeReminderPackages = packages
@@ -1969,11 +2342,12 @@ private fun TimeLimiterScreen(
                 }
             },
             onRestorePermissionPrompts = {
+                // T38：清除“已忽略修复提示”的记录；丢失只是提示重新出现，属 UI 偏好，故用 apply()。
                 context.getSharedPreferences("ui", Context.MODE_PRIVATE).edit()
                     .remove(NON_ROOT_REPAIR_SUPPRESSED_SIGNATURES_KEY)
                     .remove(NON_ROOT_REPAIR_LAST_SHOWN_SIGNATURE_KEY)
                     .remove(NON_ROOT_REPAIR_LAST_SHOWN_AT_KEY)
-                    .commit()
+                    .apply()
                 Toast.makeText(
                     context,
                     localizedText(context, "权限提醒已恢复", "Permission reminders restored"),
@@ -2049,29 +2423,6 @@ private fun TimeLimiterScreen(
                         Toast.LENGTH_LONG,
                     ).show()
                 }
-            },
-            onEnableDeviceAdmin = {
-                if (deviceAdminRepository.canActivate()) {
-                    runCatching {
-                        deviceAdminLauncher.launch(deviceAdminRepository.activationIntent())
-                    }.onFailure {
-                        Toast.makeText(
-                            context,
-                            localizedText(context, "无法打开设备管理器，请在系统设置中手动开启", "Unable to open device administrator; enable it in system settings."),
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                } else {
-                    Toast.makeText(
-                        context,
-                        localizedText(context, "当前系统不支持直接打开设备管理器，请打开系统安全设置", "This system cannot open device administrator directly; open Security settings."),
-                        Toast.LENGTH_LONG,
-                    ).show()
-                    runCatching { deviceAdminLauncher.launch(deviceAdminRepository.activationIntent()) }
-                }
-            },
-            onDisableDeviceAdmin = {
-                deviceAdminActive = deviceAdminRepository.disable()
             },
             onSave = saveSettings@{ settings ->
                 val previousSettings = repository.getGlobalSettings().copy(
@@ -2335,8 +2686,15 @@ private fun TimeLimiterScreen(
                                 backupStatus = previewWording.error(result.reason)
                             }
                             if (result is PortableBackupOperationResult.Success) {
-                                groups = repository.getGroups()
-                                apps.forEach { app -> rules[app.packageName] = repository.getRule(app.packageName) }
+                                val refreshed = withContext(Dispatchers.IO) { runCatching {
+                                    repository.getGroups() to apps.associate { it.packageName to repository.getRule(it.packageName) }
+                                } }
+                                refreshed.onSuccess { (loadedGroups, loadedRules) ->
+                                    groups = loadedGroups
+                                    rules.putAll(loadedRules)
+                                }.onFailure {
+                                    backupStatus = localizedText(context, "已导入，但列表刷新失败，请重新打开页面", "Imported, but the list could not refresh. Reopen this screen.")
+                                }
                                 backupRevision++
                                 usageRevision++
                                 scopeSyncCoordinator.notifyConfigurationChanged()
@@ -2499,49 +2857,45 @@ private fun TimeLimiterScreen(
 
     if (showDonation) {
         DonationDialog(
-            onDismiss = { showDonation = false },
+            onDismiss = {
+                showDonation = false
+                showGithubStarPrompt = donationOpenedFromPrompt
+                donationOpenedFromPrompt = false
+            },
             onOpenAlipay = {
-                if (openAlipayDonation(context)) showDonation = false
+                if (openAlipayDonation(context)) {
+                    showDonation = false
+                    donationOpenedFromPrompt = false
+                }
             },
             onOpenWechat = {
-                if (openWechatDonation(context)) showDonation = false
+                if (openWechatDonation(context)) {
+                    showDonation = false
+                    donationOpenedFromPrompt = false
+                }
             },
         )
     }
 
     if (showWebDav) {
         WebDavDialog(
-            initial = WebDavSettingsRepository(context).load(),
+            onLoad = { withContext(Dispatchers.IO) { runCatching { WebDavSettingsRepository(context).load() } } },
             languageMode = currentSettings.languageMode,
             onDismiss = { showWebDav = false },
             onSave = { config ->
-                if (!WebDavSettingsRepository(context).save(config)) {
-                    Toast.makeText(context, "WebDAV 配置保存失败", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(context, "WebDAV 配置已保存", Toast.LENGTH_SHORT).show()
+                withContext(Dispatchers.IO) {
+                    WebDavSettingsRepository(context).save(config)
                 }
             },
             onSync = { config ->
-                Thread {
-                    val result = WebDavRepository(context).upload(
-                        WebDavConfig(config.endpoint, config.username, config.password, config.syncPassword.toCharArray()),
-                    )
-                    Handler(Looper.getMainLooper()).post {
-                        Toast.makeText(
-                            context,
-                            if (result is WebDavResult.Success) "WebDAV 上传成功" else "WebDAV 同步失败",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                }.start()
+                ManagementWebDavWorker.runManual {
+                    withWebDavCredentials(config) { WebDavRepository(context.applicationContext).upload(it) }
+                } ?: WebDavResult.Failure("webdav_busy")
             },
-            onDownload = { config, onResult ->
-                Thread {
-                    val result = WebDavRepository(context).download(
-                        WebDavConfig(config.endpoint, config.username, config.password, config.syncPassword.toCharArray()),
-                    )
-                    Handler(Looper.getMainLooper()).post { onResult(result) }
-                }.start()
+            onDownload = { config ->
+                ManagementWebDavWorker.runManual {
+                    withWebDavCredentials(config) { WebDavRepository(context.applicationContext).download(it) }
+                } ?: Result.failure(IllegalStateException("webdav_busy"))
             },
             onApplyRemote = { backup ->
                 screenScope.launch {
@@ -2663,10 +3017,11 @@ private fun TimeLimiterScreen(
         FeatureIntroDialog(
             onClose = { doNotShowAgain ->
                 if (doNotShowAgain) {
+                    // T38：引导已读标记；丢失只会再看一次引导，属 UI 偏好，故用 apply()。
                     context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                         .edit()
                         .putBoolean(FEATURE_INTRO_DISABLED_KEY, true)
-                        .commit()
+                        .apply()
                 }
                 showFeatureIntro = false
             },
@@ -2676,10 +3031,11 @@ private fun TimeLimiterScreen(
             onJoinTelegram = { openTelegramGroup(context) },
             onJoinQq = { openQqGroup(context) },
             onClose = { joinGroup ->
+                // T38：内测邀请已读版本号；丢失只会再邀请一次，属 UI 偏好，故用 apply()。
                 context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                     .edit()
                     .putInt(BETA_INVITE_LAST_VERSION_KEY, BuildConfig.VERSION_CODE)
-                    .commit()
+                    .apply()
                 showBetaInvite = false
             },
         )
@@ -2690,6 +3046,7 @@ private fun TimeLimiterScreen(
         AlertDialog(
             onDismissRequest = {
                 if (suppressCurrentPermissionIssue && currentPermissionPromptSignature.isNotBlank()) {
+                    // T38：忽略名单（用户点过“不再提示”）；丢失只是提示重新出现，不涉及授权，故用 apply()。
                     val uiPrefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                     uiPrefs.edit().putStringSet(
                         NON_ROOT_REPAIR_SUPPRESSED_SIGNATURES_KEY,
@@ -2700,7 +3057,7 @@ private fun TimeLimiterScreen(
                             ).orEmpty(),
                             currentPermissionPromptSignature,
                         ),
-                    ).commit()
+                    ).apply()
                 }
                 showNonRootRepairPrompt = false
             },
@@ -2772,6 +3129,7 @@ private fun TimeLimiterScreen(
                             suppressCurrentPermissionIssue &&
                             currentPermissionPromptSignature.isNotBlank()
                         ) {
+                            // T38：忽略名单（用户点过“不再提示”）；丢失只是提示重新出现，不涉及授权，故用 apply()。
                             val uiPrefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                             uiPrefs.edit().putStringSet(
                                 NON_ROOT_REPAIR_SUPPRESSED_SIGNATURES_KEY,
@@ -2782,7 +3140,7 @@ private fun TimeLimiterScreen(
                                     ).orEmpty(),
                                     currentPermissionPromptSignature,
                                 ),
-                            ).commit()
+                            ).apply()
                         }
                         if (currentSettings.diagnosticsEnabled) {
                             diagnosticsRepository.append(
@@ -2833,6 +3191,7 @@ private fun TimeLimiterScreen(
                         suppressCurrentPermissionIssue &&
                         currentPermissionPromptSignature.isNotBlank()
                     ) {
+                        // T38：忽略名单（用户点过“不再提示”）；丢失只是提示重新出现，不涉及授权，故用 apply()。
                         val uiPrefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                         uiPrefs.edit().putStringSet(
                             NON_ROOT_REPAIR_SUPPRESSED_SIGNATURES_KEY,
@@ -2843,7 +3202,7 @@ private fun TimeLimiterScreen(
                                 ).orEmpty(),
                                 currentPermissionPromptSignature,
                             ),
-                        ).commit()
+                        ).apply()
                     }
                     if (currentSettings.diagnosticsEnabled) {
                         diagnosticsRepository.append(
@@ -2869,26 +3228,34 @@ private fun TimeLimiterScreen(
     } else if (showDonationPrompt) {
         DonationPromptDialog(
             onSupport = {
-                acknowledgeDonationPrompt(context)
                 showDonationPrompt = false
+                donationOpenedFromPrompt = true
                 showDonation = true
             },
             onLater = {
-                acknowledgeDonationPrompt(context)
                 showDonationPrompt = false
+                showGithubStarPrompt = true
             },
+        )
+    } else if (showGithubStarPrompt) {
+        GithubStarPromptDialog(
+            onOpenGithub = {
+                showGithubStarPrompt = false
+                openUrl(context, SUPPORT_GITHUB_REPOSITORY_URL)
+            },
+            onDismiss = { showGithubStarPrompt = false },
         )
     }
 
-    if (showManagerPinPrompt) {
+    if (showManagerPinPrompt && childLockSnapshot.enabled) {
         ChildLockPinDialog(
             title = localizedText(context, "验证家长 PIN", "Verify parent PIN"),
             repository = childLockRepository,
-            onBiometricRecovery = if (childLockSnapshot.biometricRecoveryEnabled) {
+            onBiometricRecovery = if (childLockSnapshot.biometricRecoveryEnabled && biometricRecoveryManager != null) {
                 {
                     val activity = context as? FragmentActivity
                     if (activity != null) {
-                        biometricRecoveryManager.authenticate(
+                        biometricRecoveryManager?.authenticate(
                             activity,
                             localizedText(context, "找回管控锁", "Recover Control Lock"),
                             localizedText(
@@ -2935,33 +3302,48 @@ private fun TimeLimiterScreen(
                 managerUnlocked = true
                 showManagerPinPrompt = false
                 when (pendingChildLockAction) {
-                    "disable" -> {
-                        val privateCleared = childLockRepository.disableAfterAuthentication()
-                        val saved = privateCleared && repository.saveGlobalSettings(
-                            repository.getGlobalSettings().copy(childLockEnabled = false),
-                        )
-                        if (privateCleared) {
-                            ParentAuthStore.initialize(context)
-                            ParentAuthStore.clear()
-                            biometricRecoveryManager.deleteRecoveryKey()
+                    "disable" -> screenScope.launch {
+                        // A-35：先私有清理（ParentAuthStore 可能抛 parent_auth_restore_failed），
+                        // 私有全部成功后才写公有设置；失败不崩、公有值保持原样（失败关闭）。
+                        val decision = withContext(Dispatchers.IO) {
+                            var parentAuthError: Throwable? = null
+                            runCatching {
+                                ParentAuthStore.initialize(context)
+                                ParentAuthStore.clear()
+                            }.onFailure { parentAuthError = it }
+                            val pinCleared = parentAuthError == null &&
+                                childLockRepository.disableAfterAuthentication()
+                            val saved = if (pinCleared) {
+                                // 生物识别密钥只是找回手段，删除失败不影响关闭结果。
+                                runCatching { biometricRecoveryManager?.deleteRecoveryKey() }
+                                repository.saveGlobalSettings(
+                                    repository.getGlobalSettings().copy(childLockEnabled = false),
+                                )
+                            } else {
+                                false
+                            }
+                            ChildLockDisablePolicy.finish(parentAuthError, pinCleared, saved)
                         }
-                        if (saved) {
+                        if (decision.succeeded) {
                             diagnosticsRepository.append(
                                 "INFO",
                                 context.packageName,
-                                "CHILD_LOCK_DISABLED",
-                                "source=settings",
+                                decision.diagnosticEvent,
+                                decision.diagnosticMessage,
                             )
                             childLockRevision++
                             managerUnlocked = false
                         } else {
+                            diagnosticsRepository.appendRateLimited(
+                                "WARN",
+                                context.packageName,
+                                decision.diagnosticEvent,
+                                decision.failure.name,
+                                decision.diagnosticMessage,
+                            )
                             Toast.makeText(
                                 context,
-                                localizedText(
-                                    context,
-                                    "关闭管控锁失败，请重试",
-                                    "Failed to disable Control Lock. Try again.",
-                                ),
+                                context.getString(R.string.child_lock_disable_failed),
                                 Toast.LENGTH_LONG,
                             ).show()
                             childLockRevision++
@@ -2973,24 +3355,28 @@ private fun TimeLimiterScreen(
                         pendingChildLockAction = "change_setup"
                         showChildPinSetup = true
                     }
-                    "biometric_on", "biometric_off" -> {
+                    "biometric_on", "biometric_off" -> screenScope.launch {
                         val enabled = pendingChildLockAction == "biometric_on"
                         if (!enabled) {
-                            biometricRecoveryManager.deleteRecoveryKey()
-                            childLockRepository.setBiometricRecoveryEnabledAfterAuthentication(false)
-                            diagnosticsRepository.append(
-                                "INFO",
-                                context.packageName,
-                                "BIOMETRIC_RECOVERY_DISABLED",
-                                "source=settings",
-                            )
+                            withContext(Dispatchers.IO) {
+                                biometricRecoveryManager?.deleteRecoveryKey()
+                                childLockRepository.setBiometricRecoveryEnabledAfterAuthentication(false)
+                                diagnosticsRepository.append(
+                                    "INFO",
+                                    context.packageName,
+                                    "BIOMETRIC_RECOVERY_DISABLED",
+                                    "source=settings",
+                                )
+                            }
                             childLockRevision++
                             pendingChildLockAction = null
                             showSettings = true
                         } else {
                             val activity = context as? FragmentActivity
-                            if (activity != null && biometricRecoveryManager.createRecoveryKey()) {
-                                biometricRecoveryManager.authenticate(
+                            val manager = biometricRecoveryManager
+                            val created = activity != null && manager != null && withContext(Dispatchers.IO) { manager.createRecoveryKey() }
+                            if (created && activity != null && manager != null) {
+                                manager.authenticate(
                                     activity,
                                     localizedText(
                                         context,
@@ -3003,21 +3389,22 @@ private fun TimeLimiterScreen(
                                         "Use it to reset a forgotten PIN",
                                     ),
                                 ) { result ->
-                                    if (result == BiometricRecoveryResult.Success) {
-                                        childLockRepository
-                                            .setBiometricRecoveryEnabledAfterAuthentication(true)
-                                        diagnosticsRepository.append(
-                                            "INFO",
-                                            context.packageName,
-                                            "BIOMETRIC_RECOVERY_ENABLED",
-                                            "source=settings",
-                                        )
+                                    screenScope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            if (result == BiometricRecoveryResult.Success) {
+                                                childLockRepository.setBiometricRecoveryEnabledAfterAuthentication(true)
+                                                diagnosticsRepository.append(
+                                                    "INFO",
+                                                    context.packageName,
+                                                    "BIOMETRIC_RECOVERY_ENABLED",
+                                                    "source=settings",
+                                                )
+                                            } else manager.deleteRecoveryKey()
+                                        }
                                         childLockRevision++
-                                    } else {
-                                        biometricRecoveryManager.deleteRecoveryKey()
+                                        pendingChildLockAction = null
+                                        showSettings = true
                                     }
-                                    pendingChildLockAction = null
-                                    showSettings = true
                                 }
                             } else {
                                 Toast.makeText(
@@ -3055,16 +3442,33 @@ private fun TimeLimiterScreen(
         )
     }
 
+    if (showManagerPinPrompt && !childLockSnapshot.enabled) {
+        // T07：意图开启但没有 PIN 记录时，只能用设备凭据验证身份，之后再重建 PIN。
+        ChildLockStateInconsistentDialog(
+            credentialAvailable = childLockCredentialAvailable,
+            onRebuild = { requestChildLockRebuild("inconsistent_prompt") },
+            onDismiss = {
+                showManagerPinPrompt = false
+                pendingProtectedAction = null
+                if (!managerUnlocked) {
+                    showSettings = false
+                    editingApp = null
+                    editingGroup = null
+                }
+            },
+        )
+    }
+
     if (showChildPinSetup) {
         ChildLockPinSetupDialog(
-            replacing = pendingChildLockAction in setOf("change_setup", "recovery_setup"),
+            replacing = pendingChildLockAction in setOf("change_setup", "recovery_setup", "rebuild_setup"),
             saving = childPinSaveInProgress,
             onConfirm = { pin ->
                 if (!childPinSaveInProgress) {
                     childPinSaveInProgress = true
                     val action = pendingChildLockAction
                     screenScope.launch {
-                        val replacing = action in setOf("change_setup", "recovery_setup")
+                        val replacing = action in setOf("change_setup", "recovery_setup", "rebuild_setup")
                         val privateSaved = withContext(Dispatchers.Default) {
                             runCatching {
                                 if (replacing) {
@@ -3086,9 +3490,20 @@ private fun TimeLimiterScreen(
                             diagnosticsRepository.append(
                                 "INFO",
                                 context.packageName,
-                                if (replacing) "CHILD_LOCK_PIN_CHANGED" else "CHILD_LOCK_ENABLED",
+                                when {
+                                    action == "rebuild_setup" -> "CHILD_LOCK_REBUILT"
+                                    replacing -> "CHILD_LOCK_PIN_CHANGED"
+                                    else -> "CHILD_LOCK_ENABLED"
+                                },
                                 "source=settings",
                             )
+                            if (action == "rebuild_setup") {
+                                // 重建成功后清掉不一致签名，下次真的再出现时仍会记一条。
+                                context.getSharedPreferences(UI_PREFERENCES, Context.MODE_PRIVATE)
+                                    .edit()
+                                    .remove(CHILD_LOCK_INCONSISTENT_SIGNATURE_KEY)
+                                    .apply()
+                            }
                             managerUnlocked = true
                             childLockRevision++
                             showChildPinSetup = false
@@ -3157,21 +3572,38 @@ private fun ChildLockPinDialog(
     var pin by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
     var verificationInProgress by remember { mutableStateOf(false) }
-    var lockoutUntilMillis by remember {
-        mutableLongStateOf(repository.snapshot().lockoutUntilMillis)
-    }
-    var lockoutNowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    val lockoutRemainingMillis = (lockoutUntilMillis - lockoutNowMillis).coerceAtLeast(0L)
+    var lockoutLoaded by remember(repository) { mutableStateOf(false) }
+    var lockoutUntilElapsedMillis by remember(repository) { mutableLongStateOf(0L) }
+    var lockoutNowElapsedMillis by remember { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+    val lockoutRemainingMillis = (lockoutUntilElapsedMillis - lockoutNowElapsedMillis).coerceAtLeast(0L)
     val lockoutRemainingSeconds = (lockoutRemainingMillis + 999L) / 1_000L
-    LaunchedEffect(lockoutUntilMillis) {
-        while (lockoutUntilMillis > System.currentTimeMillis()) {
-            lockoutNowMillis = System.currentTimeMillis()
-            delay(1_000L)
+    LaunchedEffect(repository) {
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching { repository.snapshot().lockoutUntilElapsedMillis }
         }
-        lockoutNowMillis = System.currentTimeMillis()
+        loaded.onSuccess { lockoutUntilElapsedMillis = it }.onFailure {
+            error = localizedText(context, "无法读取等待状态，请重试验证", "Unable to read the wait state. Try verifying again.")
+        }
+        lockoutNowElapsedMillis = android.os.SystemClock.elapsedRealtime()
+        lockoutLoaded = true
+    }
+    LaunchedEffect(lockoutUntilElapsedMillis) {
+        while (true) {
+            lockoutNowElapsedMillis = android.os.SystemClock.elapsedRealtime()
+            val remaining = lockoutUntilElapsedMillis - lockoutNowElapsedMillis
+            if (remaining <= 0L) break
+            delay(minOf(1_000L, remaining))
+        }
+    }
+    fun updateLockout(remainingMillis: Long) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        lockoutNowElapsedMillis = now
+        lockoutUntilElapsedMillis = now + remainingMillis.coerceIn(0L, Long.MAX_VALUE - now)
     }
     fun verify() {
-        if (verificationInProgress || lockoutRemainingMillis > 0L) return
+        if (!lockoutLoaded || verificationInProgress ||
+            lockoutUntilElapsedMillis > android.os.SystemClock.elapsedRealtime()
+        ) return
         if (!repository.isValidPinFormat(pin)) {
             error = localizedText(context, "请输入 4–8 位数字", "Enter 4-8 digits")
             return
@@ -3179,7 +3611,7 @@ private fun ChildLockPinDialog(
         verificationInProgress = true
         val submittedPin = pin
         scope.launch {
-            val result = withContext(Dispatchers.Default) {
+            val result = withContext(Dispatchers.IO) {
                 runCatching { repository.verify(submittedPin) }
                     .getOrElse { failure ->
                         PinVerificationResult.Error(failure.javaClass.simpleName.take(80))
@@ -3196,6 +3628,7 @@ private fun ChildLockPinDialog(
                     )
                 }
                 is PinVerificationResult.Rejected -> {
+                    updateLockout(result.remainingMillis)
                     error = localizedText(context, "PIN 不正确", "Incorrect PIN")
                     android.util.Log.w("TimeStopChildLock", "Manager PIN rejected")
                     DiagnosticsRepository(context).append(
@@ -3206,14 +3639,8 @@ private fun ChildLockPinDialog(
                     )
                 }
                 is PinVerificationResult.Locked -> {
-                    val seconds = (result.remainingMillis + 999L) / 1_000L
-                    lockoutUntilMillis = System.currentTimeMillis() + result.remainingMillis
-                    lockoutNowMillis = System.currentTimeMillis()
-                    error = localizedText(
-                        context,
-                        "$seconds 秒后再试",
-                        "Try again in $seconds seconds",
-                    )
+                    updateLockout(result.remainingMillis)
+                    error = ""
                     android.util.Log.w(
                         "TimeStopChildLock",
                         "Manager PIN locked; remainingMs=${result.remainingMillis}",
@@ -3281,7 +3708,7 @@ private fun ChildLockPinDialog(
                             )
                         }
                     } else if (error.isNotBlank()) ({ Text(error) }) else null,
-                    enabled = !verificationInProgress && lockoutRemainingMillis == 0L,
+                    enabled = lockoutLoaded && !verificationInProgress && lockoutRemainingMillis == 0L,
                 )
                 if (onBiometricRecovery != null) {
                     TextButton(onClick = onBiometricRecovery) {
@@ -3299,7 +3726,7 @@ private fun ChildLockPinDialog(
         confirmButton = {
             Button(
                 onClick = ::verify,
-                enabled = !verificationInProgress &&
+                enabled = lockoutLoaded && !verificationInProgress &&
                     lockoutRemainingMillis == 0L &&
                     pin.length in ChildLockRepository.MIN_PIN_LENGTH..
                     ChildLockRepository.MAX_PIN_LENGTH,
@@ -3315,6 +3742,50 @@ private fun ChildLockPinDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text(localizedText(context, "取消", "Cancel")) }
+        },
+    )
+}
+
+/**
+ * T07：管控锁意图为开启但私有 PIN 记录缺失时的阻断提示。
+ * 只有设备凭据验证通过才提供重建入口；没有可用凭据时只提示联系设备管理员。
+ */
+@Composable
+private fun ChildLockStateInconsistentDialog(
+    credentialAvailable: Boolean,
+    onRebuild: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(stringResource(R.string.child_lock_inconsistent_title))
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    stringResource(R.string.child_lock_inconsistent_body),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text(
+                    if (credentialAvailable) {
+                        stringResource(R.string.child_lock_inconsistent_verify_hint)
+                    } else {
+                        stringResource(R.string.child_lock_inconsistent_no_credential)
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        },
+        confirmButton = {
+            if (credentialAvailable) {
+                Button(onClick = onRebuild) {
+                    Text(stringResource(R.string.child_lock_rebuild_action))
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(stringResource(R.string.action_cancel)) }
         },
     )
 }
@@ -3437,6 +3908,7 @@ private fun HomeDashboard(
     onOpenStats: () -> Unit,
     onOpenGuide: () -> Unit,
     onOpenLogs: () -> Unit,
+    onOpenPomodoro: () -> Unit,
 ) {
     val context = LocalContext.current
     var showCountHelp by remember { mutableStateOf(false) }
@@ -3451,6 +3923,14 @@ private fun HomeDashboard(
                 title = protectionPresentationTitle(context, protection),
                 description = localizedText(context, "查看保护状态与设置", "View protection status and settings"),
                 onClick = onOpenProtection,
+            )
+        }
+        item {
+            DashboardActionCard(
+                iconKey = "timer",
+                title = localizedText(context, "番茄钟", "Pomodoro"),
+                description = localizedText(context, "专注期间临时阻止受管控应用启动", "Temporarily block managed apps during focus sessions"),
+                onClick = onOpenPomodoro,
             )
         }
         if (statsEnabled && !usageAccessGranted) {
@@ -3509,13 +3989,27 @@ private fun HomeDashboard(
             )
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onOpenGuide) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenGuide,
+                    modifier = Modifier.weight(1f),
+                ) {
                     FunctionIcon("help", Modifier.size(20.dp)); Spacer(Modifier.size(6.dp))
-                    Text(localizedText(context, "使用指南", "User guide"))
+                    Text(
+                        localizedText(context, "使用指南", "User guide"),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                OutlinedButton(onClick = onOpenLogs) {
-                    FunctionIcon("history", Modifier.size(20.dp)); Spacer(Modifier.size(6.dp)); Text("诊断日志")
+                OutlinedButton(
+                    onClick = onOpenLogs,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    FunctionIcon("history", Modifier.size(20.dp)); Spacer(Modifier.size(6.dp))
+                    Text("诊断日志", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -4649,6 +5143,20 @@ private fun formatDashboardDuration(durationMillis: Long): String {
     }
 }
 
+/** Spoken length for summary sentences: 1 小时 50 分钟 instead of 1时50分, in the UI language. */
+private fun formatSpokenDuration(context: Context, durationMillis: Long): String {
+    val totalMinutes = durationMillis.coerceAtLeast(0L) / 60_000L
+    val hours = totalMinutes / 60L
+    val minutes = totalMinutes % 60L
+    return when {
+        hours > 0L && minutes > 0L -> context.getString(
+            R.string.spoken_duration_hours_minutes, hours.toInt(), minutes.toInt(),
+        )
+        hours > 0L -> context.getString(R.string.spoken_duration_hours, hours.toInt())
+        else -> context.getString(R.string.spoken_duration_minutes, minutes.toInt())
+    }
+}
+
 private fun mergeUsageSummaries(
     apps: List<InstalledApp>,
     hookSummaries: List<AppUsageSummary>,
@@ -4710,9 +5218,18 @@ private fun SetupCard(
                 style = MaterialTheme.typography.bodyMedium,
                 color = healthColors.onInfoContainer.copy(alpha = 0.82f),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(onClick = onOpenGuide) { Text("配置要求") }
-                Button(onClick = onOpenLogs) { Text("诊断日志") }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onOpenGuide,
+                    modifier = Modifier.weight(1f),
+                ) { Text("配置要求", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                Button(
+                    onClick = onOpenLogs,
+                    modifier = Modifier.weight(1f),
+                ) { Text("诊断日志", maxLines = 1, overflow = TextOverflow.Ellipsis) }
             }
         }
     }
@@ -4839,24 +5356,26 @@ private fun GroupEditorDialog(
     onDismiss: () -> Unit,
     onSave: (AppGroup) -> Unit,
     onDelete: () -> Unit,
+    saving: Boolean = false,
+    saveError: String? = null,
 ) {
-    var name by remember(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.name) }
-    var enabled by remember(initialGroup.id, initialGroup.version) {
+    var name by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.name) }
+    var enabled by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.enabled)
     }
-    var dailyEnabled by remember(initialGroup.id, initialGroup.version) {
+    var dailyEnabled by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.dailyEnabled)
     }
-    var dailyMinutes by remember(initialGroup.id, initialGroup.version) {
+    var dailyMinutes by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf((initialGroup.dailyLimitSeconds / 60L).coerceAtLeast(1L).toString())
     }
-    var perLaunchEnabled by remember(initialGroup.id, initialGroup.version) {
+    var perLaunchEnabled by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.perLaunchEnabled)
     }
-    var perLaunchMinutes by remember(initialGroup.id, initialGroup.version) {
+    var perLaunchMinutes by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf((initialGroup.perLaunchLimitSeconds / 60L).coerceAtLeast(1L).toString())
     }
-    var scheduleEnabled by remember(initialGroup.id, initialGroup.version) {
+    var scheduleEnabled by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.scheduleEnabled)
     }
     var scheduleMode by remember(initialGroup.id, initialGroup.version) {
@@ -4865,16 +5384,23 @@ private fun GroupEditorDialog(
     var scheduleWindows by remember(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.scheduleWindows)
     }
-    var cooldownEnabled by remember(initialGroup.id, initialGroup.version) {
+    var cooldownEnabled by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.cooldownEnabled)
     }
-    var cooldownMinutes by remember(initialGroup.id, initialGroup.version) {
+    var cooldownMinutes by rememberSaveable(initialGroup.id, initialGroup.version) {
         mutableStateOf((initialGroup.cooldownSeconds / 60L).coerceAtLeast(1L).toString())
     }
+    var sessionPlanningEnabled by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.sessionPlanningEnabled) }
+    var preOpenWaitEnabled by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenWaitEnabled) }
+    var preOpenWaitSeconds by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenWaitSeconds.toString()) }
+    var preOpenWaitEscalationEnabled by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenWaitEscalationEnabled) }
+    var preOpenWaitStepSeconds by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenWaitStepSeconds.toString()) }
+    var preOpenWaitMaxSeconds by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenWaitMaxSeconds.toString()) }
+    var preOpenSkipAllowed by rememberSaveable(initialGroup.id, initialGroup.version) { mutableStateOf(initialGroup.preOpenSkipAllowed) }
     var selectedPackages by remember(initialGroup.id, initialGroup.version) {
         mutableStateOf(initialGroup.packageNames)
     }
-    var appSearch by remember(initialGroup.id) { mutableStateOf("") }
+    var appSearch by rememberSaveable(initialGroup.id) { mutableStateOf("") }
     var confirmDelete by remember(initialGroup.id) { mutableStateOf(false) }
     val occupiedByOtherGroup = remember(groups, initialGroup.id) {
         groups.filterNot { it.id == initialGroup.id }
@@ -4884,19 +5410,25 @@ private fun GroupEditorDialog(
     val personalRulePackages = remember(rules) {
         rules.filterValues(AppRule::hasPersonalConfiguration).keys
     }
-    val parsedDailyMinutes = dailyMinutes.toLongOrNull()?.takeIf { it in 1L..1_440L }
-    val parsedPerLaunchMinutes = perLaunchMinutes.toLongOrNull()?.takeIf { it in 1L..1_440L }
-    val parsedCooldownMinutes = cooldownMinutes.toLongOrNull()?.takeIf { it in 1L..1_440L }
+    val parsedDailyMinutes = parseRuleNumber(dailyMinutes, 1, 1440)
+    val parsedPerLaunchMinutes = parseRuleNumber(perLaunchMinutes, 1, 1440)
+    val parsedCooldownMinutes = parseRuleNumber(cooldownMinutes, 1, 1440)
+    val parsedPreOpenWaitSeconds = parseRuleNumber(preOpenWaitSeconds, 0, 300)
+    val parsedPreOpenStepSeconds = parseRuleNumber(preOpenWaitStepSeconds, 0, 300)
+    val parsedPreOpenMaxSeconds = parseRuleNumber(preOpenWaitMaxSeconds, 0, 300)
     val scheduleValid = !scheduleEnabled ||
         (scheduleWindows.isNotEmpty() && scheduleWindows.all(ScheduleWindow::isValid))
     val cooldownAvailable = CooldownPolicy.canEnable(dailyEnabled, perLaunchEnabled)
-    val hasRule = dailyEnabled || perLaunchEnabled || scheduleEnabled
+    val hasRule = dailyEnabled || perLaunchEnabled || scheduleEnabled || sessionPlanningEnabled || preOpenWaitEnabled
+    val waitErrors = waitInputErrors(preOpenWaitEnabled, preOpenWaitEscalationEnabled,
+        preOpenWaitSeconds, preOpenWaitStepSeconds, preOpenWaitMaxSeconds)
     val canSave = name.trim().isNotEmpty() &&
         selectedPackages.isNotEmpty() &&
         hasRule &&
         (!dailyEnabled || parsedDailyMinutes != null) &&
         (!perLaunchEnabled || parsedPerLaunchMinutes != null) &&
         (!cooldownEnabled || parsedCooldownMinutes != null) &&
+        waitErrors.valid &&
         scheduleValid
     val existing = groups.any { it.id == initialGroup.id }
     val matchingApps = remember(apps, appSearch, selectedPackages) {
@@ -4912,185 +5444,253 @@ private fun GroupEditorDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         title = { Text(if (existing) "编辑应用分组" else "新建应用分组") },
         text = {
-            LazyColumn(
-                modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                item {
-                    TextField(
-                        value = name,
-                        onValueChange = { name = it.take(RuleRepository.MAX_GROUP_NAME_LENGTH) },
-                        modifier = Modifier.fillMaxWidth(),
-                        label = { Text("分组名称") },
-                        singleLine = true,
-                    )
-                }
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("启用分组管控", fontWeight = FontWeight.Medium)
+            RuleSavingContent(saving) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().heightIn(max = 620.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    saveError?.let { message -> item { Text(message, color = MaterialTheme.colorScheme.error) } }
+                    item {
+                        TextField(
+                            value = name,
+                            onValueChange = { name = it.take(RuleRepository.MAX_GROUP_NAME_LENGTH) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text(stringResource(R.string.group_name_label)) },
+                            singleLine = true,
+                            isError = name.isBlank(),
+                            supportingText = {
+                                Text(
+                                    if (name.isBlank()) {
+                                        stringResource(R.string.group_name_required)
+                                    } else {
+                                        stringResource(
+                                            R.string.group_name_max_length,
+                                            RuleRepository.MAX_GROUP_NAME_LENGTH,
+                                        )
+                                    },
+                                )
+                            },
+                        )
+                    }
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("启用分组管控", fontWeight = FontWeight.Medium)
+                                Text(
+                                    "关闭后保留成员和规则配置，但暂不执行",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                            Switch(checked = enabled, onCheckedChange = { enabled = it })
+                        }
+                    }
+                    item {
+                        Text(localizedText(LocalContext.current,
+                            "成员只执行分组规则。个人每日额度和递减计划保留但冻结；在下方成员列表移出后恢复，手动暂停和每日限制关闭仍然保留。",
+                            "Members use group rules only. Personal daily limits and reduction plans are preserved and frozen. Remove a member below to resume, unless manually paused or its daily limit is disabled."),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    items(initialGroup.packageNames.filter { rules[it]?.dailyReductionPlan != null }, key = { "paused-plan:$it" }) { pkg ->
+                        val p = rules.getValue(pkg).dailyReductionPlan!!
+                        Text(localizedText(LocalContext.current,
+                            "$pkg：个人递减已冻结，基础额度 ${com.liuml.apptimelimiter.core.DailyReductionPolicy.view(p).limitSeconds / 60} 分钟（不可在分组内编辑）",
+                            "$pkg: personal reduction frozen at ${com.liuml.apptimelimiter.core.DailyReductionPolicy.view(p).limitSeconds / 60} min; remove from group to edit"),
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    item { RuleFormSection("基本时长与时段") }
+                    item {
+                        ThresholdEditor(
+                            title = stringResource(R.string.group_daily_total_title),
+                            description = stringResource(R.string.group_daily_total_description),
+                            enabled = dailyEnabled,
+                            minutes = dailyMinutes,
+                            parsedMinutes = parsedDailyMinutes,
+                            onEnabledChange = {
+                                dailyEnabled = it
+                                if (!it && !perLaunchEnabled) cooldownEnabled = false
+                            },
+                            onMinutesChange = { dailyMinutes = it },
+                        )
+                    }
+                    item { HorizontalDivider() }
+                    item {
+                        ThresholdEditor(
+                            title = "每轮使用上限",
+                            description = "统一限制每个成员应用的单次前台使用时长",
+                            enabled = perLaunchEnabled,
+                            minutes = perLaunchMinutes,
+                            parsedMinutes = parsedPerLaunchMinutes,
+                            onEnabledChange = {
+                                perLaunchEnabled = it
+                                if (!it && !dailyEnabled) cooldownEnabled = false
+                            },
+                            onMinutesChange = { perLaunchMinutes = it },
+                        )
+                    }
+                    item { HorizontalDivider() }
+                    item {
+                        ScheduleEditor(
+                            enabled = scheduleEnabled,
+                            mode = scheduleMode,
+                            windows = scheduleWindows,
+                            onEnabledChange = { scheduleEnabled = it },
+                            onModeChange = { scheduleMode = it },
+                            onWindowsChange = { scheduleWindows = it },
+                        )
+                    }
+                    item { RuleFormSection("打开前决策") }
+                    item {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("打开前决策页", fontWeight = FontWeight.Medium)
+                                Text("组内成员共享打开前等待和本次计划", style = MaterialTheme.typography.bodySmall)
+                            }
+                            Switch(checked = sessionPlanningEnabled, onCheckedChange = { sessionPlanningEnabled = it })
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("打开前等待", modifier = Modifier.weight(1f))
+                            Switch(checked = preOpenWaitEnabled, onCheckedChange = { preOpenWaitEnabled = it })
+                        }
+                        if (preOpenWaitEnabled) {
+                            WaitNumberField(preOpenWaitSeconds, { preOpenWaitSeconds = it }, "基础等待秒数", waitErrors.base)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("逐次增加等待", modifier = Modifier.weight(1f))
+                                Switch(checked = preOpenWaitEscalationEnabled, onCheckedChange = { preOpenWaitEscalationEnabled = it })
+                            }
+                            if (preOpenWaitEscalationEnabled) {
+                                WaitNumberField(preOpenWaitStepSeconds, { preOpenWaitStepSeconds = it }, "每次增加", waitErrors.step)
+                            }
+                            WaitNumberField(preOpenWaitMaxSeconds, { preOpenWaitMaxSeconds = it }, "最大等待", waitErrors.maximum,
+                                "范围 0–300 秒，且不低于基础等待；开启逐次增加时使用")
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(R.string.group_allow_skip_once), modifier = Modifier.weight(1f))
+                            Switch(checked = preOpenSkipAllowed, onCheckedChange = { preOpenSkipAllowed = it })
+                        }
+                    }
+                    item { RuleFormSection("高级执行") }
+                    item {
+                        ThresholdEditor(
+                            title = "到限后冷却",
+                            description = "组内到限后共享冷却；全部成员离开或息屏满此时长恢复每轮额度，关闭时需休息30秒。",
+                            enabled = cooldownEnabled,
+                            toggleAvailable = cooldownAvailable,
+                            minutes = cooldownMinutes,
+                            parsedMinutes = parsedCooldownMinutes,
+                            onEnabledChange = {
+                                if (cooldownAvailable) cooldownEnabled = it
+                            },
+                            onMinutesChange = { cooldownMinutes = it },
+                        )
+                    }
+                    if (!cooldownAvailable) {
+                        item {
                             Text(
-                                "关闭后保留成员和规则配置，但暂不执行",
+                                "需先开启每日累计或每轮使用上限，才能启用到限后冷却。",
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Switch(checked = enabled, onCheckedChange = { enabled = it })
                     }
-                }
-                item { HorizontalDivider() }
-                item {
-                    Text(
-                        "分组规则",
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                item {
-                    ThresholdEditor(
-                        title = "每日累计",
-                        description = "组内成员共同消耗一个每日额度",
-                        enabled = dailyEnabled,
-                        minutes = dailyMinutes,
-                        parsedMinutes = parsedDailyMinutes,
-                        onEnabledChange = {
-                            dailyEnabled = it
-                            if (!it && !perLaunchEnabled) cooldownEnabled = false
-                        },
-                        onMinutesChange = { dailyMinutes = it },
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ThresholdEditor(
-                        title = "每轮使用上限",
-                        description = "统一限制每个成员应用的单次前台使用时长",
-                        enabled = perLaunchEnabled,
-                        minutes = perLaunchMinutes,
-                        parsedMinutes = parsedPerLaunchMinutes,
-                        onEnabledChange = {
-                            perLaunchEnabled = it
-                            if (!it && !dailyEnabled) cooldownEnabled = false
-                        },
-                        onMinutesChange = { perLaunchMinutes = it },
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ScheduleEditor(
-                        enabled = scheduleEnabled,
-                        mode = scheduleMode,
-                        windows = scheduleWindows,
-                        onEnabledChange = { scheduleEnabled = it },
-                        onModeChange = { scheduleMode = it },
-                        onWindowsChange = { scheduleWindows = it },
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ThresholdEditor(
-                        title = "到限后冷却",
-                        description = "组内到限后共享冷却；全部成员离开或息屏满此时长恢复每轮额度，关闭时需休息30秒。",
-                        enabled = cooldownEnabled,
-                        toggleAvailable = cooldownAvailable,
-                        minutes = cooldownMinutes,
-                        parsedMinutes = parsedCooldownMinutes,
-                        onEnabledChange = {
-                            if (cooldownAvailable) cooldownEnabled = it
-                        },
-                        onMinutesChange = { cooldownMinutes = it },
-                    )
-                }
-                if (!cooldownAvailable) {
                     item {
                         Text(
-                            "需先开启每日累计或每轮使用上限，才能启用到限后冷却。",
+                            "组内应用只执行本分组规则；个人规则与本次计划在分组期间暂停。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    item { HorizontalDivider() }
+                    item {
+                        if (!canSave) Text(when {
+                            name.isBlank() -> "请填写分组名称。草稿已保留。"
+                            !waitErrors.valid -> "请修正打开前等待的标记字段。草稿已保留。"
+                            !scheduleValid -> "请补全有效时段。草稿已保留。"
+                            !hasRule -> "请至少开启一项分组规则。草稿已保留。"
+                            selectedPackages.isEmpty() -> "请至少选择一个成员应用。草稿已保留。"
+                            else -> "请修正时长字段中的错误。草稿已保留。"
+                        }, color = MaterialTheme.colorScheme.error)
+                        Text("选择应用（${selectedPackages.size}）", fontWeight = FontWeight.Medium)
+                        Text(
+                            "已选应用会自动置顶。已有个人设置或已属于其他组的应用不能新加入。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                }
-                item {
-                    Text(
-                        "组内应用只执行本分组规则；个人规则与本次计划在分组期间暂停。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    Text("选择应用（${selectedPackages.size}）", fontWeight = FontWeight.Medium)
-                    Text(
-                        "已选应用会自动置顶。已有个人设置或已属于其他组的应用不能新加入。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                item {
-                    TextField(
-                        value = appSearch,
-                        onValueChange = { appSearch = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        placeholder = { Text("搜索应用名或包名") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                    )
-                }
-                if (matchingApps.isEmpty()) {
                     item {
-                        Text(
-                            "没有匹配的应用",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(vertical = 8.dp),
+                        TextField(
+                            value = appSearch,
+                            onValueChange = { appSearch = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = { Text("搜索应用名或包名") },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
                         )
                     }
-                }
-                items(matchingApps, key = InstalledApp::packageName) { app ->
-                    val occupiedBy = occupiedByOtherGroup[app.packageName]
-                    val selected = app.packageName in selectedPackages
-                    val hasPersonalRule = app.packageName in personalRulePackages
-                    val selectable = selected || (occupiedBy == null && !hasPersonalRule)
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            selectedPackages = if (selected) {
-                                selectedPackages - app.packageName
-                            } else {
-                                selectedPackages + app.packageName
-                            }
-                        },
-                        enabled = selectable,
-                        label = {
+                    if (matchingApps.isEmpty()) {
+                        item {
                             Text(
-                                when {
-                                    occupiedBy != null -> "${app.label}（已在 $occupiedBy）"
-                                    hasPersonalRule && !selected ->
-                                        "${app.label}（已有个人设置）"
-                                    hasPersonalRule -> "${app.label}（个人设置已暂停）"
-                                    else -> app.label
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                                "没有匹配的应用",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 8.dp),
                             )
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                        }
+                    }
+                    items(matchingApps, key = InstalledApp::packageName) { app ->
+                        val occupiedBy = occupiedByOtherGroup[app.packageName]
+                        val selected = app.packageName in selectedPackages
+                        val hasPersonalRule = app.packageName in personalRulePackages
+                        val selectable = selected || occupiedBy == null
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                selectedPackages = if (selected) {
+                                    selectedPackages - app.packageName
+                                } else {
+                                    selectedPackages + app.packageName
+                                }
+                            },
+                            enabled = selectable,
+                            label = {
+                                Text(
+                                    when {
+                                        occupiedBy != null -> "${app.label}（已在 $occupiedBy）"
+                                        hasPersonalRule && !selected ->
+                                            "${app.label}（入组后暂停个人设置）"
+                                        hasPersonalRule -> "${app.label}（个人设置已暂停）"
+                                        else -> app.label
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
         },
         confirmButton = {
             Button(
                 onClick = {
+                    if (!canSave || saving) return@Button
                     onSave(
                         initialGroup.copy(
                             name = name.trim(),
                             enabled = enabled,
+                            sessionPlanningEnabled = sessionPlanningEnabled,
+                            preOpenWaitEnabled = preOpenWaitEnabled,
+                            preOpenWaitSeconds = parsedPreOpenWaitSeconds ?: initialGroup.preOpenWaitSeconds,
+                            preOpenWaitEscalationEnabled = preOpenWaitEscalationEnabled,
+                            preOpenWaitStepSeconds = parsedPreOpenStepSeconds ?: initialGroup.preOpenWaitStepSeconds,
+                            preOpenWaitMaxSeconds = parsedPreOpenMaxSeconds ?: initialGroup.preOpenWaitMaxSeconds,
+                            preOpenSkipAllowed = preOpenSkipAllowed,
                             dailyEnabled = dailyEnabled,
                             dailyLimitSeconds = (parsedDailyMinutes ?: 1L) * 60L,
                             perLaunchEnabled = perLaunchEnabled,
@@ -5104,26 +5704,33 @@ private fun GroupEditorDialog(
                         ),
                     )
                 },
-                enabled = canSave,
-            ) { Text("保存") }
+                enabled = canSave && !saving,
+            ) { Text(if (saving) "正在保存…" else "保存") }
         },
         dismissButton = {
             Row {
-                if (existing) TextButton(onClick = { confirmDelete = true }) { Text("删除分组") }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                if (existing) TextButton(enabled = !saving, onClick = { confirmDelete = true }) {
+                    Text(stringResource(R.string.group_delete_action))
+                }
+                TextButton(enabled = !saving, onClick = { if (!saving) onDismiss() }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         },
     )
     if (confirmDelete) {
         AlertDialog(
-            onDismissRequest = { confirmDelete = false },
+            onDismissRequest = { if (!saving) confirmDelete = false },
             title = { Text("删除 ${initialGroup.name}？") },
-            text = { Text("只会解除分组规则，不会删除应用原有的独立规则。") },
+            text = { Column {
+                Text("只会解除分组规则，不会删除应用原有的独立规则。")
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            } },
             confirmButton = {
-                Button(onClick = onDelete) { Text("确认删除") }
+                Button(enabled = !saving, onClick = { if (!saving) onDelete() }) { Text(if (saving) "正在删除…" else "确认删除") }
             },
             dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+                TextButton(enabled = !saving, onClick = { confirmDelete = false }) { Text("取消") }
             },
         )
     }
@@ -5134,12 +5741,12 @@ private fun AppRow(
     app: InstalledApp,
     rule: AppRule,
     groupName: String?,
+    controlled: Boolean,
     hookState: ManagedAppHookState,
     showHookIssue: Boolean,
     onClick: () -> Unit,
     onToggle: (Boolean) -> Unit,
 ) {
-    val controlled = rule.enabled || rule.sessionPlanningEnabled || groupName != null
     val healthColors = LocalTimeStopExtendedColors.current
     Surface(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
@@ -5182,7 +5789,7 @@ private fun AppRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (groupName == null && rule.enabled) ManagedBadge()
-                    if (groupName == null && rule.sessionPlanningEnabled) ManagedBadge("计划")
+                    if (groupName == null && rule.enabled && rule.preOpenGateEnabled) ManagedBadge("打开前确认")
                     if (groupName != null) ManagedBadge("分组")
                 }
                 Row(
@@ -5194,8 +5801,8 @@ private fun AppRow(
                         if (controlled) {
                             listOfNotNull(
                                 ruleSummary(rule).takeIf { groupName == null && rule.enabled },
-                                "打开时制定计划".takeIf {
-                                    groupName == null && rule.sessionPlanningEnabled
+                                "打开前确认".takeIf {
+                                    groupName == null && rule.enabled && rule.preOpenGateEnabled
                                 },
                                 groupName?.let { "$it · 共享额度" },
                             ).joinToString(" · ")
@@ -5273,7 +5880,7 @@ private fun ManagedBadge(label: String = "管控中") {
 }
 
 @Composable
-private fun AppIcon(app: InstalledApp) {
+internal fun AppIcon(app: InstalledApp) {
     val context = LocalContext.current
     val language = currentSupportedLanguage()
     val sizePx = with(LocalDensity.current) { 40.dp.roundToPx() }
@@ -5614,6 +6221,9 @@ private fun SetupGuideDialog(
 private fun SettingsDialog(
     initialSettings: GlobalSettings,
     childLockSnapshot: ChildLockSnapshot,
+    childLockStateInconsistent: Boolean,
+    childLockRebuildAvailable: Boolean,
+    onRebuildChildLock: () -> Unit,
     xposedAvailable: Boolean,
     usageAccessGranted: Boolean,
     accessibilityEnabled: Boolean,
@@ -5625,7 +6235,6 @@ private fun SettingsDialog(
     xposedFrameworkConnected: Boolean,
     xposedSnapshotStale: Boolean,
     scopeSyncSnapshot: ScopeSyncSnapshot,
-    deviceAdminActive: Boolean,
     missingBackupPackages: Set<String>,
     backupStatus: String?,
     onDismiss: () -> Unit,
@@ -5641,6 +6250,7 @@ private fun SettingsDialog(
     onRequestShizukuPermission: () -> Unit,
     onOpenShizukuGuide: () -> Unit,
     onOpenAppSystemSettings: () -> Unit,
+    onOpenOnboarding: () -> Unit,
     onRefreshProtectionStatus: () -> Unit,
     onRequestScope: (Set<String>) -> Unit,
     onRestorePermissionPrompts: () -> Unit,
@@ -5653,11 +6263,11 @@ private fun SettingsDialog(
     onImportBackup: () -> Unit,
     onManageMissingBackupRules: () -> Unit,
     onWebDav: () -> Unit,
-    onEnableDeviceAdmin: () -> Unit,
-    onDisableDeviceAdmin: () -> Unit,
     onSave: (GlobalSettings) -> Unit,
 ) {
     val context = LocalContext.current
+    // 最近 31 天家长验证账本：只读内存计数器，不触发 I/O；每日上限语义不受影响。
+    val unlockLedger = remember { ParentAuthStore.ledgerReport() }
     var settingsCategory by rememberSaveable { mutableIntStateOf(1) }
     var protectionMode by remember { mutableStateOf(initialSettings.protectionMode) }
     var nonRootCompatibilityMode by remember {
@@ -5666,7 +6276,8 @@ private fun SettingsDialog(
     var pendingProtectionMode by remember { mutableStateOf<ProtectionMode?>(null) }
     var showAccessibilityDisclosure by remember { mutableStateOf(false) }
     var warningEnabled by remember { mutableStateOf(initialSettings.exitWarningEnabled) }
-    var fullScreenWarningEnabled by remember {
+    var replanEnabled by remember { mutableStateOf(initialSettings.sessionReplan.enabled) }
+    val fullScreenWarningEnabled by remember {
         mutableStateOf(initialSettings.fullScreenExitWarningEnabled)
     }
     var vibrationEnabled by remember {
@@ -5732,22 +6343,16 @@ private fun SettingsDialog(
         rootAuthorizationRequest = 0
     }
     var extensionEnabled by remember { mutableStateOf(initialSettings.extensionEnabled) }
-    var extensionMinutes by remember {
-        mutableStateOf((initialSettings.extensionSeconds / 60L).coerceAtLeast(1L).toString())
-    }
+    val initialExtensionMinutes = (initialSettings.extensionSeconds / 60L).coerceAtLeast(1L).toString()
+    var extensionMinutes by remember { mutableStateOf(initialExtensionMinutes) }
     var extensionDailyLimitText by remember {
         mutableStateOf(initialSettings.extensionDailyLimit.toString())
-    }
-    var extensionSessionLimitText by remember {
-        mutableStateOf(initialSettings.extensionSessionLimit.toString())
     }
     val parsedMinutes = extensionMinutes.toLongOrNull()?.takeIf {
         it in (RuleRepository.MIN_EXTENSION_SECONDS / 60L)..(RuleRepository.MAX_EXTENSION_SECONDS / 60L)
     }
     val parsedExtensionDailyLimit = extensionDailyLimitText.toIntOrNull()
         ?.takeIf { it in 1..ExtensionQuotaPolicy.MAX_DAILY_LIMIT }
-    val parsedExtensionSessionLimit = extensionSessionLimitText.toIntOrNull()
-        ?.takeIf { it in 1..ExtensionQuotaPolicy.MAX_SESSION_LIMIT }
     val healthColors = LocalTimeStopExtendedColors.current
     val settingsVisibility = ProtectionSettingsPolicy.resolve(
         xposedAvailable = xposedAvailable,
@@ -5787,6 +6392,7 @@ private fun SettingsDialog(
 
     val draftSettings = initialSettings.copy(
                             exitWarningEnabled = warningEnabled,
+                            sessionReplan = initialSettings.sessionReplan.copy(enabled = replanEnabled),
                             fullScreenExitWarningEnabled = fullScreenWarningEnabled,
                             exitWarningVibrationEnabled = vibrationEnabled,
                             usageMilestoneReminderEnabled = usageMilestoneReminderEnabled,
@@ -5803,11 +6409,14 @@ private fun SettingsDialog(
                             protectionMode = protectionMode,
                             nonRootCompatibilityMode = nonRootCompatibilityMode,
                             extensionEnabled = extensionEnabled,
-                            extensionSeconds = (parsedMinutes ?: 5L) * 60L,
+                            extensionSeconds = if (extensionMinutes != initialExtensionMinutes && parsedMinutes != null) {
+                                parsedMinutes * 60L
+                            } else {
+                                initialSettings.extensionSeconds
+                            },
                             extensionDailyLimit = parsedExtensionDailyLimit
-                                ?: ExtensionQuotaPolicy.DEFAULT_DAILY_LIMIT,
-                            extensionSessionLimit = parsedExtensionSessionLimit
-                                ?: ExtensionQuotaPolicy.DEFAULT_SESSION_LIMIT,
+                                ?: initialSettings.extensionDailyLimit,
+                            extensionSessionLimit = ExtensionQuotaPolicy.DEFAULT_SESSION_LIMIT,
                             extensionFreeDailyLimit = initialSettings.extensionFreeDailyLimit,
                             limitEnforcementMode = limitEnforcementMode,
                             xposedRootEnhancementEnabled = rootEnhancementEnabled,
@@ -5833,6 +6442,40 @@ private fun SettingsDialog(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
+                // T07：管控锁意图与私有 PIN 记录不一致时的顶部阻断横幅。
+                if (childLockStateInconsistent) {
+                    item {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    stringResource(R.string.child_lock_inconsistent_title),
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    stringResource(R.string.child_lock_inconsistent_banner_body),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                if (childLockRebuildAvailable) {
+                                    TextButton(onClick = onRebuildChildLock) {
+                                        Text(stringResource(R.string.child_lock_rebuild_banner_action))
+                                    }
+                                } else {
+                                    Text(
+                                        stringResource(R.string.child_lock_inconsistent_no_credential),
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 if (settingsCategory == 0) {
                     item { Text(localizedText(context, "本页安全操作单独确认后立即生效，不受“放弃未保存修改”影响。", "Security actions take effect immediately after their own confirmation and are not reverted by discarding unsaved changes."), style = MaterialTheme.typography.bodySmall) }
                 item {
@@ -5927,47 +6570,20 @@ private fun SettingsDialog(
                     }
                 }
                 item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        shape = RoundedCornerShape(14.dp),
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth().padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Column(Modifier.weight(1f)) {
-                                    Text(
-                                        localizedText(context, "防止直接卸载", "Protect against direct uninstall"),
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                    Text(
-                                        localizedText(
-                                            context,
-                                            if (deviceAdminActive) "设备管理器已启用" else "启用后卸载前需先解除设备管理权限",
-                                            if (deviceAdminActive) "Device administrator is active" else "Uninstalling requires disabling device administrator first",
-                                        ),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                Switch(
-                                    checked = deviceAdminActive,
-                                    onCheckedChange = { enabled ->
-                                        if (enabled) onEnableDeviceAdmin() else onDisableDeviceAdmin()
-                                    },
-                                )
-                            }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(stringResource(R.string.parent_auth_ledger_title), fontWeight = FontWeight.Medium)
+                        Text(
+                            stringResource(
+                                R.string.parent_auth_ledger_summary,
+                                if (unlockLedger.requestsAreLowerBound) "≥${unlockLedger.requests}" else unlockLedger.requests.toString(),
+                                if (unlockLedger.approvalsAreLowerBound) "≥${unlockLedger.approvals}" else unlockLedger.approvals.toString(),
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (unlockLedger.requestsAreLowerBound || unlockLedger.approvalsAreLowerBound) {
                             Text(
-                                localizedText(
-                                    context,
-                                    "这是系统设备管理器保护，不是不可绕过的防篡改功能；清除数据、关闭权限或 Root 操作仍可能绕过。",
-                                    "This uses Android device administrator protection. It is not tamper-proof; clearing data, revoking permissions, or using Root can still bypass it.",
-                                ),
+                                stringResource(R.string.parent_auth_ledger_lower_bound),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -6103,6 +6719,12 @@ private fun SettingsDialog(
                                                     "等待作用域确认",
                                                     "Waiting for scope confirmation",
                                                 )
+                                            } else if (scopeSyncSnapshot.requestState != null) {
+                                                localizedText(
+                                                    context,
+                                                    "重新申请作用域",
+                                                    "Request scope again",
+                                                )
                                             } else {
                                                 localizedText(
                                                     context,
@@ -6124,6 +6746,17 @@ private fun SettingsDialog(
                             if (
                                 displayedProtectionPresentation.explicitIssuePackages.isNotEmpty()
                             ) {
+                                val issuePackages = displayedProtectionPresentation.explicitIssuePackages.sorted()
+                                // Package names are unreadable in a settings list; show the app label.
+                                val issueLabels = remember(issuePackages) {
+                                    issuePackages.take(3).map { packageName ->
+                                        runCatching {
+                                            context.packageManager.getApplicationLabel(
+                                                context.packageManager.getApplicationInfo(packageName, 0),
+                                            ).toString()
+                                        }.getOrDefault(packageName)
+                                    }
+                                }
                                 Text(
                                     localizedText(
                                         context,
@@ -6133,10 +6766,7 @@ private fun SettingsDialog(
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                                 Text(
-                                    displayedProtectionPresentation.explicitIssuePackages
-                                        .sorted()
-                                        .take(3)
-                                        .joinToString("\n"),
+                                    issueLabels.joinToString("\n"),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 3,
@@ -6701,11 +7331,29 @@ private fun SettingsDialog(
                                     color = MaterialTheme.colorScheme.primary,
                                     style = MaterialTheme.typography.bodySmall,
                                 )
+                                if (protectionMode == ProtectionMode.XPOSED &&
+                                    !com.liuml.apptimelimiter.security.PomodoroAlarmScheduler.canScheduleExact(context)) {
+                                    Text(
+                                        if (UiLanguage.isEnglish(context)) "Without Alarms & reminders access, background schedule enforcement may be delayed."
+                                        else "未授予「闹钟和提醒」权限，后台时段强停可能延后。",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
                             }
                         }
                     }
                 }
-                if (settingsVisibility.showHookReminderSettings) {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(stringResource(R.string.settings_allow_session_replan), Modifier.weight(1f))
+                        Switch(checked = replanEnabled, onCheckedChange = { replanEnabled = it })
+                    }
+                }
+                run {
                     item {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -6713,9 +7361,9 @@ private fun SettingsDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("退出前提醒", fontWeight = FontWeight.Medium)
+                                Text(localizedText(context, "到限提醒", "Limit reminder"), fontWeight = FontWeight.Medium)
                                 Text(
-                                    "Hook 目标到期前 5 秒显示倒计时",
+                                    localizedText(context, "到限前约 30 秒显示一条顶部提示", "Show a small tip about 30 seconds before the limit"),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
@@ -6732,29 +7380,9 @@ private fun SettingsDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text("全屏退出提醒", fontWeight = FontWeight.Medium)
+                                Text(localizedText(context, "震动提醒", "Vibration"), fontWeight = FontWeight.Medium)
                                 Text(
-                                    "开启后倒计时覆盖 Hook 目标；关闭时显示顶部圆角提醒",
-                                    style = MaterialTheme.typography.bodySmall,
-                                )
-                            }
-                            Switch(
-                                checked = fullScreenWarningEnabled,
-                                onCheckedChange = { fullScreenWarningEnabled = it },
-                                enabled = warningEnabled,
-                            )
-                        }
-                    }
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text("长震动提醒", fontWeight = FontWeight.Medium)
-                                Text(
-                                    "Hook 退出倒计时出现时震动一次",
+                                    localizedText(context, "顶部提示显示时震动一次", "Vibrate once when the tip appears"),
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
@@ -6784,11 +7412,11 @@ private fun SettingsDialog(
                         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween) {
                             Column(Modifier.weight(1f)) {
-                                Text(localizedText(context, "每 30 分钟提醒", "Usage duration reminder"), fontWeight = FontWeight.Medium)
+                                Text(localizedText(context, "今日累计每满 30 分钟提醒", "Remind after each 30 minutes used today"), fontWeight = FontWeight.Medium)
                                 Text(
                                     localizedText(
                                         context,
-                                        "每个管控应用当日累计使用每满 30 分钟提醒一次，显示实际已用时间及可计算的剩余时间。分组额度由成员共享；普通模式需允许通知。",
+                                        "每个管控应用在前台累计达到 30、60、90 分钟等档位时提醒。退出前预警和管控操作优先。普通模式需允许通知。",
                                         "Remind at each 30-minute milestone of daily usage for each managed app, showing actual usage and available remaining time. Group allowances are shared by members. Normal mode requires notification permission.",
                                     ),
                                     style = MaterialTheme.typography.bodySmall,
@@ -6839,9 +7467,10 @@ private fun SettingsDialog(
                             onValueChange = {
                                 extensionMinutes = it.filter(Char::isDigit).take(2)
                             },
-                            label = { Text("每次延时（分钟）") },
+                            label = { Text(localizedText(context, "单次最长延时（分钟）", "Maximum extension (minutes)")) },
                             supportingText = {
-                                Text("可设置 1–15 分钟")
+                                val max = RuleRepository.MAX_EXTENSION_SECONDS / 60L
+                                Text(localizedText(context, "可设置 1–${max} 分钟", "Choose 1–$max minutes"))
                             },
                             keyboardOptions =
                                 KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -6858,9 +7487,10 @@ private fun SettingsDialog(
                             onValueChange = {
                                 extensionDailyLimitText = it.filter(Char::isDigit).take(2)
                             },
-                            label = { Text("每日最多延时次数（全部应用共享）") },
+                            label = { Text(localizedText(context, "每日最多延时次数", "Daily extension limit")) },
                             supportingText = {
-                                Text("可设置 1–${ExtensionQuotaPolicy.MAX_DAILY_LIMIT} 次，默认 10 次")
+                                val max = ExtensionQuotaPolicy.MAX_DAILY_LIMIT
+                                Text(localizedText(context, "可设置 1–$max 次，全部应用共享", "Choose 1–$max; shared by all apps"))
                             },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                             isError = extensionDailyLimitText.isNotEmpty() &&
@@ -6871,22 +7501,27 @@ private fun SettingsDialog(
                         )
                     }
                     item {
-                        TextField(
-                            value = extensionSessionLimitText,
-                            onValueChange = {
-                                extensionSessionLimitText = it.filter(Char::isDigit).take(2)
-                            },
-                            label = { Text("每轮使用最多延时次数") },
-                            supportingText = {
-                                Text("每个应用或分组的连续使用轮次，可设置 1–${ExtensionQuotaPolicy.MAX_SESSION_LIMIT} 次，默认 3 次")
-                            },
-                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                            isError = extensionSessionLimitText.isNotEmpty() &&
-                                parsedExtensionSessionLimit == null,
-                            enabled = extensionEnabled,
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
+                        if (extensionEnabled) {
+                            Text(
+                                localizedText(context, "每轮可延时一次，分组成员共享这次机会。", "One extension per round, shared by apps in a group."),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            if (protectionMode == ProtectionMode.XPOSED &&
+                                OemCompatibilityNavigator.vendorFamily(Build.MANUFACTURER) == "XIAOMI"
+                            ) {
+                                Text(
+                                    localizedText(
+                                        context,
+                                        "如果时停未运行时看不到延时入口，请在应用信息中允许时停自启动。",
+                                        "If Extend is missing when Time Stop is not running, allow autostart for Time Stop in App info.",
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                TextButton(onClick = onOpenAppSystemSettings) {
+                                    Text(localizedText(context, "自启动与电池设置", "Autostart and battery settings"))
+                                }
+                            }
+                        }
                     }
                 }
                 item { HorizontalDivider() }
@@ -7202,6 +7837,18 @@ private fun SettingsDialog(
                 }
                 item {
                     SettingsEntry(
+                        title = localizedText(context, "重新打开首次引导", "Reopen setup guide"),
+                        description = localizedText(
+                            context,
+                            "重新检查保护方式、权限和目标应用；不会清空现有规则",
+                            "Review protection mode, permissions, and target app without clearing existing rules",
+                        ),
+                        action = localizedText(context, "开始 ›", "Start ›"),
+                        onClick = onOpenOnboarding,
+                    )
+                }
+                item {
+                    SettingsEntry(
                         title = "检查更新",
                         description = "从 GitHub Releases 检查并下载新版 APK",
                         action = "检查 ›",
@@ -7269,11 +7916,9 @@ private fun SettingsDialog(
                 onClick = {
                     onSave(draftSettings)
                 },
-                enabled = !rootAuthorizationPending && (!extensionEnabled || parsedMinutes != null) &&
-                    (!extensionEnabled ||
-                        (parsedExtensionDailyLimit != null &&
-                            parsedExtensionSessionLimit != null)),
-            ) { Text(localizedText(context, "保存并返回", "Save and return")) }
+                enabled = !rootAuthorizationPending &&
+                    (!extensionEnabled || (parsedMinutes != null && parsedExtensionDailyLimit != null)),
+            ) { Text(localizedText(context, "保存", "Save")) }
         },
         dismissButton = { TextButton(onClick = dismissSettings) { Text(localizedText(context, "返回", "Back")) } },
     )
@@ -7331,10 +7976,11 @@ private fun SettingsDialog(
             confirmButton = {
                 Button(
                     onClick = {
+                        // T38：无障碍声明“已知悉”标记；丢失只会让声明重新弹出（更保守的方向），它不是授权凭据，故用 apply()。
                         context.getSharedPreferences("ui", Context.MODE_PRIVATE)
                             .edit()
                             .putBoolean(NON_ROOT_DISCLOSURE_ACCEPTED_KEY, true)
-                            .commit()
+                            .apply()
                         showAccessibilityDisclosure = false
                         protectionMode = pendingProtectionMode ?: ProtectionMode.ACCESSIBILITY
                         pendingProtectionMode = null
@@ -7537,8 +8183,8 @@ private fun DonationPromptDialog(
                 Text(
                     localizedText(
                         context,
-                        "捐助完全自愿，不捐助也不会影响任何功能。本版本仅提示一次。",
-                        "Donations are entirely optional and never affect app features. This appears once per version.",
+                        "捐助完全自愿。",
+                        "Donations are entirely optional.",
                     ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -7559,14 +8205,60 @@ private fun DonationPromptDialog(
 }
 
 @Composable
+private fun GithubStarPromptDialog(onOpenGithub: () -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(localizedText(context, "在 GitHub 收藏时停", "Star Time Stop on GitHub")) },
+        text = {
+            Text(localizedText(
+                context,
+                "如果时停对你有帮助，欢迎在 GitHub 仓库点一下 Star，免费支持开发。",
+                "If Time Stop has helped you, give it a Star on GitHub to support development for free.",
+            ))
+        },
+        confirmButton = {
+            Button(onClick = onOpenGithub) {
+                Text(localizedText(context, "去 GitHub 收藏", "Open GitHub to star"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(localizedText(context, "关闭", "Close"))
+            }
+        },
+    )
+}
+
+/**
+ * Maps a WebDAV failure reason to a readable sentence.
+ *
+ * The raw reason is a protocol-level code (`webdav_strong_etag_required`, …); it stays in the log
+ * so support can grep it, while the dialog only shows text a user can act on.
+ */
+private fun webDavFailureMessage(context: Context, reason: String?): String {
+    if (reason.isNullOrBlank()) return context.getString(com.liuml.apptimelimiter.R.string.webdav_error_generic)
+    android.util.Log.w("AppTimeLimiter", "webdav_failure reason=$reason")
+    val id = when (reason) {
+        "webdav_strong_etag_required" -> com.liuml.apptimelimiter.R.string.webdav_error_strong_etag
+        "webdav_conflict" -> com.liuml.apptimelimiter.R.string.webdav_error_conflict
+        "webdav_verify_failed" -> com.liuml.apptimelimiter.R.string.webdav_error_verify_failed
+        "webdav_https_required" -> com.liuml.apptimelimiter.R.string.webdav_error_https_required
+        "webdav_busy" -> com.liuml.apptimelimiter.R.string.webdav_error_busy
+        else -> com.liuml.apptimelimiter.R.string.webdav_error_generic
+    }
+    return context.getString(id)
+}
+
+@Composable
 @OptIn(ExperimentalLayoutApi::class)
 private fun WebDavDialog(
-    initial: SavedWebDavConfig,
+    onLoad: suspend () -> Result<SavedWebDavConfig>,
     languageMode: AppLanguageMode,
     onDismiss: () -> Unit,
-    onSave: (SavedWebDavConfig) -> Unit,
-    onSync: (SavedWebDavConfig) -> Unit,
-    onDownload: (SavedWebDavConfig, (Result<PortableBackupV1>) -> Unit) -> Unit,
+    onSave: suspend (SavedWebDavConfig) -> Boolean,
+    onSync: suspend (SavedWebDavConfig) -> WebDavResult,
+    onDownload: suspend (SavedWebDavConfig) -> Result<PortableBackupV1>,
     onApplyRemote: (PortableBackupV1) -> Unit,
 ) {
     val context = LocalContext.current
@@ -7576,43 +8268,111 @@ private fun WebDavDialog(
             AppLocaleController.resolvedLanguage(context, languageMode) == SupportedLanguage.ENGLISH,
         )
     }
-    var endpoint by remember { mutableStateOf(initial.endpoint) }
-    var username by remember { mutableStateOf(initial.username) }
-    var password by remember { mutableStateOf(initial.password) }
-    var syncPassword by remember { mutableStateOf(initial.syncPassword) }
-    var autoSync by remember { mutableStateOf(initial.autoSync) }
+    val scope = rememberCoroutineScope()
+    var endpoint by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    var syncPassword by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var syncPasswordVisible by remember { mutableStateOf(false) }
+    var autoSync by remember { mutableStateOf(false) }
+    var loaded by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var busy by remember { mutableStateOf(false) }
+    var loadRevision by remember { mutableIntStateOf(0) }
     var remoteBackup by remember { mutableStateOf<PortableBackupV1?>(null) }
     var remoteError by remember { mutableStateOf<String?>(null) }
+    var status by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(loadRevision) {
+        loading = true
+        try {
+            onLoad().onSuccess {
+                endpoint = it.endpoint
+                username = it.username
+                password = it.password
+                syncPassword = it.syncPassword
+                autoSync = it.autoSync
+                loaded = true
+                remoteError = null
+            }.onFailure { remoteError = wording.text("配置读取失败，请重试", "Could not load configuration. Try again.") }
+        } catch (error: Exception) {
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            remoteError = wording.text("配置读取失败，请重试", "Could not load configuration. Try again.")
+        } finally {
+            loading = false
+        }
+    }
     val config = SavedWebDavConfig(endpoint.trim(), username, password, syncPassword, autoSync)
+    fun perform(action: suspend () -> Unit) {
+        if (busy || !loaded) return
+        busy = true
+        remoteError = null
+        status = null
+        scope.launch {
+            try { action() }
+            catch (error: Exception) {
+                if (error is kotlinx.coroutines.CancellationException) throw error
+                remoteError = wording.text("操作失败，输入已保留，请重试", "Operation failed. Your input is retained; try again.")
+            } finally { busy = false }
+        }
+    }
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!busy) onDismiss() },
         title = { Text("WebDAV 同步") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("备份使用 AES-GCM 加密。同步密码不会上传云端，请牢记。", style = MaterialTheme.typography.bodySmall)
-                OutlinedTextField(endpoint, { endpoint = it }, label = { Text("WebDAV 地址") }, singleLine = true)
-                OutlinedTextField(username, { username = it }, label = { Text("用户名") }, singleLine = true)
-                OutlinedTextField(password, { password = it }, label = { Text("WebDAV 密码") }, singleLine = true)
-                OutlinedTextField(syncPassword, { syncPassword = it }, label = { Text("同步密码") }, singleLine = true)
+                if (loading || busy) CircularProgressIndicator(Modifier.size(24.dp))
+                if (!loaded && !loading) TextButton(onClick = { loadRevision++ }) { Text(wording.text("重新读取", "Reload")) }
+                OutlinedTextField(endpoint, { endpoint = it }, enabled = loaded && !busy, label = { Text("WebDAV 地址") }, singleLine = true)
+                OutlinedTextField(username, { username = it }, enabled = loaded && !busy, label = { Text("用户名") }, singleLine = true)
+                OutlinedTextField(password, { password = it }, enabled = loaded && !busy,
+                    label = { Text("WebDAV 密码") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = { TextButton(enabled = loaded && !busy, onClick = { passwordVisible = !passwordVisible }) {
+                        Text(if (passwordVisible) wording.text("隐藏", "Hide") else wording.text("显示", "Show"))
+                    } })
+                OutlinedTextField(syncPassword, { syncPassword = it }, enabled = loaded && !busy,
+                    label = { Text("同步密码") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    visualTransformation = if (syncPasswordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = { TextButton(enabled = loaded && !busy, onClick = { syncPasswordVisible = !syncPasswordVisible }) {
+                        Text(if (syncPasswordVisible) wording.text("隐藏", "Hide") else wording.text("显示", "Show"))
+                    } })
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("打开时自动同步", Modifier.weight(1f))
-                    Switch(checked = autoSync, onCheckedChange = { autoSync = it })
+                    Switch(checked = autoSync, onCheckedChange = { autoSync = it }, enabled = loaded && !busy)
                 }
                 remoteError?.let { message ->
-                    Text(wording.text("下载失败：", "Download failed: ") + wording.error(message), color = MaterialTheme.colorScheme.error)
+                    Text(message, color = MaterialTheme.colorScheme.error)
                 }
+                status?.let { Text(it) }
             }
         },
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { onDownload(config) { result ->
-                    result.onSuccess { remoteBackup = it; remoteError = null }.onFailure { remoteError = it.message.orEmpty() }
+                TextButton(enabled = loaded && !busy, onClick = { perform {
+                    onDownload(config).onSuccess { remoteBackup = it }.onFailure {
+                        remoteError = webDavFailureMessage(context, it.message)
+                    }
                 } }) { Text("下载") }
-                TextButton(onClick = { onSync(config) }) { Text("上传") }
-                Button(onClick = { onSave(config); onDismiss() }) { Text("保存") }
+                TextButton(enabled = loaded && !busy, onClick = { perform {
+                    when (val result = onSync(config)) {
+                        is WebDavResult.Success -> status = wording.text("WebDAV 上传成功", "WebDAV upload succeeded")
+                        is WebDavResult.Conflict -> remoteError = wording.text("云端配置已变化，请先下载并预览差异", "Cloud configuration changed. Download and review the differences first.")
+                        is WebDavResult.Failure -> remoteError = webDavFailureMessage(context, result.reason)
+                    }
+                } }) { Text("上传") }
+                Button(enabled = loaded && !busy, onClick = { perform {
+                    if (onSave(config)) {
+                        Toast.makeText(context, wording.text("WebDAV 配置已保存", "WebDAV configuration saved"), Toast.LENGTH_SHORT).show()
+                        onDismiss()
+                    } else remoteError = wording.text("配置保存失败，输入已保留，请重试", "Save failed. Your input is retained; try again.")
+                } }) { Text("保存") }
             }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("取消") } },
     )
     remoteBackup?.let { backup ->
         AlertDialog(
@@ -7901,6 +8661,7 @@ private val QQ_PACKAGES = listOf("com.tencent.mobileqq", "com.tencent.tim")
 private const val UI_PREFERENCES = "ui"
 private const val USAGE_MILESTONE_NOTIFICATION_PERMISSION_REQUEST = 7601
 private const val HIDE_RECENTS_CARD_KEY = "hide_recents_card"
+private const val CHILD_LOCK_INCONSISTENT_SIGNATURE_KEY = "child_lock_inconsistent_signature"
 private const val FEATURE_INTRO_DISABLED_KEY = "feature_intro_disabled"
 private const val PROTECTION_DEGRADED_SIGNATURE_KEY = "protection_degraded_signature"
 private const val NON_ROOT_REPAIR_SUPPRESSED_SIGNATURES_KEY =
@@ -7913,20 +8674,26 @@ private const val BETA_INVITE_LAST_VERSION_KEY = "beta_invite_last_version"
 private const val NON_ROOT_DISCLOSURE_ACCEPTED_KEY =
     "non_root_accessibility_disclosure_accepted"
 private const val DONATION_PROMPT_LAST_VERSION_KEY = "donation_prompt_last_version"
+private const val DONATION_PROMPT_LAST_SHOWN_AT_KEY = "donation_prompt_last_shown_at"
+private const val DONATION_PROMPT_LAST_DRAW_AT_KEY = "donation_prompt_last_draw_at"
+private const val SUPPORT_GITHUB_REPOSITORY_URL = "https://github.com/TACPR/com.liuml.apptimelimiter"
 private const val AUTOMATIC_UPDATE_LAST_CHECK_AT_KEY = "automatic_update_last_check_at"
+private const val AUTOMATIC_UPDATE_FAILURE_COUNT_KEY = "automatic_update_failure_count"
 private const val AUTOMATIC_UPDATE_LAST_PROMPT_VERSION_KEY =
     "automatic_update_last_prompt_version"
 private const val AUTOMATIC_UPDATE_LAST_PROMPT_AT_KEY = "automatic_update_last_prompt_at"
 
-private fun acknowledgeDonationPrompt(context: Context) {
-    context.getSharedPreferences("ui", Context.MODE_PRIVATE)
-        .edit()
-        .putInt(DONATION_PROMPT_LAST_VERSION_KEY, BuildConfig.VERSION_CODE)
-        .commit()
+/**
+ * [localizedText] is called from composition at hundreds of call sites, and building a
+ * [RuleRepository] re-runs storage initialization. Cache the language mode briefly instead of
+ * touching storage on every recomposition.
+ */
+private object LocalizedTextLanguageCache {
+    fun mode(context: Context): AppLanguageMode = UiLanguage.mode(context)
 }
 
 private fun localizedText(context: Context, chinese: String, english: String): String {
-    val mode = RuleRepository(context).getGlobalSettings().languageMode
+    val mode = LocalizedTextLanguageCache.mode(context)
     return if (AppLocaleController.resolvedLanguage(context, mode) == SupportedLanguage.ENGLISH) {
         english
     } else {
@@ -7947,6 +8714,21 @@ private fun scopeSyncStatusText(
         context,
         "等待 LSPosed 确认作用域变更。",
         "Waiting for LSPosed to confirm the scope change.",
+    )
+    snapshot.requestState == ScopeRequestState.FAILED -> localizedText(
+        context,
+        "作用域申请失败：${snapshot.lastError ?: "部分应用未批准"}。可点“重新申请作用域”再试一次。",
+        "Scope request failed: ${snapshot.lastError ?: "some apps were not approved"}. Tap \"Request scope again\" to retry.",
+    )
+    snapshot.requestState == ScopeRequestState.AWAITING_APPROVAL -> localizedText(
+        context,
+        "${snapshot.pendingPackages.size} 个应用已申请加入作用域，等待 LSPosed 批准：请在系统通知里点“允许”，再回到本页重新同步。",
+        "${snapshot.pendingPackages.size} apps have been requested. Approve the LSPosed notification, then resync on this page.",
+    )
+    snapshot.requestState == ScopeRequestState.NOT_REQUESTED -> localizedText(
+        context,
+        "${snapshot.pendingPackages.size} 个应用还没申请加入作用域，点“重新申请作用域”即可发起申请。",
+        "${snapshot.pendingPackages.size} apps have not been requested yet. Tap \"Request scope again\" to ask LSPosed.",
     )
     snapshot.failedPackages.isNotEmpty() -> localizedText(
         context,
@@ -8004,277 +8786,1072 @@ private fun DiagnosticLogDialog(
     )
 }
 
+private data class EditorWriteResult<T>(val persisted: Boolean, val value: T? = null, val followUpComplete: Boolean = true) {
+    fun error(context: Context, actionRes: Int): String? = when {
+        !persisted -> context.getString(R.string.editor_change_not_persisted, context.getString(actionRes))
+        value == null || !followUpComplete ->
+            context.getString(R.string.editor_change_not_synced, context.getString(actionRes))
+        else -> null
+    }
+}
+
+/** Storage, read-back, diagnostics and propagation all stay off the Compose thread. */
+private suspend fun <T : Any> persistEditorChange(
+    write: () -> Boolean,
+    reload: () -> T,
+    afterWrite: () -> Unit,
+): EditorWriteResult<T> = withContext(Dispatchers.IO) {
+    if (!runCatching(write).getOrDefault(false)) return@withContext EditorWriteResult<T>(persisted = false)
+    val value = runCatching(reload).getOrNull()
+    val propagated = runCatching(afterWrite).isSuccess
+    EditorWriteResult(persisted = true, value = value, followUpComplete = propagated)
+}
+
 @Composable
-private fun RuleDialog(
+private fun RuleSavingContent(saving: Boolean, content: @Composable () -> Unit) {
+    val focusManager = LocalFocusManager.current
+    LaunchedEffect(saving) { if (saving) focusManager.clearFocus(force = true) }
+    Box {
+        content()
+        if (saving) {
+            Box(Modifier.matchParentSize().background(MaterialTheme.colorScheme.surface.copy(alpha = 0.9f))
+                .clickable { }, contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator()
+                    Text("正在保存，请稍候…")
+                }
+            }
+        }
+    }
+}
+
+/** Full-screen second level editor used when a rule is opened from the app list. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RuleSettingsPage(
+    title: String,
+    subtitle: String,
+    saving: Boolean,
+    canSave: Boolean,
+    saveLabel: String,
+    onBack: () -> Unit,
+    onSave: () -> Unit,
+    debugAction: (() -> Unit)?,
+    content: @Composable () -> Unit,
+) {
+    BackHandler(enabled = !saving) { onBack() }
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        Text(title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(
+                            subtitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                },
+                navigationIcon = {
+                    TextButton(onClick = onBack, enabled = !saving) {
+                        FunctionIcon("back", Modifier.size(20.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("返回")
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                ),
+            )
+        },
+        bottomBar = {
+            Surface(color = MaterialTheme.colorScheme.background) {
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 760.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (debugAction != null) {
+                            TextButton(onClick = debugAction, enabled = canSave && !saving) { Text("10 秒") }
+                        }
+                        OutlinedButton(onClick = onBack, enabled = !saving, modifier = Modifier.weight(1f)) { Text("取消") }
+                        Button(onClick = onSave, enabled = canSave && !saving, modifier = Modifier.weight(2f)) { Text(saveLabel) }
+                    }
+                }
+            }
+        },
+    ) { innerPadding ->
+        Box(Modifier.fillMaxSize().padding(innerPadding)) { content() }
+    }
+}
+
+/** Collapsible group of related rule settings; the expansion state survives rotation. */
+@Composable
+private fun RuleSectionCard(
+    title: String,
+    subtitle: String,
+    storageKey: String,
+    initiallyExpanded: Boolean,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by rememberSaveable(storageKey) { mutableStateOf(initiallyExpanded) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(16.dp),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(title, fontWeight = FontWeight.SemiBold)
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+/** 次级说明默认收在「更多信息」里，避免主界面堆满术语。 */
+@Composable
+private fun MoreInfoDisclosure(
+    summary: String,
+    storageKey: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    var expanded by rememberSaveable(storageKey) { mutableStateOf(false) }
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(12.dp),
+    ) {
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("更多信息", fontWeight = FontWeight.Medium)
+                    Text(summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    if (expanded) "收起" else "展开",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    content = content,
+                )
+            }
+        }
+    }
+}
+
+private fun ruleNumberError(value: String, label: String, minimum: Long, maximum: Long): String? = when {
+    value.isBlank() -> "请填写$label"
+    value.any { it !in '0'..'9' } || value.toLongOrNull() == null -> "$label 必须是整数"
+    value.toLong() !in minimum..maximum -> "$label 必须在 $minimum–$maximum 范围内"
+    else -> null
+}
+
+private fun parseRuleNumber(value: String, minimum: Long, maximum: Long): Long? =
+    value.takeIf { ruleNumberError(it, "数值", minimum, maximum) == null }?.toLongOrNull()
+
+private data class WaitInputErrors(val base: String?, val step: String?, val maximum: String?) {
+    val valid: Boolean get() = base == null && step == null && maximum == null
+}
+
+private fun waitInputErrors(enabled: Boolean, escalating: Boolean, base: String, step: String, maximum: String): WaitInputErrors {
+    if (!enabled) return WaitInputErrors(null, null, null)
+    val minimum = PreOpenDecisionGatePolicy.MIN_WAIT_SECONDS
+    val upper = PreOpenDecisionGatePolicy.MAX_WAIT_SECONDS
+    val baseError = ruleNumberError(base, "基础等待", minimum, upper)
+    val maximumError = ruleNumberError(maximum, "最大等待", minimum, upper)
+        ?: if (baseError == null && maximum.toLong() < base.toLong()) "最大等待不能低于基础等待（$base 秒）" else null
+    return WaitInputErrors(baseError,
+        if (escalating) ruleNumberError(step, "每次增加", minimum, upper) else null, maximumError)
+}
+
+@Composable
+private fun WaitNumberField(value: String, onChange: (String) -> Unit, label: String, error: String?, hint: String = "范围 0–300 秒") {
+    OutlinedTextField(value, onChange, label = { Text(label) }, suffix = { Text("秒") },
+        isError = error != null, supportingText = { Text(error ?: hint) },
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        singleLine = true, modifier = Modifier.fillMaxWidth())
+}
+
+@Composable
+private fun RuleFormSection(title: String) {
+    HorizontalDivider()
+    Text(title, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(top = 8.dp))
+}
+
+private data class SavedRuleSummary(
+    val rule: AppRule,
+    val group: AppGroup?,
+    val dailyUsedMillis: Long?,
+    val dailyLaunchUsed: Int?,
+    val ordinaryExtensionAllowed: Boolean,
+    val extensionSeconds: Long,
+    val focus: PomodoroState?,
+    val evaluatedAt: ZonedDateTime,
+)
+
+/**
+ * Names every value the preview had to assume. An unlabelled guess reads as a measured fact, which is
+ * exactly the confusion "the preview says I still have time but the app blocks me" comes from.
+ */
+private fun simulationAssumptionLine(context: Context, unknown: Set<SimulationField>): String {
+    val labels = unknown.joinToString(context.getString(R.string.simulation_label_separator)) { field ->
+        context.getString(
+            when (field) {
+                SimulationField.DAILY_USAGE -> R.string.simulation_unknown_daily_usage
+                SimulationField.GROUP_DAILY_USAGE -> R.string.simulation_unknown_group_daily_usage
+                SimulationField.SESSION_USAGE -> R.string.simulation_unknown_session_usage
+                SimulationField.GROUP_SESSION_USAGE -> R.string.simulation_unknown_group_session_usage
+                SimulationField.DAILY_LAUNCH_USAGE -> R.string.simulation_unknown_daily_launch_usage
+                SimulationField.COOLDOWN -> R.string.simulation_unknown_cooldown
+            },
+        )
+    }
+    return context.getString(R.string.simulation_assumption_zero_usage, labels)
+}
+
+/** Saved configuration and a bounded preview; runtime decisions remain in the shared policies. */
+@Composable
+private fun EffectiveRuleSummary(packageName: String) {
+    val context = LocalContext.current
+    var summary by remember(packageName) { mutableStateOf<SavedRuleSummary?>(null) }
+    var failed by remember(packageName) { mutableStateOf(false) }
+    var refreshRevision by remember(packageName) { mutableIntStateOf(0) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, packageName) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshRevision++
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(packageName, refreshRevision) {
+        summary = null
+        failed = false
+        val result = withContext(Dispatchers.IO) { runCatching {
+            val measurementDay = LocalDate.now()
+            val repository = RuleRepository(context)
+            val rule = repository.getRule(packageName)
+            val group = repository.groupForPackage(packageName)
+            val packages = group?.packageNames ?: setOf(packageName)
+            val used = runCatching {
+                val usage = UsageStatsRepository(context)
+                val system = DeviceUsageStatsRepository(context).todayUsageSummaries(packages.toList())
+                check(packages.all(system::containsKey)) { "usage_snapshot_unavailable" }
+                GroupUsagePolicy.authoritativeTotalMillis(packages,
+                    system.mapValues { it.value.durationMillis },
+                    packages.associateWith { usage.summaryToday(it).durationMillis })
+            }.getOrNull()
+            // A-34：-1 表示这条记录读不出来（未知），不能当成"今天启动 0 次"参与估算或显示。
+            val launches = runCatching { ManagerControlDatabase.get(context).dailyLaunchCount(packageName, LocalDate.now()) }
+                .getOrNull()
+                ?.takeIf { !DailyLaunchCountReadPolicy.isUnknown(it) }
+            val settings = repository.getGlobalSettings()
+            val focus = runCatching { PomodoroRuntimeRepository(context).state() }.getOrNull()
+            val sameDay = LocalDate.now() == measurementDay
+            SavedRuleSummary(rule, group, used.takeIf { sameDay }, launches.takeIf { sameDay }, repository.ordinaryExtensionAllowed(packageName),
+                settings.extensionSeconds, focus, ZonedDateTime.now())
+        } }
+        summary = result.getOrNull()
+        failed = result.isFailure
+    }
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(stringResource(R.string.rule_current_title), fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(enabled = summary != null || failed, onClick = { refreshRevision++ }) {
+                    Text(stringResource(R.string.action_refresh))
+                }
+            }
+            val saved = summary
+            if (saved == null) {
+                Text(if (failed) "读取失败，草稿未丢。" else "正在读取…")
+            } else {
+                val rule = saved.rule
+                val group = saved.group
+                val active = RuleActivationPolicy.hasEffectiveRule(rule, group)
+                Text(
+                    (if (group == null) "个人规则" else "分组「${group.name}」· 个人规则暂停") +
+                        " · " + saved.evaluatedAt.format(java.time.format.DateTimeFormatter.ofPattern("HH:mm")),
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (group != null) {
+                    Text("分组停用后个人规则不恢复。", style = MaterialTheme.typography.bodySmall)
+                }
+                if (!active) {
+                    Text(if (group != null) "分组未启用，个人规则暂停。" else "未启用管控。")
+                } else {
+                    val daily = group?.dailyEnabled ?: rule.dailyEnabled
+                    val perLaunch = group?.perLaunchEnabled ?: rule.perLaunchEnabled
+                    val schedule = group?.scheduleEnabled ?: rule.scheduleEnabled
+                    val cooldown = group?.cooldownEnabled ?: rule.cooldownEnabled
+                    val plan = group?.sessionPlanningEnabled ?: rule.sessionPlanningEnabled
+                    val wait = group?.preOpenWaitEnabled ?: rule.preOpenWaitEnabled
+                    if (daily) {
+                        val seconds = group?.dailyLimitSeconds ?: rule.effectiveDailyLimitSeconds
+                        val fixed = rule.dailyLimitSeconds
+                        val note = when {
+                            group != null -> ""
+                            rule.dailyReductionPlan == null -> ""
+                            seconds != fixed -> "（递减；固定 ${formatDuration(fixed)}）"
+                            else -> "（递减）"
+                        }
+                        Text("今日 " + formatDuration(seconds) + note +
+                            (saved.dailyUsedMillis?.let { " · 已用 ${formatSpokenDuration(context, it)}" } ?: ""))
+                    }
+                    val launchLimit = group == null && rule.dailyLaunchLimitEnabled
+                    val details = buildList {
+                        if (perLaunch) add("每轮 ${formatDuration(group?.perLaunchLimitSeconds ?: rule.perLaunchLimitSeconds)}")
+                        if (schedule) add(if ((group?.scheduleMode ?: rule.scheduleMode) == ScheduleMode.ALLOW_ONLY) "仅限设定时段" else "设定时段禁用")
+                        if (cooldown) add("休息 ${formatDuration(group?.cooldownSeconds ?: rule.cooldownSeconds)}")
+                        if (plan) add(if (group?.preOpenSkipAllowed ?: rule.preOpenSkipAllowed) "打开前可跳过" else "打开前需定计划")
+                        if (wait) add("打开前等 ${group?.preOpenWaitSeconds ?: rule.preOpenWaitSeconds} 秒" +
+                            if (group?.preOpenWaitEscalationEnabled ?: rule.preOpenWaitEscalationEnabled) {
+                                "（每次 +${group?.preOpenWaitStepSeconds ?: rule.preOpenWaitStepSeconds}，上限 ${group?.preOpenWaitMaxSeconds ?: rule.preOpenWaitMaxSeconds}）"
+                            } else "")
+                        if (launchLimit) add("今日启动 ${saved.dailyLaunchUsed?.toString() ?: "未读取"}/${rule.dailyLaunchLimit}")
+                        add(if (saved.ordinaryExtensionAllowed) "可延时 ${formatDuration(saved.extensionSeconds)}" else "延时关闭")
+                    }
+                    Text(details.joinToString(" · "))
+                    if ((!daily || saved.dailyUsedMillis != null) && (!launchLimit || saved.dailyLaunchUsed != null)) {
+                        // The factory owns "known vs assumed"; this screen must never invent a zero.
+                        val build = RuleSimulationInputFactory.build(
+                            rule = if (group == null) rule else AppRule(packageName),
+                            group = group,
+                            usage = SimulationInputs(
+                                dailyUsedMillis = saved.dailyUsedMillis,
+                                groupDailyUsedMillis = saved.dailyUsedMillis,
+                                dailyLaunchUsed = saved.dailyLaunchUsed,
+                            ),
+                            now = saved.evaluatedAt,
+                        )
+                        val preview = RuleSimulationPolicy.evaluate(build.input)
+                        Text(when (preview.reason) {
+                            RuleSimulationReason.ALLOWED -> "预估：仍有余量（非实时）"
+                            RuleSimulationReason.SCHEDULE -> "预估：不在允许时段"
+                            RuleSimulationReason.DAILY_QUOTA -> "预估：今日额度已用完"
+                            RuleSimulationReason.DAILY_LAUNCH_QUOTA -> "预估：今日启动已用完"
+                            RuleSimulationReason.SESSION_QUOTA -> "预估：本轮已满"
+                            RuleSimulationReason.COOLDOWN -> "预估：休息中"
+                            RuleSimulationReason.PLAN -> "预估：计划已结束"
+                        }, color = MaterialTheme.colorScheme.primary)
+                        if (build.mayOverestimateAvailability) {
+                            Text(
+                                simulationAssumptionLine(context, build.unknown),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    } else Text("用量未读取，无法预估。")
+                }
+                val focus = saved.focus
+                when {
+                    focus == null -> Text("专注状态未读取。", style = MaterialTheme.typography.bodySmall)
+                    PomodoroPolicy.blocksApps(focus, packageName, active) ->
+                        Text("专注拦截中；结束后恢复上述规则。")
+                    else -> Unit
+                }
+                Text("显示已保存规则；实时状态以应用内为准。",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupMemberDetailsDialog(app: InstalledApp, group: AppGroup, onDismiss: () -> Unit, onEditGroup: () -> Unit) {
+    AlertDialog(onDismissRequest = onDismiss, title = { Text(app.label) }, text = {
+        Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+            EffectiveRuleSummary(app.packageName)
+            Text("此应用属于「${group.name}」。修改分组规则会影响组内成员；移出后按个人规则原有启用状态恢复，递减的每日开关和手动暂停仍保留。")
+        }
+    }, confirmButton = { TextButton(onClick = onEditGroup) { Text("编辑分组规则") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } })
+}
+
+@Composable
+internal fun RuleDialog(
     app: InstalledApp,
     initialRule: AppRule,
     onDismiss: () -> Unit,
     onSave: (AppRule) -> Unit,
+    onDraftChange: (AppRule) -> Unit = {},
+    saving: Boolean = false,
+    saveError: String? = null,
+    asPage: Boolean = false,
 ) {
-    var dailyEnabled by remember(app.packageName) { mutableStateOf(initialRule.dailyEnabled) }
-    var dailyMinutes by remember(app.packageName) {
+    var dailyEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.dailyEnabled) }
+    var dailyMinutes by rememberSaveable(app.packageName) {
         mutableStateOf((initialRule.dailyLimitSeconds / 60L).coerceAtLeast(1L).toString())
     }
-    var perLaunchEnabled by remember(app.packageName) { mutableStateOf(initialRule.perLaunchEnabled) }
-    var perLaunchMinutes by remember(app.packageName) {
+    var reductionDraftValue by rememberSaveable(app.packageName) {
+        mutableStateOf(com.liuml.apptimelimiter.core.DailyReductionPolicy.encode(initialRule.dailyReductionPlan))
+    }
+    var reductionPlanEnabled by rememberSaveable(app.packageName) {
+        mutableStateOf(initialRule.dailyReductionPlan != null)
+    }
+    val reductionDraft = remember(reductionDraftValue) { com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(reductionDraftValue) }
+    var reductionValid by rememberSaveable(app.packageName) { mutableStateOf(true) }
+    var allowOrdinaryExtension by rememberSaveable(app.packageName) { mutableStateOf(initialRule.allowOrdinaryExtension) }
+    var todayUsedMillis by remember(app.packageName) { mutableStateOf<Long?>(null) }
+    var dailyLaunchUsed by remember(app.packageName) { mutableStateOf<Int?>(null) }
+    var ordinaryExtensionSeconds by remember(app.packageName) { mutableStateOf<Long?>(null) }
+    var pendingImpact by remember(app.packageName) { mutableStateOf<AppRule?>(null) }
+    var pendingImpactDay by remember(app.packageName) { mutableStateOf<LocalDate?>(null) }
+    var localSaveError by remember(app.packageName) { mutableStateOf<String?>(null) }
+    val reductionToday = com.liuml.apptimelimiter.ui.rememberReductionEditorDate()
+    val context = LocalContext.current
+    val englishReduction = UiLanguage.isEnglish(context)
+    LaunchedEffect(app.packageName, reductionToday) {
+        todayUsedMillis = null
+        dailyLaunchUsed = null
+        ordinaryExtensionSeconds = withContext(Dispatchers.IO) { runCatching {
+            RuleRepository(context).getGlobalSettings().let { if (it.extensionEnabled) it.extensionSeconds else 0L }
+        }.getOrNull() }
+        todayUsedMillis = withContext(Dispatchers.IO) { runCatching {
+            val local = UsageStatsRepository(context).summaryToday(app.packageName).durationMillis
+            val system = com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository(context)
+                .todayUsageSummaries(listOf(app.packageName))[app.packageName]?.durationMillis
+                ?: error("usage_snapshot_unavailable")
+            maxOf(local, system).takeIf { LocalDate.now() == reductionToday }
+        }.getOrNull() }
+        dailyLaunchUsed = withContext(Dispatchers.IO) { runCatching {
+            ManagerControlDatabase.get(context).dailyLaunchCount(app.packageName, reductionToday)
+                .takeIf { LocalDate.now() == reductionToday && !DailyLaunchCountReadPolicy.isUnknown(it) }
+        }.getOrNull() }
+    }
+    var perLaunchEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.perLaunchEnabled) }
+    var perLaunchMinutes by rememberSaveable(app.packageName) {
         mutableStateOf((initialRule.perLaunchLimitSeconds / 60L).coerceAtLeast(1L).toString())
     }
-    var scheduleEnabled by remember(app.packageName) { mutableStateOf(initialRule.scheduleEnabled) }
+    var scheduleEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.scheduleEnabled) }
     var scheduleMode by remember(app.packageName) { mutableStateOf(initialRule.scheduleMode) }
     var scheduleWindows by remember(app.packageName) { mutableStateOf(initialRule.scheduleWindows) }
-    var cooldownEnabled by remember(app.packageName) { mutableStateOf(initialRule.cooldownEnabled) }
-    var sessionPlanningEnabled by remember(app.packageName) {
+    var cooldownEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.cooldownEnabled) }
+    var sessionPlanningEnabled by rememberSaveable(app.packageName) {
         mutableStateOf(initialRule.sessionPlanningEnabled)
     }
-    var cooldownMinutes by remember(app.packageName) {
+    var preOpenWaitEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.preOpenWaitEnabled) }
+    var preOpenWaitSeconds by rememberSaveable(app.packageName) {
+        mutableStateOf(initialRule.preOpenWaitSeconds.toString())
+    }
+    var preOpenWaitEscalationEnabled by rememberSaveable(app.packageName) {
+        mutableStateOf(initialRule.preOpenWaitEscalationEnabled)
+    }
+    var preOpenWaitStepSeconds by rememberSaveable(app.packageName) {
+        mutableStateOf(initialRule.preOpenWaitStepSeconds.toString())
+    }
+    var preOpenWaitMaxSeconds by rememberSaveable(app.packageName) {
+        mutableStateOf(initialRule.preOpenWaitMaxSeconds.toString())
+    }
+    var preOpenSkipAllowed by rememberSaveable(app.packageName) { mutableStateOf(initialRule.preOpenSkipAllowed) }
+    var dailyLaunchLimitEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.dailyLaunchLimitEnabled) }
+    var dailyLaunchLimit by rememberSaveable(app.packageName) { mutableStateOf(initialRule.dailyLaunchLimit.toString()) }
+    var cooldownMinutes by rememberSaveable(app.packageName) {
         mutableStateOf((initialRule.cooldownSeconds / 60L).coerceAtLeast(1L).toString())
     }
-    val parsedDailyMinutes = dailyMinutes.toLongOrNull()?.takeIf { it in 1..1440 }
-    val parsedPerLaunchMinutes = perLaunchMinutes.toLongOrNull()?.takeIf { it in 1..1440 }
-    val parsedCooldownMinutes = cooldownMinutes.toLongOrNull()?.takeIf { it in 1..1440 }
+    val parsedDailyMinutes = parseRuleNumber(dailyMinutes, 1, 1440)
+    val parsedPerLaunchMinutes = parseRuleNumber(perLaunchMinutes, 1, 1440)
+    val parsedCooldownMinutes = parseRuleNumber(cooldownMinutes, 1, 1440)
     val scheduleValid = !scheduleEnabled ||
         (scheduleWindows.isNotEmpty() && scheduleWindows.all(ScheduleWindow::isValid))
     val cooldownAvailable = CooldownPolicy.canEnable(dailyEnabled, perLaunchEnabled)
-    val canSave = (dailyEnabled || perLaunchEnabled || scheduleEnabled || sessionPlanningEnabled) &&
+    val parsedPreOpenWaitSeconds = parseRuleNumber(preOpenWaitSeconds, 0, 300)
+    val parsedPreOpenStepSeconds = parseRuleNumber(preOpenWaitStepSeconds, 0, 300)
+    val parsedPreOpenMaxSeconds = parseRuleNumber(preOpenWaitMaxSeconds, 0, 300)
+    val parsedDailyLaunchLimit = parseRuleNumber(dailyLaunchLimit, 1, 50)?.toInt()
+    val waitErrors = waitInputErrors(preOpenWaitEnabled, preOpenWaitEscalationEnabled,
+        preOpenWaitSeconds, preOpenWaitStepSeconds, preOpenWaitMaxSeconds)
+    val canSave = (dailyEnabled || perLaunchEnabled || scheduleEnabled || sessionPlanningEnabled || preOpenWaitEnabled || dailyLaunchLimitEnabled || initialRule.hasPersonalConfiguration()) &&
+        reductionValid &&
         (!dailyEnabled || parsedDailyMinutes != null) &&
         (!perLaunchEnabled || parsedPerLaunchMinutes != null) &&
         (!cooldownEnabled || parsedCooldownMinutes != null) &&
+        waitErrors.valid &&
+        (!dailyLaunchLimitEnabled || parsedDailyLaunchLimit != null) &&
         scheduleValid
-    val healthColors = LocalTimeStopExtendedColors.current
-    val rulePreview = remember(
-        dailyEnabled, parsedDailyMinutes, perLaunchEnabled, parsedPerLaunchMinutes,
-        scheduleEnabled, scheduleMode, scheduleWindows, cooldownEnabled, parsedCooldownMinutes,
+    fun validateSaveDate(candidate: AppRule, confirmedDay: LocalDate = reductionToday): Boolean {
+        val currentDay = LocalDate.now()
+        val plan = candidate.dailyReductionPlan
+        val invalidNewPlan = plan?.takeIf { it.id != initialRule.dailyReductionPlan?.id }?.let {
+            it.checkpointDay != currentDay.toEpochDay() || it.startDay < currentDay.toEpochDay()
+        } == true
+        val expired = confirmedDay != currentDay || reductionToday != currentDay ||
+            invalidNewPlan
+        if (expired) {
+            localSaveError = "设备日期已变化，递减草稿或当天影响需重新核对；当前输入已保留。"
+            pendingImpact = null
+            return false
+        }
+        return true
+    }
+    fun submitRule(candidate: AppRule, confirmedDay: LocalDate = reductionToday) {
+        if (saving || !validateSaveDate(candidate, confirmedDay) || !canSave) return
+        localSaveError = null
+        pendingImpact = null
+        onSave(candidate)
+    }
+    fun requestReductionSave(candidate: AppRule) {
+        if (saving || !validateSaveDate(candidate) || !canSave) return
+        localSaveError = null
+        val raises = candidate.dailyEnabled && candidate.effectiveDailyLimitSeconds > initialRule.effectiveDailyLimitSeconds
+        val reached = candidate.dailyEnabled && todayUsedMillis?.let { it >= candidate.effectiveDailyLimitSeconds * 1000 } == true
+        val adjusted = initialRule.dailyReductionPlan != null &&
+            candidate.dailyReductionPlan?.id != initialRule.dailyReductionPlan.id
+        if (raises || reached || adjusted || (candidate.dailyEnabled && todayUsedMillis == null)) {
+            pendingImpactDay = LocalDate.now()
+            pendingImpact = candidate
+        } else submitRule(candidate)
+    }
+    fun currentRuleDraft(): AppRule = initialRule.copy(
+        enabled = com.liuml.apptimelimiter.core.RuleActivationPolicy.shouldEnablePersonalRule(
+            dailyEnabled = dailyEnabled,
+            perLaunchEnabled = perLaunchEnabled,
+            scheduleEnabled = scheduleEnabled,
+            sessionPlanningEnabled = sessionPlanningEnabled,
+            preOpenWaitEnabled = preOpenWaitEnabled,
+            dailyLaunchLimitEnabled = dailyLaunchLimitEnabled,
+        ),
+        sessionPlanningEnabled = sessionPlanningEnabled,
+        preOpenWaitEnabled = preOpenWaitEnabled,
+        preOpenWaitSeconds = parsedPreOpenWaitSeconds ?: initialRule.preOpenWaitSeconds,
+        preOpenWaitEscalationEnabled = preOpenWaitEscalationEnabled,
+        preOpenWaitStepSeconds = parsedPreOpenStepSeconds ?: initialRule.preOpenWaitStepSeconds,
+        preOpenWaitMaxSeconds = parsedPreOpenMaxSeconds ?: initialRule.preOpenWaitMaxSeconds,
+        preOpenSkipAllowed = preOpenSkipAllowed,
+        dailyLaunchLimitEnabled = dailyLaunchLimitEnabled,
+        dailyLaunchLimit = parsedDailyLaunchLimit ?: initialRule.dailyLaunchLimit,
+        dailyEnabled = dailyEnabled,
+        dailyLimitSeconds = (parsedDailyMinutes ?: initialRule.dailyLimitSeconds / 60L) * 60L,
+        dailyReductionPlan = reductionDraft,
+        allowOrdinaryExtension = allowOrdinaryExtension,
+        perLaunchEnabled = perLaunchEnabled,
+        perLaunchLimitSeconds = (parsedPerLaunchMinutes ?: initialRule.perLaunchLimitSeconds / 60L) * 60L,
+        scheduleEnabled = scheduleEnabled,
+        scheduleMode = scheduleMode,
+        scheduleWindows = scheduleWindows,
+        cooldownEnabled = cooldownEnabled && cooldownAvailable,
+        cooldownSeconds = (parsedCooldownMinutes ?: initialRule.cooldownSeconds / 60L) * 60L,
+    )
+    val draftCallback by rememberUpdatedState(onDraftChange)
+    LaunchedEffect(
+        dailyEnabled, parsedDailyMinutes, reductionDraft, allowOrdinaryExtension,
+        perLaunchEnabled, parsedPerLaunchMinutes, scheduleEnabled, scheduleMode,
+        scheduleWindows, cooldownEnabled, parsedCooldownMinutes, sessionPlanningEnabled,
+        preOpenWaitEnabled, parsedPreOpenWaitSeconds, preOpenWaitEscalationEnabled,
+        parsedPreOpenStepSeconds, parsedPreOpenMaxSeconds, preOpenSkipAllowed,
+        dailyLaunchLimitEnabled, parsedDailyLaunchLimit, canSave,
     ) {
-        RuleSimulationPolicy.evaluate(
-            RuleSimulationInput(
-                rule = initialRule.copy(
-                    dailyEnabled = dailyEnabled,
-                    dailyLimitSeconds = (parsedDailyMinutes ?: 1L) * 60L,
-                    perLaunchEnabled = perLaunchEnabled,
-                    perLaunchLimitSeconds = (parsedPerLaunchMinutes ?: 1L) * 60L,
-                    scheduleEnabled = scheduleEnabled && scheduleValid,
-                    scheduleMode = scheduleMode,
-                    scheduleWindows = scheduleWindows,
-                    cooldownEnabled = cooldownEnabled && cooldownAvailable,
-                    cooldownSeconds = (parsedCooldownMinutes ?: 1L) * 60L,
-                ),
-                now = ZonedDateTime.now(),
+        if (canSave) draftCallback(currentRuleDraft())
+    }
+    val healthColors = LocalTimeStopExtendedColors.current
+    val rulePreviewBuild = remember(
+        dailyEnabled, parsedDailyMinutes, perLaunchEnabled, parsedPerLaunchMinutes,
+        reductionDraft,
+        scheduleEnabled, scheduleMode, scheduleWindows, cooldownEnabled, parsedCooldownMinutes,
+        dailyLaunchLimitEnabled, parsedDailyLaunchLimit, dailyLaunchUsed, todayUsedMillis,
+    ) {
+        RuleSimulationInputFactory.build(
+            rule = initialRule.copy(
+                dailyEnabled = dailyEnabled,
+                dailyLimitSeconds = (parsedDailyMinutes ?: 1L) * 60L,
+                dailyReductionPlan = reductionDraft,
+                perLaunchEnabled = perLaunchEnabled,
+                perLaunchLimitSeconds = (parsedPerLaunchMinutes ?: 1L) * 60L,
+                scheduleEnabled = scheduleEnabled && scheduleValid,
+                scheduleMode = scheduleMode,
+                scheduleWindows = scheduleWindows,
+                cooldownEnabled = cooldownEnabled && cooldownAvailable,
+                cooldownSeconds = (parsedCooldownMinutes ?: 1L) * 60L,
+                dailyLaunchLimitEnabled = dailyLaunchLimitEnabled,
+                dailyLaunchLimit = parsedDailyLaunchLimit ?: initialRule.dailyLaunchLimit,
+            ),
+            group = null,
+            usage = SimulationInputs(
+                dailyUsedMillis = todayUsedMillis,
+                dailyLaunchUsed = dailyLaunchUsed,
+            ),
+            now = ZonedDateTime.now(),
+        )
+    }
+    val rulePreview = remember(rulePreviewBuild) { RuleSimulationPolicy.evaluate(rulePreviewBuild.input) }
+
+    fun submitDebugRule() {
+        requestReductionSave(
+            currentRuleDraft().copy(
+                enabled = true,
+                dailyEnabled = false,
+                perLaunchEnabled = true,
+                perLaunchLimitSeconds = 10L,
+                scheduleEnabled = false,
+                cooldownEnabled = false,
             ),
         )
     }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(app.label) },
-        text = {
-            LazyColumn(
-                modifier = Modifier.heightIn(max = 520.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item { Text(app.packageName, style = MaterialTheme.typography.bodySmall) }
-                if (app.isSystemApp) {
-                    item {
-                        Surface(
-                            color = healthColors.warningContainer,
-                            contentColor = healthColors.onWarningContainer,
-                            shape = RoundedCornerShape(12.dp),
-                        ) {
-                            Text(
-                                "这是系统应用。达到限制时只关闭应用界面，不结束系统进程，以避免影响桌面或系统稳定性。",
-                                modifier = Modifier.padding(12.dp),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = healthColors.onWarningContainer,
-                            )
-                        }
-                    }
-                }
-                item {
+    val sectionContent: @Composable ColumnScope.() -> Unit = {
+        if (!asPage) Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+        (saveError ?: localSaveError)?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        RuleSectionCard(
+            title = "概览",
+            subtitle = "当前规则与保存前预估",
+            storageKey = "${app.packageName}:overview",
+            initiallyExpanded = true,
+        ) {
+            EffectiveRuleSummary(app.packageName)
+            if (app.isSystemApp) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = healthColors.warningContainer,
+                    contentColor = healthColors.onWarningContainer,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
                     Text(
-                        "固定管控规则",
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-                item {
-                    ThresholdEditor(
-                        title = "每日累计",
-                        description = "当天多次打开累计，第二天自动重置",
-                        enabled = dailyEnabled,
-                        minutes = dailyMinutes,
-                        parsedMinutes = parsedDailyMinutes,
-                        onEnabledChange = {
-                            dailyEnabled = it
-                            if (!it && !perLaunchEnabled) cooldownEnabled = false
-                        },
-                        onMinutesChange = { dailyMinutes = it },
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ThresholdEditor(
-                        title = "每轮使用上限",
-                        description = "短暂切换页面或离开后返回可能延续本轮；完成规定休息后开始新一轮",
-                        enabled = perLaunchEnabled,
-                        minutes = perLaunchMinutes,
-                        parsedMinutes = parsedPerLaunchMinutes,
-                        onEnabledChange = {
-                            perLaunchEnabled = it
-                            if (!it && !dailyEnabled) cooldownEnabled = false
-                        },
-                        onMinutesChange = { perLaunchMinutes = it },
-                    )
-                }
-                item {
-                    Text(
-                        "两个限制可同时开启，任一达到上限即执行当前模式的管控方式。",
+                        "系统应用：到限仅关闭界面，不结束进程。",
+                        modifier = Modifier.padding(12.dp),
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = healthColors.onWarningContainer,
                     )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ScheduleEditor(
-                        enabled = scheduleEnabled,
-                        mode = scheduleMode,
-                        windows = scheduleWindows,
-                        onEnabledChange = { scheduleEnabled = it },
-                        onModeChange = { scheduleMode = it },
-                        onWindowsChange = { scheduleWindows = it },
-                    )
-                }
-                item { HorizontalDivider() }
-                item {
-                    ThresholdEditor(
-                        title = "到限后冷却",
-                        description = "到限后限制再次使用；离开应用或息屏满此时长恢复每轮额度，关闭时需休息30秒。每日额度和时段限制不变。",
-                        enabled = cooldownEnabled,
-                        toggleAvailable = cooldownAvailable,
-                        minutes = cooldownMinutes,
-                        parsedMinutes = parsedCooldownMinutes,
-                        onEnabledChange = {
-                            if (cooldownAvailable) cooldownEnabled = it
-                        },
-                        onMinutesChange = { cooldownMinutes = it },
-                    )
-                }
-                if (!cooldownAvailable) {
-                    item {
-                        Text(
-                            "需先开启每日累计或每轮使用上限，才能启用到限后冷却。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-                if (cooldownEnabled) {
-                    item {
-                        Text(
-                            "冷却期间反复打开不会重新计算冷却时间，也不会重复增加限制触发次数。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-                item { HorizontalDivider() }
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text("打开时制定计划", fontWeight = FontWeight.Medium)
-                            Text(
-                                "可选功能：每次目标应用进程启动后，先选择本次计划使用时长",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
-                        Switch(
-                            checked = sessionPlanningEnabled,
-                            onCheckedChange = { sessionPlanningEnabled = it },
-                        )
-                    }
-                    if (sessionPlanningEnabled) {
-                        Text(
-                            if (app.isSystemApp) {
-                                "计划到期时只能关闭应用界面，不结束系统进程。"
-                            } else {
-                                "计划只计算前台时间；可跳过，也可在退出前重新制定。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    }
-                }
-                item { HorizontalDivider() }
-                item {
-                    val previewText = when (rulePreview.reason) {
-                        RuleSimulationReason.ALLOWED -> "按当前时间，这个规则允许使用"
-                        RuleSimulationReason.SCHEDULE -> "按当前时间，时段规则会限制使用"
-                        RuleSimulationReason.COOLDOWN -> "按当前时间，冷却状态会限制使用"
-                        RuleSimulationReason.DAILY_QUOTA -> "按当前时间，每日额度会限制使用"
-                        RuleSimulationReason.SESSION_QUOTA -> "按当前时间，单次额度会限制使用"
-                        RuleSimulationReason.PLAN -> "按当前时间，本次计划会限制使用"
-                    }
-                    Surface(
-                        color = if (rulePreview.allowed) healthColors.successContainer else healthColors.warningContainer,
-                        contentColor = if (rulePreview.allowed) healthColors.onSuccessContainer else healthColors.onWarningContainer,
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Text("规则模拟", fontWeight = FontWeight.Medium)
-                            Text(previewText, style = MaterialTheme.typography.bodySmall)
-                        }
-                    }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    onSave(
-                        initialRule.copy(
-                            enabled = dailyEnabled || perLaunchEnabled || scheduleEnabled,
-                            sessionPlanningEnabled = sessionPlanningEnabled,
-                            dailyEnabled = dailyEnabled,
-                            dailyLimitSeconds = (parsedDailyMinutes ?: 1L) * 60L,
-                            perLaunchEnabled = perLaunchEnabled,
-                            perLaunchLimitSeconds = (parsedPerLaunchMinutes ?: 1L) * 60L,
-                            scheduleEnabled = scheduleEnabled,
-                            scheduleMode = scheduleMode,
-                            scheduleWindows = scheduleWindows,
-                            cooldownEnabled = cooldownEnabled && cooldownAvailable,
-                            cooldownSeconds = (parsedCooldownMinutes ?: 1L) * 60L,
-                        ),
+            val previewText = when (rulePreview.reason) {
+                RuleSimulationReason.ALLOWED -> "今日仍有余量"
+                RuleSimulationReason.SCHEDULE -> "不在允许时段"
+                RuleSimulationReason.COOLDOWN -> "休息中"
+                RuleSimulationReason.DAILY_QUOTA -> "今日额度已用完"
+                RuleSimulationReason.SESSION_QUOTA -> "本轮已满"
+                RuleSimulationReason.DAILY_LAUNCH_QUOTA -> "今日启动已用完"
+                RuleSimulationReason.PLAN -> "计划已结束"
+            }
+            val previewHeadline = when {
+                !canSave -> "表单有误"
+                rulePreviewBuild.unknown.isNotEmpty() -> "用量未读取"
+                rulePreview.allowed -> "当前不限"
+                else -> "当前受限"
+            }
+            MoreInfoDisclosure(
+                summary = previewHeadline,
+                storageKey = "${app.packageName}:more",
+            ) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = if (rulePreview.allowed) healthColors.successContainer else healthColors.warningContainer,
+                    contentColor = if (rulePreview.allowed) healthColors.onSuccessContainer else healthColors.onWarningContainer,
+                    shape = RoundedCornerShape(12.dp),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text("保存后", fontWeight = FontWeight.Medium)
+                        Text(
+                            if (!canSave) "表单有误，无法预估。"
+                            else if (rulePreviewBuild.mayOverestimateAvailability) "用量或启动次数未读取，无法预估。"
+                            else previewText,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (canSave && rulePreviewBuild.mayOverestimateAvailability) {
+                            Text(
+                                simulationAssumptionLine(context, rulePreviewBuild.unknown),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Text(
+                            "仅按已填内容估算；不含专注、休息与临时延时。",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                Text(
+                    "保存后生效。",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
+        RuleSectionCard(
+            title = "时间限制",
+            subtitle = "每日与每轮额度",
+            storageKey = "${app.packageName}:limits",
+            initiallyExpanded = true,
+        ) {
+            // 固定额度与递减计划互斥：合并成一个入口，避免“每日总时长”在计划开启时被静默忽略。
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("每日额度", fontWeight = FontWeight.Medium)
+                    Text(
+                        when {
+                            !dailyEnabled -> "已关闭，递减暂停"
+                            reductionPlanEnabled -> "递减计划生效"
+                            else -> "固定每日额度"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                Switch(
+                    checked = dailyEnabled,
+                    onCheckedChange = { dailyEnabled = it; if (!it && !perLaunchEnabled) cooldownEnabled = false },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilterChip(
+                    selected = !reductionPlanEnabled,
+                    // Switching the source never rewrites the fixed allowance: the plan's daily
+                    // value is a computed result, and copying it here made 85 and 120 alternate.
+                    onClick = { reductionPlanEnabled = false },
+                    label = { Text("固定时长") },
+                )
+                FilterChip(
+                    selected = reductionPlanEnabled,
+                    onClick = { reductionPlanEnabled = true },
+                    label = { Text("递减计划") },
+                )
+            }
+            TextField(
+                value = dailyMinutes,
+                onValueChange = { dailyMinutes = it },
+                label = { Text("每日总时长（分钟）") },
+                supportingText = {
+                    Text(
+                        if (reductionPlanEnabled) {
+                            val planMinutes = reductionDraft?.let {
+                                runCatching {
+                                    com.liuml.apptimelimiter.core.DailyReductionPolicy
+                                        .view(it, reductionToday).limitSeconds / 60
+                                }.getOrNull()
+                            }
+                            "今日按 ${planMinutes ?: "—"} 分钟计算；关闭递减后按此处计算"
+                        } else {
+                            ruleNumberError(dailyMinutes, "每日总时长", 1, 1440) ?: "范围 1–1440 分钟"
+                        },
                     )
                 },
-                enabled = canSave,
+                isError = dailyEnabled && !reductionPlanEnabled && parsedDailyMinutes == null,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                enabled = dailyEnabled && !reductionPlanEnabled,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            com.liuml.apptimelimiter.ui.DailyReductionEditor(
+                initialRule, dailyEnabled,
+                { dailyEnabled = it; if (!it && !perLaunchEnabled) cooldownEnabled = false },
+                dailyMinutes, { dailyMinutes = it }, todayUsedMillis,
+                { plan, valid ->
+                    reductionDraftValue = com.liuml.apptimelimiter.core.DailyReductionPolicy.encode(plan)
+                    reductionValid = valid
+                },
+                planEnabled = reductionPlanEnabled,
+                today = reductionToday,
+            )
+            HorizontalDivider()
+            ThresholdEditor(
+                title = "每轮使用上限",
+                description = "切换应用可能延续本轮；休息后开始新一轮",
+                enabled = perLaunchEnabled,
+                minutes = perLaunchMinutes,
+                parsedMinutes = parsedPerLaunchMinutes,
+                onEnabledChange = {
+                    perLaunchEnabled = it
+                    if (!it && !dailyEnabled) cooldownEnabled = false
+                },
+                onMinutesChange = { perLaunchMinutes = it },
+            )
+            Text(
+                "两项可同时启用，先触发者生效。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
+        RuleSectionCard(
+            title = "可用时段",
+            subtitle = if (scheduleEnabled) "已启用 · 仅限设定时段" else "未启用 · 不限时段",
+            storageKey = "${app.packageName}:schedule",
+            initiallyExpanded = scheduleEnabled,
+        ) {
+            ScheduleEditor(
+                enabled = scheduleEnabled,
+                mode = scheduleMode,
+                windows = scheduleWindows,
+                onEnabledChange = { scheduleEnabled = it },
+                onModeChange = { scheduleMode = it },
+                onWindowsChange = { scheduleWindows = it },
+            )
+        }
+        RuleSectionCard(
+            title = "打开前流程",
+            subtitle = "打开前确认、等待与每日次数",
+            storageKey = "${app.packageName}:preopen",
+            initiallyExpanded = sessionPlanningEnabled || preOpenWaitEnabled || dailyLaunchLimitEnabled,
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("保存设置")
-            }
-        },
-        dismissButton = {
-            Row {
-                if (BuildConfig.DEBUG) {
-                    TextButton(
-                        onClick = {
-                            onSave(
-                                initialRule.copy(
-                                    enabled = true,
-                                    dailyEnabled = false,
-                                    perLaunchEnabled = true,
-                                    perLaunchLimitSeconds = 10L,
-                                    scheduleEnabled = false,
-                                    cooldownEnabled = false,
-                                ),
-                            )
-                        },
-                    ) { Text("10 秒测试") }
+                Column(Modifier.weight(1f)) {
+                    Text("打开前确认", fontWeight = FontWeight.Medium)
+                    Text(
+                        "打开前显示剩余额度与本次时长",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
-                TextButton(onClick = onDismiss) { Text("取消") }
+                Switch(
+                    checked = sessionPlanningEnabled,
+                    onCheckedChange = { sessionPlanningEnabled = it },
+                )
             }
-        },
-    )
+            if (sessionPlanningEnabled) {
+                Text(
+                    if (app.isSystemApp) {
+                        "计划到期仅关闭界面，不结束进程。"
+                    } else if (preOpenSkipAllowed) {
+                        "仅计前台时间；可跳过，退出前可改。"
+                    } else {
+                        "仅计前台时间；需先定计划，退出前可改。"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("打开前等待", fontWeight = FontWeight.Medium)
+                    Text("等待结束后需确认打开", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = preOpenWaitEnabled, onCheckedChange = { preOpenWaitEnabled = it })
+            }
+            if (preOpenWaitEnabled) {
+                WaitNumberField(preOpenWaitSeconds, { preOpenWaitSeconds = it }, "基础等待秒数", waitErrors.base)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("逐次增加等待", modifier = Modifier.weight(1f))
+                    Switch(checked = preOpenWaitEscalationEnabled, onCheckedChange = { preOpenWaitEscalationEnabled = it })
+                }
+                if (preOpenWaitEscalationEnabled) {
+                    WaitNumberField(preOpenWaitStepSeconds, { preOpenWaitStepSeconds = it }, "每次增加", waitErrors.step)
+                }
+                WaitNumberField(preOpenWaitMaxSeconds, { preOpenWaitMaxSeconds = it }, "最大等待", waitErrors.maximum,
+                    "范围 0–300 秒，且不低于基础等待；开启逐次增加时使用")
+            }
+            HorizontalDivider()
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("允许本次不计划", fontWeight = FontWeight.Medium)
+                    Text("跳过仍受每日、单轮与时段限制", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = preOpenSkipAllowed, onCheckedChange = { preOpenSkipAllowed = it })
+            }
+            HorizontalDivider()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text("单日启动次数限制", fontWeight = FontWeight.Medium)
+                    Text("只算这个应用；应用归到分组时这条不生效。", style = MaterialTheme.typography.bodySmall)
+                }
+                Switch(checked = dailyLaunchLimitEnabled, onCheckedChange = { dailyLaunchLimitEnabled = it })
+            }
+            if (dailyLaunchLimitEnabled) {
+                OutlinedTextField(
+                    value = dailyLaunchLimit,
+                    onValueChange = { dailyLaunchLimit = it },
+                    label = { Text("每日允许打开次数") },
+                    suffix = { Text("次") },
+                    singleLine = true,
+                    isError = parsedDailyLaunchLimit == null,
+                    supportingText = { Text(ruleNumberError(dailyLaunchLimit, "每日允许打开次数", 1, 50) ?: "1–50 次；每天按本地日期重置") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
+            }
+        }
+        RuleSectionCard(
+            title = "高级",
+            subtitle = "休息、延时与兼容",
+            storageKey = "${app.packageName}:advanced",
+            initiallyExpanded = cooldownEnabled,
+        ) {
+            ThresholdEditor(
+                title = "到限后冷却",
+                description = "到限后需休息，离开或息屏也计时；不影响每日额度与时段限制。",
+                enabled = cooldownEnabled,
+                toggleAvailable = cooldownAvailable,
+                minutes = cooldownMinutes,
+                parsedMinutes = parsedCooldownMinutes,
+                onEnabledChange = {
+                    if (cooldownAvailable) cooldownEnabled = it
+                },
+                onMinutesChange = { cooldownMinutes = it },
+            )
+            if (!cooldownAvailable) {
+                Text(
+                    "需先启用每日或每轮限制。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (cooldownEnabled) {
+                Text(
+                    "休息期间重复打开不延长。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            HorizontalDivider()
+            com.liuml.apptimelimiter.ui.ReductionToggle(
+                if (englishReduction) "Allow ordinary extensions" else "到限后处理 · 允许普通延时",
+                allowOrdinaryExtension, { allowOrdinaryExtension = it })
+            Text(if (englishReduction) "Requires the global extension switch. PIN access and the reduction plan are unaffected."
+                else "受全局延时开关控制；不影响家长锁与递减进度。", style = MaterialTheme.typography.bodySmall)
+            ordinaryExtensionSeconds?.let { seconds ->
+                Text(if (seconds == 0L) {
+                    if (englishReduction) "Ordinary extensions are disabled globally." else "全局已关闭普通延时。"
+                } else if (englishReduction) "Extra time: ${seconds / 60} min per extension; counts are separate from the base allowance."
+                else "每次 +${seconds / 60} 分钟，次数单独计算，不占每日额度。",
+                    style = MaterialTheme.typography.bodySmall)
+            }
+            HorizontalDivider()
+        }
+        if (!canSave) {
+            Text(when {
+                !waitErrors.valid -> "请修正打开前等待的标记字段，最大等待不能低于基础等待。"
+                !reductionValid -> "请修正每日递减计划中的标记字段。"
+                !scheduleValid -> "请至少添加一个有效时段，并填写日期和不同的起止时间。"
+                dailyLaunchLimitEnabled && parsedDailyLaunchLimit == null -> "每日允许打开次数必须是 1–50 的整数。"
+                dailyEnabled && parsedDailyMinutes == null -> "每日总时长必须是 1–1440 分钟的整数。"
+                perLaunchEnabled && parsedPerLaunchMinutes == null -> "每轮使用上限必须是 1–1440 分钟的整数。"
+                cooldownEnabled && parsedCooldownMinutes == null -> "冷却时长必须是 1–1440 分钟的整数。"
+                else -> "请至少开启一项管控规则。"
+            } + "当前输入已保留。", color = MaterialTheme.colorScheme.error)
+        }
+    }
+    val saveButtonLabel = if (saving) {
+        if (englishReduction) "Saving…" else "正在保存…"
+    } else {
+        if (englishReduction) "Save" else "保存"
+    }
+    if (asPage) {
+        RuleSettingsPage(
+            title = app.label,
+            subtitle = app.packageName,
+            saving = saving,
+            canSave = canSave,
+            saveLabel = saveButtonLabel,
+            onBack = { if (!saving) onDismiss() },
+            onSave = { requestReductionSave(currentRuleDraft()) },
+            debugAction = if (BuildConfig.DEBUG) ({ submitDebugRule() }) else null,
+        ) {
+            RuleSavingContent(saving) {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                    Column(
+                        modifier = Modifier
+                            .widthIn(max = 760.dp)
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        content = sectionContent,
+                    )
+                }
+            }
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = { if (!saving) onDismiss() },
+            title = { Text(app.label) },
+            text = {
+                RuleSavingContent(saving) {
+                    Column(
+                        modifier = Modifier.heightIn(max = 520.dp).verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        content = sectionContent,
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { requestReductionSave(currentRuleDraft()) },
+                    enabled = canSave && !saving,
+                ) { Text(saveButtonLabel) }
+            },
+            dismissButton = {
+                Row {
+                    if (BuildConfig.DEBUG) {
+                        TextButton(onClick = { submitDebugRule() }, enabled = canSave && !saving) { Text("10 秒测试") }
+                    }
+                    TextButton(enabled = !saving, onClick = { if (!saving) onDismiss() }) { Text("取消") }
+                }
+            },
+        )
+    }
+    pendingImpact?.let { candidate ->
+        val oldMinutes = initialRule.effectiveDailyLimitSeconds / 60
+        val newMinutes = candidate.effectiveDailyLimitSeconds / 60
+        val oldNext = initialRule.dailyReductionPlan?.let { com.liuml.apptimelimiter.core.DailyReductionPolicy.view(it).nextDay }
+        val next = candidate.dailyReductionPlan?.let { com.liuml.apptimelimiter.core.DailyReductionPolicy.view(it).nextDay }
+        AlertDialog(onDismissRequest = { if (!saving) pendingImpact = null },
+            title = { Text(if (englishReduction) "Confirm today's impact" else "确认当天生效影响") },
+            text = { Text(buildString {
+                if (pendingImpactDay != reductionToday || !reductionValid) append("日期或递减草稿有效性已变化，请取消确认后修正。\n")
+                append(if (englishReduction) "Today's base allowance: $oldMinutes → $newMinutes min. Usage is retained.\n" else "今日基础额度：$oldMinutes → $newMinutes 分钟，已用时间保留。\n")
+                append(if (englishReduction) "Next reduction: $oldNext → $next\n" else "下次递减：${oldNext ?: "无"} → ${next ?: "无"}\n")
+                val oldTarget = initialRule.dailyReductionPlan?.let { com.liuml.apptimelimiter.core.DailyReductionPolicy.view(it).targetDay }
+                val newTarget = candidate.dailyReductionPlan?.let { com.liuml.apptimelimiter.core.DailyReductionPolicy.view(it).targetDay }
+                append(if (englishReduction) "Target date: ${oldTarget ?: "none"} → ${newTarget ?: "none"}\n" else "目标日期：${oldTarget ?: "无"} → ${newTarget ?: "无"}\n")
+                when {
+                    todayUsedMillis == null -> append(if (englishReduction) "Usage could not be read; existing usage still counts and may immediately reach the limit." else "暂时无法读取今日用量；已用时间仍计入额度，可能立即到限。")
+                    todayUsedMillis!! >= candidate.effectiveDailyLimitSeconds * 1000 -> append(if (englishReduction) "Recorded usage reaches the new base allowance. Temporary grants and other restrictions are evaluated separately." else "已记录用量达到新基础额度；临时授权与其他限制仍需另行判定。")
+                    candidate.effectiveDailyLimitSeconds > initialRule.effectiveDailyLimitSeconds -> append(if (englishReduction) "This increases today's allowance." else "此次修改将提高今日可用额度。")
+                    else -> append(if (englishReduction) "The new plan replaces the previous plan without clearing usage." else "新计划将替代原计划，不清空今日用量。")
+                }
+            }) }, confirmButton = { TextButton(enabled = canSave && !saving && pendingImpactDay == reductionToday,
+                onClick = { submitRule(candidate, pendingImpactDay ?: reductionToday) }) { Text(if (englishReduction) "Confirm save" else "确认保存") } },
+            dismissButton = { TextButton(enabled = !saving, onClick = { pendingImpact = null }) { Text(if (englishReduction) "Cancel" else "取消") } })
+    }
 }
 
 @Composable
@@ -8305,10 +9882,13 @@ private fun ScheduleEditor(
                 FilterChip(
                     selected = allowSelected,
                     onClick = { onModeChange(ScheduleMode.ALLOW_ONLY) },
+                    modifier = Modifier.weight(1f),
                     label = {
                         Text(
-                            if (allowSelected) "✓ 仅指定时段允许" else "仅指定时段允许",
+                            if (allowSelected) "✓ 允许时段" else "允许时段",
                             fontWeight = if (allowSelected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
@@ -8322,10 +9902,13 @@ private fun ScheduleEditor(
                 FilterChip(
                     selected = blockSelected,
                     onClick = { onModeChange(ScheduleMode.BLOCK_DURING) },
+                    modifier = Modifier.weight(1f),
                     label = {
                         Text(
-                            if (blockSelected) "✓ 指定时段禁止" else "指定时段禁止",
+                            if (blockSelected) "✓ 禁止时段" else "禁止时段",
                             fontWeight = if (blockSelected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     },
                     colors = FilterChipDefaults.filterChipColors(
@@ -8559,10 +10142,10 @@ private fun ThresholdEditor(
         }
         TextField(
             value = minutes,
-            onValueChange = { value -> onMinutesChange(value.filter(Char::isDigit).take(4)) },
-            label = { Text("${title}时长（分钟）") },
-            supportingText = { Text("范围 1–1440 分钟") },
-            isError = enabled && minutes.isNotEmpty() && parsedMinutes == null,
+            onValueChange = onMinutesChange,
+            label = { Text("$title（分钟）") },
+            supportingText = { Text(if (enabled) ruleNumberError(minutes, title, 1, 1440) ?: "范围 1–1440 分钟" else "范围 1–1440 分钟") },
+            isError = enabled && parsedMinutes == null,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             enabled = enabled,
             singleLine = true,
@@ -8579,12 +10162,12 @@ private fun formatDuration(seconds: Long): String =
     if (seconds < 60L) "$seconds 秒" else "${seconds / 60L} 分钟"
 
 private fun ruleSummary(rule: AppRule): String = buildList {
-    if (rule.dailyEnabled) add("每日 ${formatDuration(rule.dailyLimitSeconds)}")
-    if (rule.perLaunchEnabled) add("单次 ${formatDuration(rule.perLaunchLimitSeconds)}")
+    if (rule.dailyEnabled) add("每日 ${formatDuration(rule.effectiveDailyLimitSeconds)}" + if (rule.dailyReductionPlan != null) "（递减中）" else "")
+    if (rule.perLaunchEnabled) add("每轮 ${formatDuration(rule.perLaunchLimitSeconds)}")
     if (rule.scheduleEnabled) {
-        add(if (rule.scheduleMode == ScheduleMode.ALLOW_ONLY) "限定允许时段" else "设有禁止时段")
+        add(if (rule.scheduleMode == ScheduleMode.ALLOW_ONLY) "仅限设定时段" else "设定时段禁用")
     }
-    if (rule.cooldownEnabled) add("冷却 ${formatDuration(rule.cooldownSeconds)}")
+    if (rule.cooldownEnabled) add("休息 ${formatDuration(rule.cooldownSeconds)}")
 }.joinToString(" · ")
 
 @Composable

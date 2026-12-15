@@ -78,12 +78,50 @@ object UsageReportingPolicy {
 
 object DailyUsageStatePolicy {
     /**
+     * What the day token read from the device means for the stored bucket.
+     *
+     * The token is `year * 1000 + dayOfYear`, so comparing two tokens is comparing two dates.
+     */
+    enum class DayChange {
+        /** The calendar moved forward: the bucket starts a new day at zero. */
+        Reset,
+
+        /** The same calendar day: keep the accumulated time and the stored day. */
+        Keep,
+
+        /**
+         * The clock or the time zone moved the day backwards. Keeping the bucket is the whole
+         * point: clearing it here would hand out a second full allowance on the same day.
+         */
+        Rollback,
+    }
+
+    /**
      * Daily usage belongs to the package and calendar day, not to a particular rule revision.
      * Editing a limit, theme, or another rule field must never erase time already accumulated
      * today. A new day is the only automatic reset boundary.
+     *
+     * Only a strictly later day resets. An eastward time zone change can look like a new day and
+     * is treated as one; a westward change is a rollback and never resets.
      */
+    fun dayChange(savedDayToken: Int, currentDayToken: Int): DayChange = when {
+        currentDayToken > savedDayToken -> DayChange.Reset
+        currentDayToken < savedDayToken -> DayChange.Rollback
+        else -> DayChange.Keep
+    }
+
     fun shouldReset(
         savedDayToken: Int,
         currentDayToken: Int,
-    ): Boolean = savedDayToken != currentDayToken
+    ): Boolean = dayChange(savedDayToken, currentDayToken) == DayChange.Reset
+
+    /**
+     * The only day token that may be written back to storage. Writing the raw current token after
+     * a rollback would move the bucket backwards, and the next real day would then look like a
+     * second reset on the same day.
+     */
+    fun savedDayTokenAfter(
+        savedDayToken: Int,
+        currentDayToken: Int,
+    ): Int = maxOf(savedDayToken, currentDayToken)
 }

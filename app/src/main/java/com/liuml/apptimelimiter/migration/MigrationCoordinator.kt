@@ -7,6 +7,8 @@ import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import com.liuml.apptimelimiter.security.ChildLockRepository
 import com.liuml.apptimelimiter.statistics.UsageStatsRepository
+import com.liuml.apptimelimiter.backup.PortableBackupRepository
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -23,19 +25,30 @@ class MigrationCoordinator private constructor(context: Context) {
     var state: MigrationState = MigrationState.Checking
         private set
 
+    internal fun requireRecovery() { state = MigrationState.Failed("recovery_required") }
+
     fun initialize(): MigrationState = synchronized(LOCK) {
-        state = when {
-            BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED -> prepareLegacyExport()
-            BuildConfig.MODERN_XPOSED_ENABLED -> importForModern()
-            else -> MigrationState.FreshInstall
-        }
-        cleanupConsumedCapsule()
+        state = runCatching {
+            // Recovery precedes imported/fresh-install shortcuts, including a crash after a
+            // successful data commit but before the pending journal was removed.
+            recoverLegacyImport()
+            PortableBackupRepository.recoverPendingImport(appContext)
+            when {
+                BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED -> prepareLegacyExport()
+                BuildConfig.MODERN_XPOSED_ENABLED -> importForModern()
+                else -> MigrationState.FreshInstall
+            }
+        }.getOrElse { MigrationState.Failed(errorSummary(it)) }
+        if (canInitializeRepositories()) cleanupConsumedCapsule()
         recordState(state)
         state
     }
 
     fun refreshLegacyExport(): MigrationState = synchronized(LOCK) {
         if (!BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) return@synchronized state
+        if (PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION).exists()) {
+            return@synchronized initialize()
+        }
         prepareLegacyExport().also {
             state = it
             recordState(it)
@@ -69,7 +82,7 @@ class MigrationCoordinator private constructor(context: Context) {
             val encrypted = MigrationCrypto.encrypt(MigrationPayloadCodec.encode(payload))
             writeAtomic(encrypted)
             val verified = MigrationPayloadCodec.decode(
-                MigrationCrypto.decrypt(migrationFile.readFully()),
+                MigrationCrypto.decrypt(readCapsule()),
             )
             require(verified.rulesetGeneration == payload.rulesetGeneration) {
                 "migration_generation_mismatch"
@@ -79,6 +92,9 @@ class MigrationCoordinator private constructor(context: Context) {
                     .putBoolean(KEY_READY, true)
                     .putLong(KEY_GENERATION, payload.rulesetGeneration)
                     .putLong(KEY_CREATED_AT, payload.createdAtMillis)
+                    .remove(KEY_IMPORTED)
+                    .remove(MigrationStorageGate.KEY_DIRECT_LEGACY_IMPORTED)
+                    .remove(KEY_DELETE_AFTER)
                     .remove(KEY_LAST_ERROR)
                     .commit(),
             ) { "migration_state_commit_failed" }
@@ -108,7 +124,9 @@ class MigrationCoordinator private constructor(context: Context) {
             )
         }
         if (!migrationFile.baseFile.exists()) {
-            return if (isFreshInstall()) {
+            return if (RuleRepository.hadPriorRuleStorage(appContext)) {
+                directLegacyImport()
+            } else if (isFreshInstall()) {
                 if (
                     statePrefs.edit()
                         .putBoolean(MigrationStorageGate.KEY_FRESH_INSTALL, true)
@@ -119,63 +137,99 @@ class MigrationCoordinator private constructor(context: Context) {
                 } else {
                     MigrationState.Failed("migration_fresh_install_state_commit_failed")
                 }
-            } else if (RuleRepository.hadPriorRuleStorage(appContext)) {
-                directLegacyImport()
             } else {
                 MigrationState.Failed("migration_capsule_missing")
             }
         }
         return runCatching {
             val payload = MigrationPayloadCodec.decode(
-                MigrationCrypto.decrypt(migrationFile.readFully()),
+                MigrationCrypto.decrypt(readCapsule()),
             )
             val rules = RuleRepository(appContext)
             val childLock = ChildLockRepository(appContext)
             val statistics = UsageStatsRepository(appContext)
-            val oldRules = rules.rawAuthoritativeSnapshot()
-            val oldChildLock = childLock.exportMigrationSnapshot()
-            val oldStatistics = statistics.rawMigrationStorageSnapshot()
-            fun rollback() {
-                rules.replaceRawAuthoritativeSnapshot(oldRules)
-                childLock.importMigrationSnapshot(oldChildLock)
-                statistics.importMigrationSnapshot(oldStatistics)
-            }
-            try {
-                check(
-                    rules.replaceRawAuthoritativeSnapshot(payload.rules) &&
-                        childLock.importMigrationSnapshot(payload.childLock) &&
-                        statistics.importMigrationSnapshot(payload.usageStatistics),
-                ) { "migration_import_commit_failed" }
-                check(rules.synchronizeAuthoritativeMirrorForMigration()) {
-                    "migration_remote_preferences_sync_failed"
+            rules.withAuthoritativeWriteLock {
+                val snapshot = JSONObject().put("schema", 1)
+                    .put("rules", PreferenceMapCodec.encode(rules.rawAuthoritativeSnapshot()))
+                    .put("childLock", PreferenceMapCodec.encode(childLock.exportMigrationSnapshot()))
+                    .put("statistics", PreferenceMapCodec.encode(statistics.rawMigrationStorageSnapshot()))
+                    .put("state", PreferenceMapCodec.encode(statePrefs.all)).toString()
+                val verified = JSONObject(snapshot)
+                listOf("rules", "childLock", "statistics", "state").forEach {
+                    PreferenceMapCodec.decode(verified.getJSONObject(it))
                 }
-                val importedAt = System.currentTimeMillis()
-                val importedGeneration = rules.rulesetGeneration()
-                check(
-                    statePrefs.edit()
-                        .putBoolean(KEY_IMPORTED, true)
-                        .putLong(KEY_IMPORTED_GENERATION, importedGeneration)
-                        .putLong(KEY_IMPORTED_AT, importedAt)
-                        .putLong(KEY_DELETE_AFTER, importedAt + RETENTION_MILLIS)
-                        .remove(KEY_LAST_ERROR)
-                        .commit(),
-                ) { "migration_import_state_commit_failed" }
-                MigrationState.Imported(importedGeneration, importedAt)
-            } catch (error: Throwable) {
-                rollback()
-                rules.synchronizeAuthoritativeMirrorForMigration()
-                statePrefs.edit()
-                    .remove(KEY_IMPORTED)
-                    .remove(KEY_IMPORTED_GENERATION)
-                    .remove(KEY_IMPORTED_AT)
-                    .remove(KEY_DELETE_AFTER)
-                    .commit()
-                throw error
+                RecoveryTransaction(PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION))
+                    .execute(snapshot, { restoreLegacyImport(rules, it) }) {
+                        val importedRules = RollbackIdentityPolicy.restore(payload.rules, rules.rawAuthoritativeSnapshot())
+                        check(
+                            rules.replaceRawAuthoritativeSnapshot(importedRules) &&
+                                childLock.importMigrationSnapshot(payload.childLock) &&
+                                statistics.importMigrationSnapshot(payload.usageStatistics),
+                        ) { "migration_import_commit_failed" }
+                        check(rules.synchronizeAuthoritativeMirrorForMigration()) {
+                            "migration_remote_preferences_sync_failed"
+                        }
+                        val importedAt = System.currentTimeMillis()
+                        val importedGeneration = rules.rulesetGeneration()
+                        check(
+                            statePrefs.edit()
+                                .putBoolean(KEY_IMPORTED, true)
+                                .putLong(KEY_IMPORTED_GENERATION, importedGeneration)
+                                .putLong(KEY_IMPORTED_AT, importedAt)
+                                .putLong(KEY_DELETE_AFTER, importedAt + RETENTION_MILLIS)
+                                .remove(KEY_LAST_ERROR)
+                                .commit(),
+                        ) { "migration_import_state_commit_failed" }
+                        MigrationState.Imported(importedGeneration, importedAt)
+                    }
             }
         }.getOrElse { error ->
             statePrefs.edit().putString(KEY_LAST_ERROR, errorSummary(error)).commit()
             MigrationState.Failed(errorSummary(error))
         }
+    }
+
+    private fun recoverLegacyImport() {
+        val journal = PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION)
+        if (!journal.exists()) return
+        val rules = RuleRepository(appContext)
+        rules.withAuthoritativeWriteLock {
+            RecoveryTransaction(journal).recover { restoreLegacyImport(rules, it) }
+        }
+    }
+
+    private fun restoreLegacyImport(rules: RuleRepository, snapshot: String) {
+        val value = JSONObject(snapshot)
+        check(value.getInt("schema") == 1) { "invalid_recovery_schema" }
+        // Parse every component before touching any store. PIN data stays in the encrypted journal.
+        val oldRules = PreferenceMapCodec.decode(value.getJSONObject("rules"))
+        val oldChildLock = PreferenceMapCodec.decode(value.getJSONObject("childLock"))
+        val oldStatistics = PreferenceMapCodec.decode(value.getJSONObject("statistics"))
+        val oldState = PreferenceMapCodec.decode(value.getJSONObject("state"))
+        val restoredRules = RollbackIdentityPolicy.restore(oldRules, rules.rawAuthoritativeSnapshot())
+        // Attempt all components, even when one fails; retain the journal until all verify.
+        RecoveryTransaction.restoreAll(
+            { rules.replaceRawAuthoritativeSnapshot(restoredRules) },
+            { ChildLockRepository(appContext).importMigrationSnapshot(oldChildLock) },
+            { UsageStatsRepository(appContext).importMigrationSnapshot(oldStatistics) },
+            { replaceMigrationState(oldState) },
+            { rules.synchronizeAuthoritativeMirrorForMigration() },
+        )
+    }
+
+    private fun replaceMigrationState(snapshot: Map<String, *>): Boolean {
+        val editor = statePrefs.edit().clear()
+        snapshot.forEach { (key, value) ->
+            when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> editor.putInt(key, value)
+                is Long -> editor.putLong(key, value)
+                is Float -> editor.putFloat(key, value)
+                is String -> editor.putString(key, value)
+                is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
+            }
+        }
+        return editor.commit() && statePrefs.all == snapshot
     }
 
     /**
@@ -227,6 +281,18 @@ class MigrationCoordinator private constructor(context: Context) {
         }
     }
 
+    private fun readCapsule(): ByteArray = migrationFile.openRead().use { stream ->
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val count = stream.read(buffer)
+            if (count < 0) break
+            check(output.size().toLong() + count <= 6 * 1024 * 1024) { "migration_envelope_too_large" }
+            output.write(buffer, 0, count)
+        }
+        output.toByteArray()
+    }
+
     private fun cleanupConsumedCapsule() {
         val deleteAfter = statePrefs.getLong(KEY_DELETE_AFTER, Long.MAX_VALUE)
         if (statePrefs.getBoolean(KEY_IMPORTED, false) && System.currentTimeMillis() >= deleteAfter) {
@@ -235,8 +301,14 @@ class MigrationCoordinator private constructor(context: Context) {
         }
     }
 
-    private fun errorSummary(error: Throwable): String =
-        "${error.javaClass.simpleName}:${error.message.orEmpty()}".take(240)
+    private fun errorSummary(error: Throwable): String = error.message.orEmpty().takeIf {
+        it in setOf("recovery_required", "backup_recovery_conflict", "migration_import_commit_failed",
+            "migration_remote_preferences_sync_failed", "migration_import_state_commit_failed", "migration_capsule_missing",
+            "migration_payload_too_large", "migration_envelope_too_large", "migration_key_too_long",
+            "migration_value_too_long", "migration_set_too_large", "unsupported_migration_schema",
+            "legacy_authority_unavailable", "direct_legacy_authority_unavailable", "invalid_migration_version_code",
+            "migration_state_commit_failed", "migration_generation_mismatch", "recovery_restore_failed")
+    } ?: "migration_operation_failed"
 
     private fun recordState(value: MigrationState) {
         val event = when (value) {

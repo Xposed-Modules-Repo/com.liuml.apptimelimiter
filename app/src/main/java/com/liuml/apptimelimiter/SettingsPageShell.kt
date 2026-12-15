@@ -1,5 +1,6 @@
 package com.liuml.apptimelimiter
 
+import com.liuml.apptimelimiter.localization.UiLanguage
 import android.graphics.Point
 import android.view.WindowManager
 import androidx.compose.foundation.clickable
@@ -39,7 +40,7 @@ internal fun SettingsPageShell(
     dismissButton: @Composable () -> Unit,
 ) {
     val context = LocalContext.current
-    val zh = context.resources.configuration.locales[0].language == "zh"
+    val zh = !UiLanguage.isEnglish(context)
     val density = LocalDensity.current
     val screenHeightPx = remember(context.resources.configuration.orientation) {
         Point().also { context.getSystemService(WindowManager::class.java)?.defaultDisplay?.getRealSize(it) }.y

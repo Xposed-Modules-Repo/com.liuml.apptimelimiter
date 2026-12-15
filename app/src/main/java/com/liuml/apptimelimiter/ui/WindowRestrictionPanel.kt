@@ -1,85 +1,236 @@
 package com.liuml.apptimelimiter.ui
 
 import android.content.Context
-import android.graphics.Typeface
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.View
-import android.view.ViewGroup
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
+import com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy
 
-/** A view inside the existing target window, never a Dialog or a new Activity/task. */
+/** The restriction surface shared by target windows and independent Activity hosts. */
 class WindowRestrictionPanel(
     context: Context,
     colors: TargetUiColors,
-    english: Boolean,
+    private val english: Boolean,
     onExit: () -> Unit,
     onPin: () -> Unit,
     onExtend: () -> Unit,
 ) : FrameLayout(context) {
-    private val titleView = TextView(context)
-    private val messageView = TextView(context)
-    private val statusView = TextView(context)
-    private val exitButton = Button(context)
-    private val pinButton = Button(context)
-    private val extendButton = Button(context)
-    private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
+    internal val content = ControlPanelView(context, colors, english)
+    private var extensionChoice: ExtensionChoiceControls? = null
+    private var selectionOwnsHeading = false
+    private var restrictionHeading: CharSequence = ""
+    private val restrictionDetails = content.ui.textView("", ControlPanelStyle.TextRole.HELPER).apply {
+        setPadding(0, content.ui.dp(10), 0, content.ui.dp(10))
+        visibility = View.GONE
+        isFocusable = true
+        minimumHeight = content.ui.dp(48)
+        setOnClickListener {
+            restrictionDetailsExpanded = !restrictionDetailsExpanded
+            renderRestrictionDetails()
+        }
+    }
+    private var restrictionDetailsText: String? = null
+    private var restrictionDetailsExpanded = false
+    private val quote = content.ui.textView("", ControlPanelStyle.TextRole.HELPER).apply {
+        setPadding(content.ui.dp(14), content.ui.dp(10), content.ui.dp(14), content.ui.dp(10))
+        visibility = View.GONE
+        background = content.ui.background(colors.surfaceContainer)
+    }
+    private val hint = content.ui.textView("", ControlPanelStyle.TextRole.HELPER).apply { visibility = View.GONE }
+    private val temporaryAccessTitle = content.ui.textView(
+        if (english) "Temporary access" else "临时放行", ControlPanelStyle.TextRole.LABEL,
+    ).apply { visibility = View.GONE }
+    // Extension ranks first: in a small window the reachable primary action must be "delay",
+    // not the destructive "close". Rank is re-applied in update().
+    internal val extendButton = content.addAction(
+        if (english) "Extend use" else "延时使用",
+        primary = true,
+        onClick = onExtend,
+    ).apply { visibility = View.GONE }
+    private val extendDetail = content.ui.textView("", ControlPanelStyle.TextRole.HELPER).apply {
+        visibility = View.GONE
+        setPadding(content.ui.dp(14), content.ui.dp(6), content.ui.dp(14), 0)
+    }
+    internal val pinButton = content.addAction(if (english) "Unlock with PIN" else "PIN 临时放行", onClick = onPin)
+        .apply { visibility = View.GONE }
+    internal val exitButton = content.addAction(if (english) "Close this app window" else "关闭此应用窗口",
+        primary = true, onClick = onExit)
 
     init {
+        content.keepRestrictionUsageSpace()
         isClickable = true
         isFocusableInTouchMode = true
         setBackgroundColor(colors.background)
         setOnKeyListener { _, key, _ -> key == KeyEvent.KEYCODE_BACK }
-        val content = LinearLayout(context).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(16), dp(16), dp(16), dp(16))
-        }
-        val scroll = ScrollView(context).apply { isFillViewport = true; addView(content) }
-        addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
-        titleView.apply { textSize = 20f; typeface = Typeface.DEFAULT_BOLD; setTextColor(colors.textPrimary) }
-        messageView.apply { textSize = 14f; setTextColor(colors.textSecondary); setPadding(0, dp(12), 0, dp(12)) }
-        statusView.apply { textSize = 14f; setTextColor(colors.textPrimary); accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        content.addView(titleView)
-        content.addView(messageView)
-        content.addView(statusView)
-        fun button(view: Button, label: String, action: () -> Unit) {
-            view.text = label
-            view.isAllCaps = false
-            view.minHeight = dp(48)
-            view.setTextColor(colors.primary)
-            view.setOnClickListener { action() }
-            content.addView(view, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        }
-        button(exitButton, if (english) "Close this app window" else "关闭此应用窗口", onExit)
-        button(pinButton, if (english) "Unlock with PIN" else "PIN 临时放行", onPin)
-        button(extendButton, if (english) "Extend this session" else "延时使用", onExtend)
+        content.statusView.text = if (english) "TIME STOP · RESTRICTED" else "时停 · 使用受限"
+        content.setAppIdentity(context.packageName.takeUnless { it == "com.liuml.apptimelimiter" })
+        content.body.addView(restrictionDetails, content.ui.matchWrap())
+        content.body.addView(quote, content.ui.matchWrap(topMargin = 10))
+        content.body.addView(hint, content.ui.matchWrap(topMargin = 12, bottomMargin = 12))
+        // Keep the reason directly under its own button, above PIN and exit.
+        content.actions.addView(temporaryAccessTitle, 0, content.ui.matchWrap())
+        content.actions.addView(extendDetail, 2, content.ui.matchWrap())
+        addView(content, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
-    fun update(title: String, message: String, pinAllowed: Boolean, extensionAllowed: Boolean, busy: Boolean) {
-        titleView.text = title
-        messageView.text = message
+    /**
+     * [extensionAllowed] only means the host offers the action. When it is still offered but
+     * cannot succeed, pass [extensionEnabled] = false plus a reason in [extensionDetail] so the
+     * button stays visible instead of silently disappearing.
+     */
+    fun update(
+        title: String,
+        message: String,
+        pinAllowed: Boolean,
+        extensionAllowed: Boolean,
+        busy: Boolean,
+        extensionLabel: String? = null,
+        extensionDetail: String? = null,
+        extensionEnabled: Boolean = extensionAllowed,
+    ) {
+        setRestrictionHeading(title)
+        if (content.descriptionView.text.toString() != message) content.descriptionView.text = message
         pinButton.visibility = if (pinAllowed) View.VISIBLE else View.GONE
-        extendButton.visibility = if (extensionAllowed) View.VISIBLE else View.GONE
-        listOf(exitButton, pinButton, extendButton).forEach { it.isEnabled = !busy }
+        updateExtension(extensionAllowed, extensionEnabled && !busy, extensionLabel, extensionDetail)
+        content.ui.setActionEnabled(exitButton, !busy)
+        content.ui.setActionEnabled(pinButton, !busy)
     }
 
-    fun showStatus(message: String) { statusView.text = message }
+    internal fun updateExtension(extensionAllowed: Boolean, extensionEnabled: Boolean,
+        extensionLabel: String?, extensionDetail: String?) {
+        if (extensionChoice != null) return
+        extendButton.visibility = if (extensionAllowed) View.VISIBLE else View.GONE
+        if (!extensionLabel.isNullOrBlank() && extendButton.text.toString() != extensionLabel) {
+            extendButton.text = extensionLabel
+        }
+        val detail = extensionDetail.takeIf { extensionAllowed && !it.isNullOrBlank() }
+        if (this.extendDetail.text.toString() != detail.orEmpty()) this.extendDetail.text = detail.orEmpty()
+        this.extendDetail.visibility = if (detail != null) View.VISIBLE else View.GONE
+        val extendUsable = extensionAllowed && extensionEnabled
+        content.ui.setActionPrimary(extendButton, extendUsable)
+        content.ui.setActionPrimary(exitButton, !extendUsable)
+        content.ui.setActionEnabled(extendButton, extendUsable)
+        updateTemporaryAccessSection()
+    }
+
+    internal fun configureExtensionChoice(
+        onOpen: () -> Unit,
+        onSelect: (Int) -> Unit,
+        onConfirm: () -> Unit,
+        onCancel: () -> Unit,
+    ) {
+        extensionChoice?.let { old ->
+            content.headerActions.removeView(old.entry)
+            content.body.removeView(old.selection)
+        }
+        val controls = ExtensionChoiceControls(context, content.ui, onOpen, onSelect, onConfirm, onCancel)
+        extensionChoice = controls
+        content.headerActions.addView(controls.entry, LinearLayout.LayoutParams(
+            content.ui.dp(48), content.ui.dp(48),
+        ))
+        content.addBeforeUsage(controls.selection, content.ui.matchWrap(topMargin = 8, bottomMargin = 8))
+        extendButton.visibility = View.GONE
+        extendDetail.visibility = View.GONE
+        content.ui.setActionPrimary(exitButton, true)
+        updateTemporaryAccessSection()
+    }
+
+    internal fun renderExtensionChoice(state: ExtensionChoiceControls.State) {
+        val selection = state is ExtensionChoiceControls.State.Choosing ||
+            state is ExtensionChoiceControls.State.Submitting
+        if (selectionOwnsHeading != selection) {
+            selectionOwnsHeading = selection
+            renderRestrictionHeading()
+        }
+        extensionChoice?.render(state)
+    }
+
+    internal fun setRestrictionHeading(title: CharSequence) {
+        restrictionHeading = title
+        renderRestrictionHeading()
+    }
+
+    private fun renderRestrictionHeading() {
+        val title = if (selectionOwnsHeading) content.ui.text("选择延时时长", "Choose how long to extend")
+            else restrictionHeading
+        if (content.titleView.text.toString() != title.toString()) content.titleView.text = title
+    }
+
+    // A touchable accessibility overlay with FLAG_NOT_FOCUSABLE still accepts pointer input.
+    internal fun isExtensionEntryReady(requireWindowFocus: Boolean = true): Boolean =
+        extensionChoice?.isEntryReady(requireWindowFocus) == true
+
+    internal fun isExtensionSelectionOperable(requireWindowFocus: Boolean = true): Boolean =
+        extensionChoice?.isSelectionOperable(requireWindowFocus) == true
+
+    internal fun updateTemporaryAccessSection() {
+        temporaryAccessTitle.visibility = if (RestrictionPagePresentationPolicy.showTemporaryAccess(
+                allowPin = pinButton.visibility == View.VISIBLE, allowExtension = extendButton.visibility == View.VISIBLE,
+            )) View.VISIBLE else View.GONE
+    }
+
+    fun setRestrictionDetails(details: String?) {
+        val resolved = details?.takeIf(String::isNotBlank)
+        if (restrictionDetailsText == resolved) return
+        restrictionDetailsText = resolved
+        if (restrictionDetailsText == null) restrictionDetailsExpanded = false
+        renderRestrictionDetails()
+    }
+
+    private fun renderRestrictionDetails() {
+        val details = restrictionDetailsText
+        restrictionDetails.visibility = if (details == null) View.GONE else View.VISIBLE
+        val toggle = if (english) {
+            if (restrictionDetailsExpanded) "Hide restriction details" else "Show restriction details"
+        } else if (restrictionDetailsExpanded) "收起限制详情" else "展开限制详情"
+        val text = if (restrictionDetailsExpanded && details != null) "$toggle\n$details" else toggle
+        if (restrictionDetails.text.toString() != text) restrictionDetails.text = text
+    }
+
+    fun setAuxiliaryCopy(quoteText: String?, hintText: String?) {
+        quote.text = quoteText?.let { "“$it”" }.orEmpty()
+        quote.visibility = if (quoteText.isNullOrBlank()) View.GONE else View.VISIBLE
+        hint.text = hintText.orEmpty()
+        hint.visibility = if (hintText.isNullOrBlank()) View.GONE else View.VISIBLE
+    }
+
+    /** Shared focus copy and actions for embedded and independent hosts. */
+    fun updateFocus(remainingMillis: Long, busy: Boolean = false) = update(
+        FocusPanelCopy.title(english), FocusPanelCopy.message(remainingMillis, english),
+        pinAllowed = false, extensionAllowed = false, busy = busy,
+    )
+
+    /** Accessibility overlays should supply the target identity instead of their service package. */
+    fun setAppIdentity(packageName: String?, displayName: String? = null) = content.setAppIdentity(packageName, displayName)
+    fun setUsageLines(lines: List<String>?) = content.setUsageLines(lines)
+    fun setRestrictionUsageText(text: CharSequence?) {
+        content.setUsageText(text)
+        content.setUsageTextVisible(text != null)
+    }
+    fun showStatus(message: String) = content.setFeedback(message)
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean =
         if (event.keyCode == KeyEvent.KEYCODE_BACK) true else super.dispatchKeyEvent(event)
-    fun detach() { (parent as? ViewGroup)?.removeView(this) }
+    fun detach() = ControlPanelMount.detach(this)
+    fun isActuallyVisible(): Boolean = ControlPanelMount.isActuallyVisible(this)
 
     companion object {
-        fun attach(activity: android.app.Activity, panel: WindowRestrictionPanel): Boolean {
-            val decor = activity.window.decorView as? ViewGroup ?: return false
-            if (activity.isFinishing || activity.isDestroyed) return false
-            decor.addView(panel, ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            panel.requestFocus()
-            return panel.parent === decor
-        }
+        fun attach(activity: android.app.Activity, panel: WindowRestrictionPanel): Boolean =
+            ControlPanelMount.attach(activity, panel)
+    }
+}
+
+/** Pure formatting; neither host can accidentally select a different focus title or duration. */
+object FocusPanelCopy {
+    fun title(english: Boolean): String = if (english) "Focus active" else "专注中"
+
+    fun message(remainingMillis: Long, english: Boolean): String {
+        val remaining = remainingMillis.coerceAtLeast(0L)
+        val seconds = remaining / 1_000L + if (remaining % 1_000L > 0L) 1L else 0L
+        val duration = if (english) "${seconds / 60L} min ${seconds % 60L} sec"
+            else "${seconds / 60L} 分 ${seconds % 60L} 秒"
+        return if (english) "$duration left. Normal rules still apply during breaks."
+            else "本阶段剩余 $duration。休息开始后仍需遵守普通规则。"
     }
 }

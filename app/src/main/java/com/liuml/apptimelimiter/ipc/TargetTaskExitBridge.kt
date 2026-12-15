@@ -18,9 +18,21 @@ class TargetTaskExitBridge(
     val windowMode: TargetWindowMode = activityMode(activity)
     private val handler = Handler(Looper.getMainLooper())
     private var closing = false
+    private var unverifiedCallerLogged = false
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-        if (code != CLOSE || Binder.getCallingUid() != managerUid) return false
+        if (code != CLOSE) return false
+        // An unknown manager uid (the module package may be invisible to the target, Android 11+)
+        // must not disable the exit capability: the caller is still bound by `stillCurrent()` and
+        // TargetTaskExitPolicy, and closes only the task this bridge was created for.
+        if (managerUid > 0 && Binder.getCallingUid() != managerUid) return false
+        if (managerUid <= 0 && !unverifiedCallerLogged) {
+            unverifiedCallerLogged = true
+            android.util.Log.w(
+                "AppTimeLimiter",
+                "EXIT_BRIDGE_UNVERIFIED_CALLER caller=${Binder.getCallingUid()} task=$boundTaskId",
+            )
+        }
         data.enforceInterface(DESCRIPTOR)
         val receiver = ResultReceiver.CREATOR.createFromParcel(data)
         handler.post {
@@ -47,7 +59,10 @@ class TargetTaskExitBridge(
                 val remaining = runCatching { manager.appTasks.any { taskId(it.taskInfo) == boundTaskId } }.getOrNull()
                 when {
                     remaining == false -> receiver.send(CLOSED, null)
-                    attempt >= 10 || remaining == null -> { closing = false; receiver.send(FAILED, null) }
+                    // finishAndRemoveTask is asynchronous on some OEM task managers.
+                    // Keep the capability in-flight long enough to observe the removal
+                    // instead of reporting a false failure that invites repeated taps.
+                    attempt >= 30 || remaining == null -> { closing = false; receiver.send(FAILED, null) }
                     else -> handler.postDelayed({ confirm(attempt + 1) }, 100L)
                 }
             }
@@ -62,6 +77,8 @@ class TargetTaskExitBridge(
         const val TASK_ID = "target_task_id"
         const val CLOSED = 1
         const val FAILED = 0
+        const val REQUEST_DEADLINE_MILLIS = 6_000L
+        const val CONFIRMATION_TIMEOUT_MILLIS = 6_000L
         private const val CLOSE = IBinder.FIRST_CALL_TRANSACTION
         private const val DESCRIPTOR = "com.liuml.apptimelimiter.TargetTaskExit"
 
@@ -82,7 +99,7 @@ class TargetTaskExitBridge(
                     receivers.add(receiver)
                     if (inFlight) return@post
                     inFlight = true
-                    val latestStart = SystemClock.elapsedRealtime() + 2_000L
+                    val latestStart = SystemClock.elapsedRealtime() + REQUEST_DEADLINE_MILLIS
                     runCatching { executor.execute {
                         // Do not start a late Root/Shizuku action after the page timed out.
                         val result = SystemClock.elapsedRealtime() <= latestStart && runCatching(close).getOrDefault(false)

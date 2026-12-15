@@ -1,0 +1,4 @@
+Added pre-launch plans, optional replanning, daily launch limits, and gradual daily quotas.
+Added a Pomodoro timer with configurable focus, break, and exclusions.
+Eligible sessions can use one in-panel extension, shared by app group members.
+LSPosed with Root force-stop can enforce blocked windows on background apps.

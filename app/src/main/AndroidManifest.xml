@@ -2,10 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
+    <permission
+        android:name="${applicationId}.permission.RULE_VISIBILITY"
+        android:protectionLevel="signature" />
+
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.REORDER_TASKS" />
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission
         android:name="android.permission.PACKAGE_USAGE_STATS"
         tools:ignore="ProtectedPermissions" />
@@ -81,6 +87,29 @@
             android:theme="@style/Theme.AppTimeLimiter.BreakPage" />
 
         <activity
+            android:name=".PreOpenDecisionActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:noHistory="false"
+            android:taskAffinity="${applicationId}.preopen"
+            android:theme="@style/Theme.AppTimeLimiter.PlanPopup" />
+
+        <activity
+            android:name=".FocusBlockActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:noHistory="false"
+            android:taskAffinity="${applicationId}.focus"
+            android:theme="@style/Theme.AppTimeLimiter.BreakPage" />
+
+        <activity android:name=".LocalPlanActivity" android:exported="true"
+            android:excludeFromRecents="true" android:launchMode="singleTask"
+            android:taskAffinity="${applicationId}.localplan"
+            android:theme="@style/Theme.AppTimeLimiter.PlanPopup" />
+
+        <activity
             android:name=".ParentUnlockActivity"
             android:excludeFromRecents="true"
             android:exported="true"
@@ -141,7 +170,11 @@
             android:name=".ipc.RuleProvider"
             android:authorities="com.liuml.apptimelimiter.rules"
             android:exported="true"
-            android:grantUriPermissions="true" />
+            android:grantUriPermissions="true">
+            <path-permission
+                android:path="/visibility"
+                android:readPermission="${applicationId}.permission.RULE_VISIBILITY" />
+        </provider>
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -164,19 +197,19 @@
         </receiver>
 
         <receiver
-            android:name=".security.TimeStopDeviceAdminReceiver"
-            android:description="@string/module_description"
-            android:exported="true"
-            android:label="@string/app_name"
-            android:permission="android.permission.BIND_DEVICE_ADMIN">
-            <meta-data
-                android:name="android.app.device_admin"
-                android:resource="@xml/device_admin_policies" />
+            android:name=".ipc.PomodoroAlarmReceiver"
+            android:enabled="true"
+            android:exported="false" />
+
+        <receiver android:name=".ipc.XposedRootScheduleReceiver" android:exported="false">
             <intent-filter>
-                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
-                <action android:name="android.app.action.DEVICE_ADMIN_DISABLED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
         </receiver>
+        <service android:name=".ipc.RootExecutionService" android:exported="false"
+            android:process=":root_execution" />
     </application>
 
 </manifest>

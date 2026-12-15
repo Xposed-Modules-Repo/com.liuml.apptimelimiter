@@ -9,6 +9,12 @@ data class SharedGroupSessionRecord(
     val ownerLastSeenElapsedMillis: Long = 0L,
     val inactiveSinceElapsedMillis: Long = 0L,
     val handledSegmentIds: List<String> = emptyList(),
+    /**
+     * Identity of the member set that owns this session. The group version changes on every
+     * edit (rename, toggles), so it must not end a running session; only a different member set
+     * can, because the shared allowance is spent by those members.
+     */
+    val memberSetRevision: Long = Long.MIN_VALUE,
 )
 
 enum class SharedGroupSessionAction {
@@ -17,12 +23,25 @@ enum class SharedGroupSessionAction {
     LEAVE,
 }
 
+/** Why a stored group session was discarded instead of being extended. */
+enum class SharedGroupSessionRestart {
+    /** The group now covers a different set of members, so the spent balance no longer applies. */
+    MEMBER_SET_CHANGE,
+
+    /** The record belongs to another boot, another owner shape, or has invalid timestamps. */
+    STRUCTURE_CHANGED,
+
+    /** Nobody held the session for at least the rest gap, so a new launch round begins. */
+    EXPIRED,
+}
+
 data class SharedGroupSessionUpdate(
     val record: SharedGroupSessionRecord,
     val restarted: Boolean,
     val segmentAccepted: Boolean,
     val ownerTransferred: Boolean,
     val staleRequest: Boolean,
+    val restartReason: SharedGroupSessionRestart? = null,
 )
 
 /**
@@ -48,11 +67,15 @@ object SharedGroupSessionPolicy {
         segmentMillis: Long,
         nowElapsedMillis: Long,
         resetGapMillis: Long,
+        memberSetRevision: Long = Long.MIN_VALUE,
     ): SharedGroupSessionUpdate {
         val now = nowElapsedMillis.coerceAtLeast(0L)
         val safeGap = resetGapMillis.coerceAtLeast(1L)
-        val structurallyValid = existing.groupVersion == groupVersion &&
-            existing.bootCount == bootCount &&
+        // A record written before member revisions existed keeps its usage: adopting the current
+        // member set is cheaper than restarting a session that is still spending the same balance.
+        val membershipChanged = existing.memberSetRevision != Long.MIN_VALUE &&
+            existing.memberSetRevision != memberSetRevision
+        val structurallyValid = existing.bootCount == bootCount &&
             existing.sessionId.isNotBlank() &&
             existing.ownerLastSeenElapsedMillis <= now &&
             existing.inactiveSinceElapsedMillis <= now
@@ -63,8 +86,7 @@ object SharedGroupSessionPolicy {
             existing.inactiveSinceElapsedMillis,
             existing.ownerLastSeenElapsedMillis,
         )
-        val expired = structurallyValid &&
-            inactiveAt > 0L &&
+        val expired = inactiveAt > 0L &&
             now - inactiveAt >= safeGap &&
             (
                 existing.activeOwnerId.isBlank() ||
@@ -73,15 +95,27 @@ object SharedGroupSessionPolicy {
                             existing.activeOwnerId != ownerId
                         )
                 )
-        val needsRestart = !structurallyValid || expired
+        // A member-set change always wins over expiry: the balance belongs to the previous member
+        // set, so a session that is both stale by gap and about to change members must restart as a
+        // member switch, never be reported as a quiet expiry.
+        val restartReason = when {
+            membershipChanged -> SharedGroupSessionRestart.MEMBER_SET_CHANGE
+            !structurallyValid -> SharedGroupSessionRestart.STRUCTURE_CHANGED
+            expired -> SharedGroupSessionRestart.EXPIRED
+            else -> null
+        }
+        val needsRestart = restartReason != null
         var record = if (needsRestart) {
             SharedGroupSessionRecord(
                 groupVersion = groupVersion,
+                memberSetRevision = memberSetRevision,
                 bootCount = bootCount,
                 sessionId = generatedSessionId,
             )
         } else {
             existing.copy(
+                groupVersion = groupVersion,
+                memberSetRevision = memberSetRevision,
                 usedMillis = existing.usedMillis.coerceAtLeast(0L),
                 handledSegmentIds = existing.handledSegmentIds
                     .asSequence()
@@ -101,6 +135,7 @@ object SharedGroupSessionPolicy {
                     segmentAccepted = false,
                     ownerTransferred = false,
                     staleRequest = true,
+                    restartReason = restartReason,
                 )
             }
         }
@@ -160,6 +195,7 @@ object SharedGroupSessionPolicy {
             segmentAccepted = canCommit,
             ownerTransferred = transferred,
             staleRequest = false,
+            restartReason = restartReason,
         )
     }
 }

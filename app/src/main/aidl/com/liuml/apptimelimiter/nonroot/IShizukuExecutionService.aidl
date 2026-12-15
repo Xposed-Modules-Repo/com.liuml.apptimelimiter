@@ -5,4 +5,5 @@ interface IShizukuExecutionService {
     void destroy();
     String inspectTask(String packageName, int userId);
     boolean removeTask(String packageName, int userId, int taskId, long deadlineElapsed);
+    int forceStopPackageBefore(String packageName, int userId, long deadlineElapsed);
 }

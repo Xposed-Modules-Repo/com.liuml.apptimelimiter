@@ -35,4 +35,27 @@ class UsageMilestonePolicyTest {
     }
 
     private fun minutes(value: Int): Long = value * 60_000L
+
+    @Test
+    fun `only continuous foreground use offers the next milestone`() {
+        val tracker = UsageMilestonePolicy.Tracker()
+        fun sample(active: Long, used: Long) =
+            tracker.observe(UsageMilestonePolicy.Sample("first", "provider", active, used)).index
+        assertNull(sample(0, minutes(30) - 10_000))
+        assertEquals(1, sample(10_000, minutes(30)))
+        assertNull(sample(10_000, minutes(30)))
+        assertNull(sample(11_000, minutes(65)))
+        assertEquals(3, sample(11_000 + minutes(25), minutes(90)))
+    }
+
+    @Test
+    fun `new segment day or source establishes a baseline`() {
+        val tracker = UsageMilestonePolicy.Tracker()
+        assertNull(tracker.observe(UsageMilestonePolicy.Sample("first", "local", 0, minutes(29))).index)
+        assertNull(tracker.observe(UsageMilestonePolicy.Sample("first", "system", minutes(1), minutes(30))).index)
+        assertNull(tracker.observe(UsageMilestonePolicy.Sample("second", "system", 0, minutes(32))).index)
+        assertEquals(2, tracker.observe(UsageMilestonePolicy.Sample("second", "system", minutes(28), minutes(60))).index)
+        assertNull(tracker.observe(UsageMilestonePolicy.Sample("next day", "system", 0, 0)).index)
+        assertEquals(1, tracker.observe(UsageMilestonePolicy.Sample("next day", "system", minutes(30), minutes(30))).index)
+    }
 }

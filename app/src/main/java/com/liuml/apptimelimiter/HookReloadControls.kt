@@ -1,5 +1,6 @@
 package com.liuml.apptimelimiter
 
+import com.liuml.apptimelimiter.localization.UiLanguage
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.Image
 import androidx.compose.material3.*
@@ -39,7 +40,7 @@ internal fun HookReloadControls(
             }.getOrDefault(pkg to null) }
         }
     }
-    val chinese = context.resources.configuration.locales[0].language == "zh"
+    val chinese = !UiLanguage.isEnglish(context)
     fun label(zh: String, en: String) = if (chinese) zh else en
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (packages.isNotEmpty()) {

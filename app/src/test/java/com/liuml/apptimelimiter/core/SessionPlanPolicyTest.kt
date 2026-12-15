@@ -7,6 +7,21 @@ import org.junit.Test
 
 class SessionPlanPolicyTest {
     @Test
+    fun `replan uses first quota or prohibition and requotes when available choices shrink`() {
+        val shown = SessionPlanPolicy.ReplanCap(420_000L, 320_000L)
+        assertEquals(320_000L, shown.millis)
+        assertFalse(SessionPlanPolicy.ReplanCap(420_000L, 305_000L).needsConfirmationAgain(shown))
+        assertTrue(SessionPlanPolicy.ReplanCap(179_000L, 305_000L).needsConfirmationAgain(shown))
+        assertTrue(SessionPlanPolicy.ReplanCap(420_000L, 59_000L).needsConfirmationAgain(shown))
+    }
+
+    @Test
+    fun `use remainder accepts the running schedule clock but requotes newly reduced quota`() {
+        val shown = SessionPlanPolicy.ReplanCap(null, 45_000L)
+        assertFalse(SessionPlanPolicy.ReplanCap(null, 41_000L).needsConfirmationAgain(shown))
+        assertTrue(SessionPlanPolicy.ReplanCap(35_000L, 41_000L).needsConfirmationAgain(shown))
+    }
+    @Test
     fun `foreground segment reduces remaining time`() {
         assertEquals(
             45_000L,
@@ -75,6 +90,12 @@ class SessionPlanPolicyTest {
                 earliestQuotaRemainingMillis = 8L * 60_000L,
             ),
         )
+    }
+
+    @Test
+    fun `six minute choice is rejected even when only nine milliseconds over the cap`() {
+        assertFalse(SessionPlanPolicy.fitsWithinQuota(360_000L, 359_991L))
+        assertTrue(SessionPlanPolicy.fitsWithinQuota(300_000L, 359_991L))
     }
 
     @Test

@@ -4,6 +4,8 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.os.SystemClock
+import android.util.Log
+import com.liuml.apptimelimiter.core.CooldownIdentityShape
 import com.liuml.apptimelimiter.core.CooldownClock
 import com.liuml.apptimelimiter.core.SharedCooldownClaim
 import com.liuml.apptimelimiter.core.SharedCooldownClaimStatus
@@ -31,7 +33,9 @@ internal class LocalCooldownStore(
 ) {
     data class Time(val wall: Long, val elapsed: Long, val boot: Int)
 
-    fun read(identity: String, duration: Long): SharedCooldownRecord = transaction { db, now ->
+    private val shapeWarned = java.util.Collections.synchronizedSet(HashSet<String>())
+
+    fun read(identity: String, duration: Long): SharedCooldownRecord = transaction("read", identity) { db, now ->
         migrate(db, identity, duration)
         restore(db, "local", identity, now)
     }
@@ -45,16 +49,23 @@ internal class LocalCooldownStore(
         claimInternal(identity, duration, incident, source, occurred.wall, occurred)
 
     private fun claimInternal(identity: String, duration: Long, incident: String, source: String,
-        occurredAt: Long, evidence: Time?): SharedCooldownClaim = transaction { db, now ->
+        occurredAt: Long, evidence: Time?): SharedCooldownClaim = transaction("claim", identity) { db, now ->
         migrate(db, identity, duration)
-        check(duration <= 0 || now.boot >= 0) { "Cooldown boot identity unavailable" }
+        migrateHandledIdentity(db, incident)
         val existing = restore(db, "local", identity, now)
         // Validate before allowing an event to affect retention. Never clamp a stale event
         // into the current window: that would turn a collected retry into a new incident.
         val eventTime = if (evidence != null) {
-            require(evidence.boot >= 0 && evidence.boot == now.boot &&
-                evidence.elapsed >= 0 && evidence.elapsed <= now.elapsed) { "Invalid cooldown event clock" }
-            (referenceTime(db) - (now.elapsed - evidence.elapsed)).coerceAtLeast(0L)
+            if (evidence.boot >= 0 && now.boot >= 0) {
+                require(evidence.boot == now.boot && evidence.elapsed >= 0 && evidence.elapsed <= now.elapsed) {
+                    "Invalid cooldown event clock"
+                }
+                (referenceTime(db) - (now.elapsed - evidence.elapsed)).coerceAtLeast(0L)
+            } else {
+                // Unknown boot identity: elapsed evidence is not comparable, wall time is the
+                // only usable anchor. Clamp an impossible future timestamp instead of throwing.
+                evidence.wall.coerceIn(0L, now.wall)
+            }
         } else {
             require(occurredAt >= 0 && occurredAt <= now.wall) { "Invalid cooldown event time" }
             // Compatibility callers have no evidence to disambiguate wall-clock eras.
@@ -69,9 +80,14 @@ internal class LocalCooldownStore(
         }
         // Legacy callers can retry a retained ID, but cannot insert a wall-only timestamp
         // from a different clock era. Production Hook calls always carry elapsed evidence.
-        check(evidence != null || handled.isNotEmpty() ||
-            kotlin.math.abs(now.wall - referenceTime(db)) <= CLOCK_TOLERANCE_MILLIS) {
-            "Cooldown event requires monotonic clock evidence"
+        if (evidence == null && handled.isEmpty() &&
+            kotlin.math.abs(now.wall - referenceTime(db)) > CLOCK_TOLERANCE_MILLIS) {
+            // A wall-clock jump means the reference era cannot be trusted. Degrade to this
+            // event's own timestamp (never a fresh full window) and leave evidence behind.
+            if (shapeWarned.add("drift:$identity")) {
+                Log.w(TAG, "COOLDOWN_CLOCK_DRIFT_DEGRADED identity=$identity; wall=${now.wall}; " +
+                    "reference=${referenceTime(db)}")
+            }
         }
         val effectiveOccurredAt = if (evidence != null) {
             (now.wall - (now.elapsed - evidence.elapsed)).coerceAtLeast(0L)
@@ -86,11 +102,84 @@ internal class LocalCooldownStore(
                 put("id", incident); put("occurred_at", eventTime)
             })
         }
+        if (duration <= 0L) {
+            // A zero-duration claim means "this incident has no cooldown", not "clear the current
+            // one". Saving the empty record here used to REPLACE a live deadline, so a stray
+            // duration=0 claim silently unblocked the app before its cooldown had elapsed. The
+            // handled row above is bookkeeping and stays; only the deadline write is skipped.
+            Log.w(TAG, "COOLDOWN_CLAIM_IGNORED reason=zero_duration; identity=$identity; incident=$incident")
+            return@transaction claim
+        }
         save(db, "local", identity, claim.record)
         claim
     }
 
-    fun readGroup(identity: String, seed: SharedCooldownRecord): SharedCooldownRecord = transaction { db, now ->
+    /**
+     * Drops a live deadline without touching the handled set: the incident stays "already claimed
+     * today", otherwise the same exhausted allowance could start a second cooldown later.
+     * Returns true when a live deadline was actually cleared.
+     */
+    fun invalidate(identity: String): Boolean = transaction("invalidate", identity) { db, _ ->
+        val existing = load(db, "local", identity)
+        if (existing == null || existing.endsAtMillis <= 0L) return@transaction false
+        save(db, "local", identity, SharedCooldownRecord())
+        true
+    }
+
+    /**
+     * Per-day bookkeeping that lives in the same database and the same transaction discipline as the
+     * cooldown rows, but is deliberately independent of the zero-duration guard: this is a counter,
+     * not a deadline, and a `duration = 0` claim must never be able to erase it.
+     */
+    fun heldCount(key: String): Int = transaction("held_count", key) { db, _ ->
+        readMetadata(db, key)?.toIntOrNull() ?: 0
+    }
+
+    /** Increments and returns the persisted hold counter for [key]. */
+    fun recordHeld(key: String): Int = transaction("record_held", key) { db, _ ->
+        val next = (readMetadata(db, key)?.toIntOrNull() ?: 0) + 1
+        writeMetadata(db, key, next.toString())
+        next
+    }
+
+    private fun readMetadata(db: SQLiteDatabase, key: String): String? {
+        ensureMetadataColumns(db)
+        return db.rawQuery("SELECT value FROM metadata WHERE key = ?", arrayOf(key)).use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+    }
+
+    private fun writeMetadata(db: SQLiteDatabase, key: String, value: String) {
+        ensureMetadataColumns(db)
+        val id = db.rawQuery("SELECT COALESCE(MAX(id), 1) + 1 FROM metadata", null).use {
+            it.moveToFirst(); it.getLong(0)
+        }
+        db.execSQL(
+            "INSERT OR REPLACE INTO metadata(id, key, value) VALUES(?, ?, ?)",
+            arrayOf(id, key, value),
+        )
+    }
+
+    private fun ensureMetadataColumns(db: SQLiteDatabase) {
+        val columns = mutableSetOf<String>()
+        db.rawQuery("PRAGMA table_info(metadata)", null).use { cursor ->
+            while (cursor.moveToNext()) columns += cursor.getString(1)
+        }
+        if ("key" !in columns) db.execSQL("ALTER TABLE metadata ADD COLUMN key TEXT")
+        if ("value" !in columns) db.execSQL("ALTER TABLE metadata ADD COLUMN value TEXT")
+        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS metadata_key ON metadata(key)")
+    }
+
+    /** Reads the old version-scoped record once, then keeps it at the stable identity. */
+    fun read(identity: String, duration: Long, legacyIdentity: String): SharedCooldownRecord =
+        transaction("read", identity) { db, now ->
+            migrate(db, identity, duration)
+            migrateVersionedIdentity(db, identity, legacyIdentity)
+            restore(db, "local", identity, now)
+        }
+
+    fun readGroup(identity: String, seed: SharedCooldownRecord): SharedCooldownRecord =
+        transaction("read", identity) { db, now ->
         val stored = load(db, "group", identity)
         // Collected snapshots cannot be rebased again, even after a clock rollback/reboot.
         val snapshotFloor = db.rawQuery("SELECT snapshot_floor FROM retention WHERE id=1", null).use {
@@ -99,7 +188,7 @@ internal class LocalCooldownStore(
         val currentBootActive = seed.bootCount == now.boot && now.boot >= 0 && seed.endsAtElapsedMillis > now.elapsed
         if (stored == null && !currentBootActive && seed.endsAtMillis < snapshotFloor) return@transaction SharedCooldownRecord()
         val legacy = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        CooldownClock.requireHealthy(legacy)
+        healthyOrRecovered(legacy, "read")
         // A current-boot deadline supplied by Provider/mirror is already authoritative;
         // only wall-only legacy snapshots need the target-private rebase cache.
         val initial = if (stored != null && stored.endsAtMillis == 0L) {
@@ -121,7 +210,7 @@ internal class LocalCooldownStore(
     private fun migrate(db: SQLiteDatabase, identity: String, duration: Long) {
         if (db.rawQuery("SELECT 1 FROM metadata WHERE id = 1", null).use { it.moveToFirst() }) return
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
-        CooldownClock.requireHealthy(prefs)
+        healthyOrRecovered(prefs, "migrate")
         val start = prefs.getLong("cooldown_started_at", 0)
         val end = prefs.getLong("cooldown_ends_at", 0).takeIf { it > 0 }
             ?: if (start > 0) start + duration.coerceIn(0, Long.MAX_VALUE - start) else 0
@@ -150,10 +239,64 @@ internal class LocalCooldownStore(
         db.execSQL("INSERT INTO metadata(id) VALUES(1)")
     }
 
+    private fun migrateHandledIdentity(db: SQLiteDatabase, incident: String) {
+        if (!SharedCooldownPolicy.usesStableIdentity(incident)) return
+        db.rawQuery("SELECT id FROM handled WHERE id = ?", arrayOf(incident)).use {
+            if (it.moveToFirst()) return
+        }
+        db.rawQuery("SELECT id FROM handled WHERE id LIKE ? ORDER BY occurred_at DESC LIMIT 1",
+            arrayOf(SharedCooldownPolicy.legacyIncidentLike(incident))).use { cursor ->
+            if (!cursor.moveToFirst()) return
+            db.execSQL("INSERT OR REPLACE INTO handled(id,occurred_at) VALUES(?,?)",
+                arrayOf(incident, cursor.getLong(0)))
+        }
+    }
+
+    private fun migrateVersionedIdentity(db: SQLiteDatabase, identity: String, legacyIdentity: String) {
+        if (identity == legacyIdentity) return
+        // A grouped identity has three segments, so a "must be two segments" check threw for
+        // every grouped target and rolled back the whole transaction (empty schema, permanent
+        // full-length cooldown). Shape mismatches are "nothing to migrate", not corruption.
+        if (!CooldownIdentityShape.isVersionedPair(identity, legacyIdentity)) {
+            if (shapeWarned.add(identity)) {
+                Log.w(TAG, "COOLDOWN_IDENTITY_SHAPE_UNEXPECTED identity=$identity legacy=$legacyIdentity")
+            }
+            return
+        }
+        db.rawQuery("SELECT 1 FROM cooldown WHERE slot='local' AND identity=?", arrayOf(identity)).use {
+            if (it.moveToFirst()) return
+        }
+        db.rawQuery("SELECT 1 FROM cooldown WHERE slot='local' AND identity=?", arrayOf(legacyIdentity)).use {
+            if (!it.moveToFirst()) return
+        }
+        val handled = load(db, "local", legacyIdentity)?.incidentId.orEmpty()
+        migrateHandledIdentity(db, handled)
+        // An old handled event and its active deadline migrate atomically; nothing is deleted.
+        db.execSQL("UPDATE cooldown SET identity=? WHERE slot='local' AND identity=?",
+            arrayOf(identity, legacyIdentity))
+    }
+
     private fun restore(db: SQLiteDatabase, slot: String, identity: String, now: Time): SharedCooldownRecord {
         val record = load(db, slot, identity) ?: return SharedCooldownRecord()
         return SharedCooldownPolicy.rebase(record, now.wall, now.elapsed, now.boot).also {
             save(db, slot, identity, it)
+        }
+    }
+
+    /**
+     * A single failed commit used to mark the preferences as permanently unhealthy for the rest
+     * of the process, so every later read threw before touching SQLite and the Hook fell back to
+     * a full-length cooldown forever. Keep the guard, but let the next attempt probe storage
+     * again and let the real commit result decide.
+     */
+    private fun healthyOrRecovered(prefs: android.content.SharedPreferences, stage: String) {
+        runCatching { CooldownClock.requireHealthy(prefs) }.onFailure { failure ->
+            Log.w(
+                TAG,
+                "COOLDOWN_STORE_FAILED stage=$stage; exception=${failure.javaClass.simpleName}: " +
+                    "${failure.message?.take(160)}; action=reset_failure_mark",
+            )
+            CooldownClock.clearFailure(prefs)
         }
     }
 
@@ -194,23 +337,37 @@ internal class LocalCooldownStore(
         }, SQLiteDatabase.CONFLICT_REPLACE).also { check(it != -1L) { "Cooldown write failed" } }
     }
 
-    private fun <T> transaction(action: (SQLiteDatabase, Time) -> T): T {
-        // Open independent connections; BEGIN EXCLUSIVE acquires the cross-process writer lock
-        // BEFORE reading either the migration marker or the existing deadline.
-        return SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
-            db.beginTransaction()
-            try {
-                db.execSQL("CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY)")
-                db.execSQL("CREATE TABLE IF NOT EXISTS cooldown(slot TEXT NOT NULL, identity TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(slot, identity))")
-                db.execSQL("CREATE TABLE IF NOT EXISTS handled(id TEXT PRIMARY KEY)")
-                val now = clock()
-                maintainWindow(db, now)
-                val result = action(db, now)
-                db.setTransactionSuccessful()
-                result
-            } finally {
-                db.endTransaction()
+    private fun <T> transaction(stage: String, identity: String, action: (SQLiteDatabase, Time) -> T): T {
+        val logged = clock()
+        try {
+            // Open independent connections; BEGIN EXCLUSIVE acquires the cross-process writer lock
+            // BEFORE reading either the migration marker or the existing deadline.
+            return SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+                db.beginTransaction()
+                try {
+                    db.execSQL("CREATE TABLE IF NOT EXISTS metadata(id INTEGER PRIMARY KEY)")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS cooldown(slot TEXT NOT NULL, identity TEXT NOT NULL, record TEXT NOT NULL, PRIMARY KEY(slot, identity))")
+                    db.execSQL("CREATE TABLE IF NOT EXISTS handled(id TEXT PRIMARY KEY)")
+                    val now = clock()
+                    maintainWindow(db, now)
+                    val result = action(db, now)
+                    db.setTransactionSuccessful()
+                    result
+                } finally {
+                    db.endTransaction()
+                }
             }
+        } catch (failure: Throwable) {
+            // A rolled-back transaction leaves no schema behind, so the next attempt rebuilds it.
+            // Keep the failure visible and self-contained: the caller must not turn it into a
+            // full-length cooldown, and a sticky storage-failure mark must not block the retry.
+            Log.w(
+                TAG,
+                "COOLDOWN_STORE_FAILED stage=$stage; exception=${failure.javaClass.simpleName}: " +
+                    "${failure.message?.take(160)}; bootCount=${logged.boot}; wall=${logged.wall}; " +
+                    "elapsed=${logged.elapsed}; identity=$identity",
+            )
+            throw failure
         }
     }
 
@@ -308,6 +465,7 @@ internal class LocalCooldownStore(
     }
 
     companion object {
+        private const val TAG = "LocalCooldownStore"
         private const val MAX_INCIDENTS = 4096
         internal const val WINDOW_MILLIS = 31L * 24 * 60 * 60 * 1000
         private const val CLOCK_TOLERANCE_MILLIS = 5_000L

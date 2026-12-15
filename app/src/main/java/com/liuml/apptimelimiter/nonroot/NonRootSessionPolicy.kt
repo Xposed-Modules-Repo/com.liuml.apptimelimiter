@@ -18,6 +18,7 @@ data class NonRootSessionState(
     val planPromptHandled: Boolean = false,
     val planActive: Boolean = false,
     val planRemainingMillis: Long = 0L,
+    val preOpenGateToken: String = "",
 )
 
 data class DayBoundaryUsageSplit(
@@ -157,11 +158,13 @@ object NonRootSessionPolicy {
         state: NonRootSessionState,
         durationMillis: Long,
         allowDebugShortChoice: Boolean = false,
+        authorityConfirmed: Boolean = false,
     ): NonRootSessionState {
-        val selectedDuration = SessionPlanPolicy.selectedDurationMillis(
+        val selectedDuration = (if (authorityConfirmed) SessionPlanPolicy.authorizedDurationMillis(durationMillis)
+        else SessionPlanPolicy.selectedDurationMillis(
             requestedDurationMillis = durationMillis,
             allowDebugShortChoice = allowDebugShortChoice,
-        ) ?: return skipPlan(state)
+        )) ?: return skipPlan(state)
         return state.copy(
             planPromptHandled = true,
             planActive = true,

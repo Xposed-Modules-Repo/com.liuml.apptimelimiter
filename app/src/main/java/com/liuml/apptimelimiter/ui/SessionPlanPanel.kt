@@ -1,29 +1,43 @@
 package com.liuml.apptimelimiter.ui
 
 import android.annotation.SuppressLint
-import android.content.res.ColorStateList
 import android.content.Context
-import android.content.res.Configuration
-import android.graphics.Color
+import android.content.res.ColorStateList
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
-import android.util.TypedValue
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Gravity
-import android.view.ViewGroup
+import android.widget.Button
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.SeekBar
-import android.widget.ScrollView
 import android.widget.TextView
 import com.liuml.apptimelimiter.core.SessionPlanDurationPolicy
+import com.liuml.apptimelimiter.core.UsageRowWirePolicy
 
 data class SessionPlanPanelCopy(
     val eyebrow: String,
     val title: String,
     val description: String,
     val skipLabel: String,
+    val targetPackageName: String? = null,
+    val usageLines: List<String> = emptyList(),
+    /**
+     * Finished usage sentences from the manager; takes precedence over [usageLines] when not
+     * empty. Deliberately text-only: this panel is created inside a target application's process,
+     * where the module's string ids do not resolve at all (a `getString` here killed the host
+     * app), so no `labelKey`/`args` ever reaches it.
+     */
+    val usageTexts: List<UsageRowWirePolicy.TextRow> = emptyList(),
+    val appLabel: String? = null,
 )
 
-/** Shared compact minute-slider plan UI used by Hook dialogs and accessibility overlays. */
+/** Shared View presentation; only its owner may dismiss it after an authoritative result. */
 @SuppressLint("ViewConstructor")
 class SessionPlanPanel(
     context: Context,
@@ -37,491 +51,296 @@ class SessionPlanPanel(
     private val onSkip: () -> Unit,
     private val onExit: () -> Unit,
     private val onClose: () -> Unit,
-) : LinearLayout(context) {
-    private val ui = PanelUi(context, english, colors)
-    private val eyebrowView = ui.eyebrow(copy.eyebrow)
-    private val titleView = ui.title(copy.title)
-    private val descriptionView = ui.body(copy.description)
-    private val bodyHost = LinearLayout(context).apply { orientation = VERTICAL }
-    private val bodyScroll = ui.bodyScroll(bodyHost)
-    private val bodyWrapLayoutParams = LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        ViewGroup.LayoutParams.WRAP_CONTENT,
-    )
-    private val bodyWeightedLayoutParams = LayoutParams(
-        ViewGroup.LayoutParams.MATCH_PARENT,
-        0,
-        1f,
-    )
-    private val customActionHost = LinearLayout(context).apply { orientation = VERTICAL }
-    private val footer = LinearLayout(context).apply { orientation = HORIZONTAL }
+    private val waitSeconds: Long = 0L,
+    private val allowSkip: Boolean = true,
+    private val planningEnabled: Boolean = true,
+    private val fullPage: Boolean = false,
+    waitDeadlineElapsed: Long? = null,
+    limitSliderToAllowance: Boolean = false,
+) : ControlPanelView(context, colors, english, fullPage) {
+    private val waitHandler = Handler(Looper.getMainLooper())
+    private val createdAtElapsed = SystemClock.elapsedRealtime()
+    private val initialWaitMillis = waitSeconds.coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L
+    // Capture once. Re-measurement, feedback and reattachment never move the deadline.
+    private val waitDeadline = waitDeadlineElapsed?.coerceAtLeast(0L)
+        ?: (createdAtElapsed + initialWaitMillis.coerceAtMost(Long.MAX_VALUE - createdAtElapsed))
+    private val waitDurationMillis = maxOf(initialWaitMillis, remainingWaitMillis())
+    private val remainingOnly = maxAllowedMillis?.takeIf { it in 1L until 60_000L }
+    private val sliderMaximum = if (limitSliderToAllowance) {
+        SessionPlanDurationPolicy.maxSelectableMinutes(maxAllowedMillis)
+    } else SessionPlanDurationPolicy.MAX_TOTAL_MINUTES
+    private var selectedMillis = defaultDraft()
+    private var busy = false
+    private var renderedWaitReady = false
+    private var waitLabel: TextView? = null
+    private var waitProgress: ProgressBar? = null
+    private var customValue: TextView? = null
+    private var helper: TextView? = null
+    private var slider: SeekBar? = null
+    private var startButton: Button? = null
+    private var skipButton: Button? = null
+    private var closeButton: Button? = null
+    private lateinit var exitButton: Button
+    private val quickActions = mutableListOf<Pair<Button, Long>>()
+    private val waitTick = object : Runnable {
+        override fun run() {
+            updateWait()
+            val remaining = remainingWaitMillis()
+            if ((remaining == 0L) != renderedWaitReady) updateActions()
+            if (remaining > 0L && isAttachedToWindow) {
+                waitHandler.postDelayed(this, minOf(250L, remaining))
+            }
+        }
+    }
 
     init {
-        orientation = VERTICAL
-        setPadding(ui.dp(22), ui.dp(18), ui.dp(22), ui.dp(16))
-        background = ui.roundedBackground(colors.surface, 24f)
-        val header = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(eyebrowView, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-            addView(
-                android.widget.ImageView(context).apply {
-                    setImageDrawable(FunctionIconDrawable("close", colors.textSecondary))
-                    setPadding(ui.dp(13), ui.dp(13), ui.dp(13), ui.dp(13))
-                    contentDescription = ui.text("关闭本次计划", "Close session plan")
-                    isClickable = true
-                    isFocusable = true
-                    setOnClickListener { onClose() }
-                },
-                LayoutParams(ui.dp(48), ui.dp(48)),
-            )
+        statusView.text = copy.eyebrow
+        titleView.text = copy.title
+        titleView.visibility = if (copy.title.isBlank()) GONE else VISIBLE
+        descriptionView.text = copy.description
+        descriptionView.visibility = if (copy.description.isBlank()) GONE else VISIBLE
+        setAppIdentity(copy.targetPackageName, copy.appLabel)
+        when {
+            copy.usageTexts.isNotEmpty() -> setUsageText(renderUsageRows(copy.usageTexts))
+            copy.usageLines.isNotEmpty() -> setUsageLines(copy.usageLines)
+            else -> {
+                // Degraded paths have no provider to format rows and may have no legacy sentences
+                // either. A panel that renders nothing is worse than one honest line, and this line
+                // must stay a module constant: resolving a string id with the target's resources is
+                // exactly what crashed the host process.
+                setUsageLines(listOf(SessionPlanUsageFallback.text(english)))
+            }
         }
-        addView(header, ui.matchHeight(48))
-        addView(titleView, ui.matchWrap())
-        addView(descriptionView, ui.matchWrap())
-        addView(bodyScroll, bodyWrapLayoutParams)
-        addView(customActionHost, ui.matchWrap(topMargin = 6))
-        addView(ui.divider(), ui.matchHeight(1, topMargin = 12, bottomMargin = 10))
-        addView(footer, ui.matchWrap())
-        showContent()
+        if (!fullPage) {
+            closeButton = ui.action("×", onClick = { requestAction(onClose) }).apply {
+                contentDescription = ui.text("关闭本次计划", "Close session plan")
+                setPadding(ui.dp(4), ui.dp(8), ui.dp(4), ui.dp(8))
+            }.also { headerActions.addView(it, LayoutParams(ui.dp(48), LayoutParams.WRAP_CONTENT)) }
+        }
+        if (waitDurationMillis > 0L) buildWaitCard()
+        quote?.takeIf(String::isNotBlank)?.let { value ->
+            body.addView(ui.textView("“$value”", ControlPanelStyle.TextRole.HELPER).apply {
+                setPadding(ui.dp(12), ui.dp(10), ui.dp(12), ui.dp(10))
+                background = ui.background(colors.surfaceContainer)
+            }, ui.matchWrap(bottomMargin = 12))
+        }
+        if (planningEnabled) buildPlanChoices()
+        else body.addView(ui.textView(
+            ui.text("等待结束后点击“继续打开”", "Tap Continue after the wait ends"),
+            ControlPanelStyle.TextRole.HELPER,
+        ), ui.matchWrap(bottomMargin = 8))
+        if (planningEnabled) {
+            startButton = addAction(
+                if (remainingOnly != null) ui.text("使用剩余时间", "Use remaining time")
+                else ui.text("开始计划", "Start plan"),
+                primary = true,
+            ) { select(selectedMillis) }
+        }
+        if (allowSkip) skipButton = addAction(copy.skipLabel, primary = !planningEnabled, onClick = ::skipWhenReady)
+        exitButton = addAction(ui.text("退出应用", "Exit app")) { requestAction(onExit) }
+        updateWait()
+        updateActions()
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        if (bodyScroll.layoutParams !== bodyWrapLayoutParams) {
-            bodyScroll.layoutParams = bodyWrapLayoutParams
-        }
-        super.onMeasure(
-            widthMeasureSpec,
-            MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED),
-        )
-        val screenMaximum = (resources.displayMetrics.heightPixels * MAX_HEIGHT_RATIO).toInt()
-        val parentMaximum = when (MeasureSpec.getMode(heightMeasureSpec)) {
-            MeasureSpec.UNSPECIFIED -> screenMaximum
-            else -> minOf(MeasureSpec.getSize(heightMeasureSpec), screenMaximum)
-        }
-        if (measuredHeight <= parentMaximum) return
-        bodyScroll.layoutParams = bodyWeightedLayoutParams
-        super.onMeasure(
-            widthMeasureSpec,
-            MeasureSpec.makeMeasureSpec(parentMaximum, MeasureSpec.EXACTLY),
-        )
+    /** The owner clears busy on failure, or removes the panel after a confirmed success. */
+    fun setActionState(busy: Boolean, feedback: String? = null) {
+        this.busy = busy
+        setFeedback(feedback)
+        updateActions()
     }
 
-    /** Returns true when Back was consumed; the outer non-cancelable container remains open. */
+    /** Includes an exact sub-minute remainder; no minute rounding occurs at submission. */
+    fun draftMillis(): Long? = selectedMillis.takeIf { planningEnabled }
+
+    fun restoreDraft(durationMillis: Long?) {
+        selectedMillis = SessionPlanDraftPolicy.restore(durationMillis, maxAllowedMillis)
+        slider?.progress = SessionPlanDurationPolicy.normalizeSliderMinutes((selectedMillis / 60_000L).toInt())
+        updateActions()
+    }
+
+    /** Returns true when Back was consumed; this View never dismisses its container. */
     fun handleBack(): Boolean {
-        onClose()
+        skipWhenReady()
         return true
     }
 
+    private fun skipWhenReady() {
+        if (allowSkip && remainingWaitMillis() == 0L) requestAction(onSkip)
+    }
+
+    private fun defaultDraft(): Long = SessionPlanDraftPolicy.restore(null, maxAllowedMillis)
+
+    private fun remainingWaitMillis(): Long = (waitDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+
+    /**
+     * Renders the manager's finished sentences. This class never computes usage, never formats
+     * numbers and never resolves a string resource: it runs inside the target app, whose
+     * `Resources` do not contain the module's ids, and one lookup there killed the host process.
+     */
+    private fun renderUsageRows(rows: List<UsageRowWirePolicy.TextRow>): CharSequence {
+        val builder = SpannableStringBuilder()
+        rows.forEachIndexed { index, row ->
+            if (index > 0) builder.append('\n')
+            val start = builder.length
+            builder.append(row.text)
+            val color = when (UsageLineText.style(row)) {
+                UsageLineText.Style.DEPLETED -> colors.danger
+                UsageLineText.Style.WARNING -> colors.primary
+                UsageLineText.Style.MISSING -> colors.textSecondary
+                UsageLineText.Style.NORMAL -> colors.textPrimary
+            }
+            if (UsageLineText.isBold(row)) {
+                builder.setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    start,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+            builder.setSpan(
+                ForegroundColorSpan(color),
+                start,
+                builder.length,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        return builder
+    }
+
+    private fun requestAction(action: () -> Unit) {
+        if (busy) return
+        setActionState(true)
+        action()
+    }
+
     private fun select(durationMillis: Long) {
-        if (SessionPlanDurationPolicy.durationAllowed(durationMillis, maxAllowedMillis)) {
-            onStart(durationMillis)
-        }
+        if (busy || remainingWaitMillis() > 0L || !planningEnabled ||
+            !SessionPlanDurationPolicy.durationAllowed(durationMillis, maxAllowedMillis)) return
+        selectedMillis = durationMillis
+        slider?.progress = SessionPlanDurationPolicy.normalizeSliderMinutes((selectedMillis / 60_000L).toInt())
+        requestAction { onStart(durationMillis) }
     }
 
-    private fun configureFooter() {
-        footer.removeAllViews()
-        footer.addView(
-            ui.action(ui.text("退出应用", "Exit app"), filled = false, onClick = onExit),
-            ui.weightedHeight(48, 0, 0),
-        )
-        footer.addView(
-            ui.action(copy.skipLabel, filled = false, onClick = onSkip),
-            ui.weightedHeight(48, 10, 0),
-        )
-    }
-
-    private fun showContent() {
-        eyebrowView.text = copy.eyebrow
-        titleView.text = copy.title
-        descriptionView.text = copy.description
-        bodyHost.removeAllViews()
-        customActionHost.removeAllViews()
-        quote?.takeIf(String::isNotBlank)?.let {
-            bodyHost.addView(ui.quote(it), ui.matchWrap(bottomMargin = 10))
+    private fun buildWaitCard() {
+        val card = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(ui.dp(14), ui.dp(12), ui.dp(14), ui.dp(12))
+            background = ui.background(colors.primaryContainer)
         }
-
-        val quickGrid = LinearLayout(context).apply { orientation = VERTICAL }
-        listOf(5, 10, 15, 30).chunked(2).forEach { rowMinutes ->
-            val row = LinearLayout(context).apply { orientation = HORIZONTAL }
-            rowMinutes.forEachIndexed { index, minutes ->
-                val durationMillis = minutes * 60_000L
-                row.addView(
-                    ui.action(
-                        ui.text("$minutes 分钟", "$minutes min"),
-                        filled = false,
-                        enabled = SessionPlanDurationPolicy.durationAllowed(
-                            durationMillis,
-                            maxAllowedMillis,
-                        ),
-                    ) { select(durationMillis) },
-                    ui.weightedHeight(48, if (index == 0) 0 else 10, 10),
-                )
-            }
-            quickGrid.addView(row, ui.matchWrap())
+        waitLabel = ui.textView("", ControlPanelStyle.TextRole.APP_NAME).also {
+            // Do not have TalkBack announce four changes every second.
+            card.addView(it, ui.matchWrap())
         }
-        bodyHost.addView(quickGrid, ui.matchWrap())
-        bodyHost.addView(
-            ui.sectionLabel(ui.text("自定义时长", "Custom duration")),
-            ui.matchWrap(topMargin = 2, bottomMargin = 6),
-        )
-
-        val maximumAvailableMinutes =
-            SessionPlanDurationPolicy.maxSelectableMinutes(maxAllowedMillis)
-        var selectedCustomMinutes =
-            SessionPlanDurationPolicy.defaultSliderMinutes(maxAllowedMillis)
-        val customValue = ui.customDurationValue(selectedCustomMinutes)
-        bodyHost.addView(customValue, ui.matchWrap(bottomMargin = 2))
-
-        val slider = ui.minuteSlider(
-            selectedMinutes = selectedCustomMinutes,
-        )
-        val customStart = ui.action(
-            ui.text("开始计划", "Start plan"),
-            filled = true,
-            enabled = SessionPlanDurationPolicy.minutesAllowed(
-                selectedCustomMinutes,
-                maxAllowedMillis,
-            ),
-        ) {
-            if (
-                SessionPlanDurationPolicy.minutesAllowed(
-                    selectedCustomMinutes,
-                    maxAllowedMillis,
-                )
-            ) {
-                select(selectedCustomMinutes * 60_000L)
-            }
-        }
-        val helper = ui.helper("")
-        fun updateCustomSelection() {
-            val allowed = SessionPlanDurationPolicy.minutesAllowed(
-                selectedCustomMinutes,
-                maxAllowedMillis,
-            )
-            customValue.text = ui.customDurationText(selectedCustomMinutes)
-            customValue.setTextColor(if (allowed) colors.primary else ui.warningColor())
-            helper.text = ui.sliderHelper(
-                maximumAvailableMinutes = maximumAvailableMinutes,
-                allowed = allowed,
-            )
-            helper.setTextColor(if (allowed) colors.textSecondary else ui.warningColor())
-            ui.setActionEnabled(customStart, allowed)
-            slider.contentDescription = if (allowed) {
-                ui.customDurationText(selectedCustomMinutes)
-            } else {
-                helper.text
-            }
-        }
-        slider.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                selectedCustomMinutes = SessionPlanDurationPolicy.normalizeSliderMinutes(progress)
-                updateCustomSelection()
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) = Unit
-
-            override fun onStopTrackingTouch(seekBar: SeekBar?) = Unit
-        })
-        bodyHost.addView(slider, ui.matchWrap())
-        val endpoints = LinearLayout(context).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            addView(
-                ui.sliderEndpoint("${SessionPlanDurationPolicy.MIN_TOTAL_MINUTES}"),
-                ui.weightedWrap(),
-            )
-            addView(
-                ui.sliderEndpoint("${SessionPlanDurationPolicy.MAX_TOTAL_MINUTES}", Gravity.END),
-                ui.weightedWrap(),
-            )
-        }
-        bodyHost.addView(endpoints, ui.matchWrap(bottomMargin = 2))
-        bodyHost.addView(helper, ui.matchWrap(topMargin = 3, bottomMargin = 7))
-        customActionHost.addView(customStart, ui.matchHeight(48))
-        updateCustomSelection()
-        if (includeDebugChoice) {
-            bodyHost.addView(
-                ui.compactAction(
-                    ui.text("调试 · 10秒", "DEBUG · 10 sec"),
-                    enabled = SessionPlanDurationPolicy.durationAllowed(
-                        10_000L,
-                        maxAllowedMillis,
-                    ),
-                ) { select(10_000L) },
-                ui.centeredHeight(34, topMargin = 4),
-            )
-        }
-        configureFooter()
-        bodyScroll.scrollTo(0, 0)
-    }
-
-    private class PanelUi(
-        private val context: Context,
-        private val english: Boolean,
-        val colors: TargetUiColors,
-    ) {
-        private val density = context.resources.displayMetrics.density
-        fun dp(value: Int): Int = (value * density + 0.5f).toInt()
-        fun text(chinese: String, englishText: String): String = if (english) englishText else chinese
-
-        fun bodyScroll(content: LinearLayout) = BoundedScrollView(
-            context = context,
-            maximumHeight = if (
-                context.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-            ) {
-                (context.resources.displayMetrics.heightPixels * 0.42f)
-                    .toInt()
-                    .coerceAtMost(dp(210))
-            } else {
-                (context.resources.displayMetrics.heightPixels * 0.45f)
-                    .toInt()
-                    .coerceAtMost(dp(300))
-            },
-        ).apply {
-            isFillViewport = false
-            isVerticalScrollBarEnabled = false
-            clipToPadding = false
-            addView(
-                content,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ),
-            )
-        }
-
-        fun eyebrow(value: String) = TextView(context).apply {
-            text = value
-            setTextColor(colors.primary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-            letterSpacing = 0.08f
-            minHeight = dp(28)
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        fun title(value: String) = TextView(context).apply {
-            text = value
-            setTextColor(colors.textPrimary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
-            typeface = Typeface.DEFAULT_BOLD
-            setLineSpacing(0f, 1.05f)
-        }
-
-        fun body(value: String) = TextView(context).apply {
-            text = value
-            setTextColor(colors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-            setLineSpacing(dp(2).toFloat(), 1f)
-            setPadding(0, dp(6), 0, dp(12))
-        }
-
-        fun helper(value: String) = TextView(context).apply {
-            text = value
-            gravity = Gravity.CENTER
-            setTextColor(colors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-
-        fun sectionLabel(value: String) = TextView(context).apply {
-            text = value
-            setTextColor(colors.primary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            typeface = Typeface.DEFAULT_BOLD
-        }
-
-        fun quote(value: String) = TextView(context).apply {
-            text = "“$value”"
-            setTextColor(colors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(dp(2).toFloat(), 1f)
-            maxLines = 2
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            background = roundedBackground(colors.surfaceContainer, 14f)
-        }
-
-        fun customDurationValue(selectedMinutes: Int) =
-            TextView(context).apply {
-                text = customDurationText(selectedMinutes)
-                gravity = Gravity.CENTER
-                setTextColor(colors.primary)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                typeface = Typeface.DEFAULT_BOLD
-                minHeight = dp(32)
-            }
-
-        fun customDurationText(minutes: Int): String =
-            text("计划使用 $minutes 分钟", "Plan for $minutes min")
-
-        fun minuteSlider(selectedMinutes: Int) = SeekBar(context).apply {
-            min = SessionPlanDurationPolicy.MIN_TOTAL_MINUTES
-            max = SessionPlanDurationPolicy.MAX_TOTAL_MINUTES
-            progress = SessionPlanDurationPolicy.normalizeSliderMinutes(selectedMinutes)
-            splitTrack = false
+        card.addView(ui.textView(ui.text("等待期间不会计入使用时间", "Waiting time is not counted"),
+            ControlPanelStyle.TextRole.HELPER), ui.matchWrap(topMargin = 4))
+        waitProgress = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
             progressTintList = ColorStateList.valueOf(colors.primary)
             progressBackgroundTintList = ColorStateList.valueOf(colors.outline)
-            thumbTintList = ColorStateList.valueOf(colors.primary)
-            contentDescription = customDurationText(progress)
+        }.also { card.addView(it, LayoutParams(LayoutParams.MATCH_PARENT, ui.dp(4)).apply { topMargin = ui.dp(10) }) }
+        body.addView(card, ui.matchWrap(bottomMargin = 12))
+    }
+
+    private fun buildPlanChoices() {
+        if (remainingOnly == null && sliderMaximum > 0) {
+            body.addView(ui.textView(ui.text("自定义时长", "Custom duration"),
+                ControlPanelStyle.TextRole.LABEL), ui.matchWrap(topMargin = 8))
         }
-
-        fun sliderEndpoint(value: String, textGravity: Int = Gravity.START) = TextView(context).apply {
-            text = value
-            gravity = textGravity
-            setTextColor(colors.textSecondary)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-        }
-
-        fun sliderHelper(
-            maximumAvailableMinutes: Int,
-            allowed: Boolean,
-        ): String = when {
-            !allowed && maximumAvailableMinutes < SessionPlanDurationPolicy.MIN_TOTAL_MINUTES -> {
-                text(
-                    "剩余时间不足，当前可用额度不足1分钟",
-                    "Not enough time remains; less than 1 minute is available",
-                )
-            }
-            !allowed -> {
-                text(
-                    "剩余时间不足，当前最多可计划 $maximumAvailableMinutes 分钟",
-                    "Not enough time remains; up to $maximumAvailableMinutes min is available",
-                )
-            }
-            maximumAvailableMinutes < SessionPlanDurationPolicy.MAX_TOTAL_MINUTES -> {
-                text(
-                    "当前最多可计划 $maximumAvailableMinutes 分钟",
-                    "Up to $maximumAvailableMinutes min available",
-                )
-            }
-            else -> {
-                text("仅计算前台使用时间", "Foreground time only")
-            }
-        }
-
-        fun warningColor(): Int = if (colors.isDark) 0xFFFFB4AB.toInt() else 0xFFB3261E.toInt()
-
-        fun setActionEnabled(view: TextView, enabled: Boolean) {
-            view.isEnabled = enabled
-            view.alpha = if (enabled) 1f else 0.38f
-            view.isClickable = enabled
-            view.isFocusable = enabled
-        }
-
-        fun action(
-            label: String,
-            filled: Boolean,
-            enabled: Boolean = true,
-            onClick: () -> Unit,
-        ) = TextView(context).apply {
-            text = label
+        customValue = ui.textView("", ControlPanelStyle.TextRole.VALUE).apply {
             gravity = Gravity.CENTER
-            setTextColor(if (filled) colors.onPrimary else colors.onPrimaryContainer)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            typeface = Typeface.DEFAULT_BOLD
-            maxLines = 1
-            setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, TypedValue.COMPLEX_UNIT_SP)
-            setPadding(dp(12), dp(4), dp(12), dp(4))
-            background = if (filled) {
-                roundedBackground(colors.primary, 16f)
-            } else {
-                roundedBackground(colors.primaryContainer, 16f, 1, colors.outline)
-            }
-            isEnabled = enabled
-            alpha = if (enabled) 1f else 0.38f
-            isClickable = enabled
-            isFocusable = enabled
-            setOnClickListener { if (isEnabled) onClick() }
+        }.also { body.addView(it, ui.matchWrap(topMargin = 6, bottomMargin = 4)) }
+        if (remainingOnly == null && sliderMaximum > 0) {
+            slider = ui.minuteSeekBar(
+                context, sliderMaximum, (selectedMillis / 60_000L).toInt(),
+            ) { progress ->
+                if (!busy) {
+                    selectedMillis = SessionPlanDurationPolicy.normalizeSliderMinutes(progress) * 60_000L
+                    updateActions()
+                }
+            }.also { body.addView(it, ui.matchWrap()) }
+            body.addView(ui.textView(ui.text("1—$sliderMaximum 分钟", "1–$sliderMaximum min"),
+                ControlPanelStyle.TextRole.HELPER), ui.matchWrap())
         }
-
-        fun compactAction(label: String, enabled: Boolean, onClick: () -> Unit) =
-            action(label, filled = false, enabled = enabled, onClick = onClick).apply {
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                setPadding(dp(12), dp(2), dp(12), dp(2))
-            }
-
-        fun divider() = TextView(context).apply { setBackgroundColor(colors.outline) }
-
-        fun roundedBackground(
-            color: Int,
-            radiusDp: Float,
-            strokeWidthDp: Int = 0,
-            strokeColor: Int = Color.TRANSPARENT,
-        ) = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            setColor(color)
-            cornerRadius = radiusDp * density
-            if (strokeWidthDp > 0) setStroke(dp(strokeWidthDp), strokeColor)
+        helper = ui.textView("", ControlPanelStyle.TextRole.HELPER).also {
+            body.addView(it, ui.matchWrap(topMargin = 6, bottomMargin = 8))
         }
-
-        fun matchWrap(
-            topMargin: Int = 0,
-            bottomMargin: Int = 0,
-        ) = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply {
-            this.topMargin = dp(topMargin)
-            this.bottomMargin = dp(bottomMargin)
-        }
-
-        fun matchHeight(
-            height: Int,
-            topMargin: Int = 0,
-            bottomMargin: Int = 0,
-        ) = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(height),
-        ).apply {
-            this.topMargin = dp(topMargin)
-            this.bottomMargin = dp(bottomMargin)
-        }
-
-        fun weightedHeight(height: Int, startMargin: Int, bottomMargin: Int) =
-            LinearLayout.LayoutParams(0, dp(height), 1f).apply {
-                marginStart = dp(startMargin)
-                this.bottomMargin = dp(bottomMargin)
-            }
-
-        fun weightedWrap() = LinearLayout.LayoutParams(
-            0,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            1f,
-        )
-
-        fun fixedHeight(width: Int, height: Int, startMargin: Int) =
-            LinearLayout.LayoutParams(dp(width), dp(height)).apply {
-                marginStart = dp(startMargin)
-            }
-
-        fun centeredHeight(height: Int, topMargin: Int = 0) = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(height),
-        ).apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            this.topMargin = dp(topMargin)
+        if (includeDebugChoice) {
+            val debug = ui.action(ui.text("调试 · 10 秒", "DEBUG · 10 sec")) { select(10_000L) }
+            quickActions.add(debug to 10_000L)
+            body.addView(debug, ui.matchWrap(bottomMargin = 8))
         }
     }
 
-    private class BoundedScrollView(
-        context: Context,
-        private val maximumHeight: Int,
-    ) : ScrollView(context) {
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val requested = MeasureSpec.getSize(heightMeasureSpec)
-            val capped = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.UNSPECIFIED) {
-                maximumHeight
-            } else {
-                minOf(requested, maximumHeight)
+    private fun updateWait() {
+        val remaining = remainingWaitMillis()
+        val seconds = remaining / 1000L + if (remaining % 1000L > 0L) 1L else 0L
+        val label = when {
+            remaining > 0L -> ui.text("打开前等待 $seconds 秒", "Wait $seconds seconds before opening")
+            planningEnabled -> ui.text("等待结束，请选择计划", "Ready; choose a plan")
+            else -> ui.text("等待结束，可以继续打开", "Ready to continue")
+        }
+        if (waitLabel?.text?.toString() != label) waitLabel?.text = label
+        waitProgress?.progress = if (waitDurationMillis <= 0L) 100
+            else ((1.0 - remaining.toDouble() / waitDurationMillis.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+    }
+
+    private fun updateActions() {
+        renderedWaitReady = remainingWaitMillis() == 0L
+        val ready = renderedWaitReady && !busy
+        startButton?.let {
+            it.text = if (selectedMillis == remainingOnly) ui.text("使用剩余时间", "Use remaining time")
+                else ui.text("开始计划", "Start plan")
+            ui.setActionEnabled(it, ready && SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis))
+        }
+        skipButton?.let { ui.setActionEnabled(it, ready) }
+        if (::exitButton.isInitialized) ui.setActionEnabled(exitButton, !busy)
+        closeButton?.let { ui.setActionEnabled(it, !busy) }
+        quickActions.forEach { (button, duration) ->
+            ui.setActionEnabled(button, ready && SessionPlanDurationPolicy.durationAllowed(duration, maxAllowedMillis))
+        }
+        slider?.isEnabled = !busy
+        val allowed = SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis)
+        val durationLabel = if (selectedMillis % 60_000L == 0L) {
+            ui.text("${selectedMillis / 60_000L} 分钟", "${selectedMillis / 60_000L} min")
+        } else {
+            // The displayed rounded seconds do not alter the exact positive millisecond draft.
+            val seconds = selectedMillis / 1000L + if (selectedMillis % 1000L > 0L) 1L else 0L
+            ui.text("$seconds 秒", "$seconds sec")
+        }
+        customValue?.text = durationLabel
+        customValue?.setTextColor(if (allowed) colors.primary else colors.textSecondary)
+        slider?.contentDescription = ui.text("计划使用 $durationLabel", "Plan for $durationLabel")
+        helper?.text = when {
+            remainingOnly != null -> ui.text("剩余额度不足 1 分钟，可选择使用剩余时间", "Less than one minute remains; you can choose the remaining allowance")
+            !allowed && maxAllowedMillis == 0L -> ui.text("当前没有可计划的剩余时间", "No remaining allowance is available")
+            !allowed -> ui.text("所选时长超过剩余额度，请缩短计划", "This plan exceeds the remaining allowance; choose a shorter duration")
+            maxAllowedMillis != null -> {
+                val maximum = SessionPlanDurationPolicy.maxSelectableMinutes(maxAllowedMillis)
+                ui.text("当前最多可计划 $maximum 分钟 · 仅计算前台使用时间", "Up to $maximum min · Foreground time only")
             }
-            super.onMeasure(
-                widthMeasureSpec,
-                MeasureSpec.makeMeasureSpec(capped, MeasureSpec.AT_MOST),
-            )
+            else -> ui.text("仅计算前台使用时间", "Foreground time only")
         }
     }
 
-    private companion object {
-        const val MAX_HEIGHT_RATIO = 0.88f
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        waitHandler.removeCallbacks(waitTick)
+        waitTick.run()
+    }
+
+    override fun onDetachedFromWindow() {
+        waitHandler.removeCallbacks(waitTick)
+        super.onDetachedFromWindow()
+    }
+}
+
+/** Preserve a valid choice exactly, including a shorter debug/custom sub-minute draft. */
+internal object SessionPlanDraftPolicy {
+    fun restore(durationMillis: Long?, maxAllowedMillis: Long?): Long {
+        if (durationMillis != null && SessionPlanDurationPolicy.durationAllowed(durationMillis, maxAllowedMillis)) {
+            return durationMillis
+        }
+        return maxAllowedMillis?.takeIf { it in 1L until 60_000L }
+            ?: (SessionPlanDurationPolicy.defaultSliderMinutes(maxAllowedMillis) * 60_000L)
     }
 }

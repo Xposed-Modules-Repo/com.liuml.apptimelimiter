@@ -62,7 +62,10 @@ internal object MigrationPayloadCodec {
             .put("childLock", PreferenceMapCodec.encode(payload.childLock))
             .put("usageStatistics", PreferenceMapCodec.encode(payload.usageStatistics))
             .toString()
-            .toByteArray(Charsets.UTF_8)
+            .toByteArray(Charsets.UTF_8).also { encoded ->
+                // Validate before replacing the last usable capsule, including all type/size limits.
+                decode(encoded)
+            }
     }
 
     fun decode(bytes: ByteArray): MigrationPayload {

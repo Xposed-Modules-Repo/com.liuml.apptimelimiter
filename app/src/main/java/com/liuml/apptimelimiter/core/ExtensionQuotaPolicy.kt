@@ -1,5 +1,7 @@
 package com.liuml.apptimelimiter.core
 
+import java.time.LocalDate
+
 data class ExtensionQuotaState(
     val dayToken: String = "",
     val dailyUsedCount: Int = 0,
@@ -19,24 +21,20 @@ data class ExtensionQuotaDecision(
 
 object ExtensionQuotaPolicy {
     const val DEFAULT_DAILY_LIMIT = 10
-    const val DEFAULT_SESSION_LIMIT = 3
+    const val DEFAULT_SESSION_LIMIT = 1
     const val DEFAULT_FREE_DAILY_LIMIT = 3
-    const val MAX_DAILY_LIMIT = 50
-    const val MAX_SESSION_LIMIT = 10
+    const val MAX_DAILY_LIMIT = 10
+    const val MAX_SESSION_LIMIT = DEFAULT_SESSION_LIMIT
     const val MAX_FREE_DAILY_LIMIT = 50
 
-    /** Migrates only the former hard-coded default, never an already configured new quota. */
-    fun shouldMigrateLegacyDefaults(
-        legacyDailyLimit: Int,
-        hasSessionLimit: Boolean,
-        hasFreeDailyLimit: Boolean,
-    ): Boolean = legacyDailyLimit == 3 && !hasSessionLimit && !hasFreeDailyLimit
-
     fun normalizeDailyLimit(value: Int): Int =
-        if (value <= 0) DEFAULT_DAILY_LIMIT else value.coerceAtMost(MAX_DAILY_LIMIT)
+        normalizeDailyLimit(value.toLong())
 
-    fun normalizeSessionLimit(value: Int): Int =
-        if (value <= 0) DEFAULT_SESSION_LIMIT else value.coerceAtMost(MAX_SESSION_LIMIT)
+    fun normalizeDailyLimit(value: Long): Int =
+        if (value <= 0) DEFAULT_DAILY_LIMIT else value.coerceAtMost(MAX_DAILY_LIMIT.toLong()).toInt()
+
+    fun normalizeSessionLimit(@Suppress("UNUSED_PARAMETER") value: Int): Int =
+        DEFAULT_SESSION_LIMIT
 
     /** Read-only presentation of the same decision used when consuming a slot. */
     fun preview(state: ExtensionQuotaState, day: String, session: String, dailyLimit: Int, sessionLimit: Int): ExtensionQuotaDecision {
@@ -106,7 +104,18 @@ object ExtensionQuotaPolicy {
         val daily = normalizeDailyLimit(dailyLimit)
         val session = normalizeSessionLimit(sessionLimit)
         val free = normalizeFreeDailyLimit(freeDailyLimit, daily)
-        val forDay = if (state.dayToken == dayToken) state else ExtensionQuotaState(dayToken = dayToken)
+        val today = runCatching { LocalDate.parse(dayToken) }.getOrNull()
+            ?: return decision(false, false, state, daily, session, free)
+        val highestDay = runCatching { LocalDate.parse(state.dayToken) }.getOrNull()
+        // A rollback keeps the highest observed day and its counters. A new calendar
+        // day resets only daily counters; the current usage round can cross midnight.
+        val forDay = when {
+            highestDay == null -> state.copy(dayToken = today.toString())
+            today.isAfter(highestDay) -> state.copy(
+                dayToken = today.toString(), dailyUsedCount = 0, freeUsedCount = 0,
+            )
+            else -> state
+        }
         val current = if (forDay.sessionId == sessionId) forDay else forDay.copy(
             sessionId = sessionId,
             sessionUsedCount = 0,

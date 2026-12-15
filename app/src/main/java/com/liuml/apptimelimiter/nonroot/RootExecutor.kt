@@ -89,6 +89,15 @@ class RootExecutor(context: Context) : RestrictionExecutor {
         // The interface is synchronous: never wait for su or PackageManager on the UI thread.
         if (Looper.myLooper() == Looper.getMainLooper()) return RestrictionExecutionResult.FALLBACK_REQUIRED
         RootExecutionSafetyPolicy.validate { isValidRequest(request, manualReload) }?.let { return it }
+        return executeAuthorized(request)
+    }
+
+    /** The private worker is given requests already checked against the live authority. */
+    internal fun executeAuthorized(request: RestrictionRequest): RestrictionExecutionResult {
+        if (Looper.myLooper() == Looper.getMainLooper() || !PackageNamePolicy.isValid(request.packageName) ||
+            request.packageName == appContext.packageName || request.userId != android.os.Process.myUid() / 100_000) {
+            return RestrictionExecutionResult.REJECTED
+        }
         val target = resolveTarget(request) ?: return RestrictionExecutionResult.FALLBACK_REQUIRED
         val key = "${request.userId}:${request.packageName}:${request.incidentId}"
         return RootExecutionSafetyPolicy.execute(executions, key) {
@@ -104,10 +113,14 @@ class RootExecutor(context: Context) : RestrictionExecutor {
 
     override fun cancel(requestId: String) = Unit
 
+    internal fun canExecute(request: RestrictionRequest): Boolean =
+        runCatching { isValidRequest(request, manualReload = false) }.getOrDefault(false)
+
     private fun isValidRequest(request: RestrictionRequest, manualReload: Boolean): Boolean {
         if (!PackageNamePolicy.isValid(request.packageName) || request.userId < 0) return false
         if ((!manualReload && request.foregroundPackage != request.packageName) || request.incidentId.isBlank()) return false
         val info = appContext.packageManager.getApplicationInfo(request.packageName, 0)
+        if (info.uid / 100_000 != request.userId) return false
         if (request.packageName == appContext.packageName) return false
         if (info.flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) {
             return false

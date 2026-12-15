@@ -16,7 +16,8 @@ class LocalCooldownMultiprocessInstrumentedTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
 
     private inner class Worker(service: String) : AutoCloseable {
-        private val context = instrumentation.targetContext
+        /** The workers are test-APK components, so only the test context can resolve and bind them. */
+        private val context = instrumentation.context
         private val connected = LinkedBlockingQueue<Messenger>()
         private val responses = LinkedBlockingQueue<Bundle>()
         private val thread = HandlerThread("cooldown-test-replies").apply { start() }
@@ -50,6 +51,7 @@ class LocalCooldownMultiprocessInstrumentedTest {
     }
 
     @Test fun twoRealProcessesShareOneClaimAndPersistTheSameDeadline() {
+        showCooldownHost()
         val name = "cooldown_mp_${UUID.randomUUID()}"
         Worker("com.liuml.apptimelimiter.xposed.CooldownTestService").use { local ->
             Worker("com.liuml.apptimelimiter.xposed.CooldownRemoteTestService").use { remote ->
@@ -91,5 +93,20 @@ class LocalCooldownMultiprocessInstrumentedTest {
                 }
             }
         }
+    }
+
+    /**
+     * OEM background-start policy refuses to spin up the worker processes while the test app has no
+     * visible window, so the documented test-only host activity is brought to the front first.
+     */
+    private fun showCooldownHost() {
+        val host = ComponentName(
+            instrumentation.context.packageName,
+            "com.liuml.apptimelimiter.xposed.CooldownTestHostActivity",
+        )
+        instrumentation.context.startActivity(
+            Intent().setComponent(host).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        )
+        Thread.sleep(1_500)
     }
 }

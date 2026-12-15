@@ -25,8 +25,15 @@ object ChildLockTriggerPolicy {
 
 data class PinAttemptState(
     val failedAttempts: Int = 0,
+    /** Legacy wall deadline remains readable by existing manager code and migrations. */
     val lockoutUntilMillis: Long = 0L,
+    val lockoutStartedWallMillis: Long = 0L,
+    val lockoutStartedElapsedMillis: Long = -1L,
+    val lockoutUntilElapsedMillis: Long = -1L,
+    val lockoutBootCount: Int = -1,
 )
+
+data class PinAttemptClock(val elapsedMillis: Long, val wallMillis: Long, val bootCount: Int)
 
 data class PinAttemptDecision(
     val state: PinAttemptState,
@@ -40,9 +47,15 @@ object PinAttemptPolicy {
         state: PinAttemptState,
         pinMatches: Boolean,
         nowMillis: Long,
+    ): PinAttemptDecision = evaluate(state, pinMatches, PinAttemptClock(-1L, nowMillis, -1))
+
+    fun evaluate(
+        state: PinAttemptState,
+        pinMatches: Boolean,
+        clock: PinAttemptClock,
     ): PinAttemptDecision {
-        val normalizedState = normalize(state, nowMillis)
-        val remaining = (normalizedState.lockoutUntilMillis - nowMillis).coerceAtLeast(0L)
+        val normalizedState = normalize(state, clock)
+        val remaining = wallRemaining(normalizedState.lockoutUntilMillis, clock.wallMillis)
         if (remaining > 0L) {
             return PinAttemptDecision(
                 normalizedState,
@@ -58,7 +71,11 @@ object PinAttemptPolicy {
         val delay = lockoutMillis(failures)
         val updated = PinAttemptState(
             failedAttempts = failures,
-            lockoutUntilMillis = if (delay > 0L) safeAdd(nowMillis, delay) else 0L,
+            lockoutUntilMillis = if (delay > 0L) safeAdd(clock.wallMillis.coerceAtLeast(0L), delay) else 0L,
+            lockoutStartedWallMillis = if (delay > 0L) clock.wallMillis.coerceAtLeast(0L) else 0L,
+            lockoutStartedElapsedMillis = if (delay > 0L && clock.hasBootIdentity()) clock.elapsedMillis else -1L,
+            lockoutUntilElapsedMillis = if (delay > 0L && clock.hasBootIdentity()) safeAdd(clock.elapsedMillis, delay) else -1L,
+            lockoutBootCount = if (delay > 0L && clock.hasBootIdentity()) clock.bootCount else -1,
         )
         return PinAttemptDecision(
             state = updated,
@@ -68,17 +85,53 @@ object PinAttemptPolicy {
         )
     }
 
-    fun normalize(state: PinAttemptState, nowMillis: Long): PinAttemptState {
-        val maximumUntil = safeAdd(nowMillis.coerceAtLeast(0L), MAX_LOCKOUT_MILLIS)
-        return if (state.lockoutUntilMillis > maximumUntil) {
-            state.copy(lockoutUntilMillis = maximumUntil)
-        } else {
-            state
+    fun normalize(state: PinAttemptState, nowMillis: Long): PinAttemptState =
+        normalize(state, PinAttemptClock(-1L, nowMillis, -1))
+
+    /** The caller persists a restored anchor before accepting any further PIN attempt. */
+    fun normalize(state: PinAttemptState, clock: PinAttemptClock): PinAttemptState {
+        val failures = state.failedAttempts.coerceIn(0, MAX_FAILURES)
+        val duration = lockoutMillis(failures)
+        if (state.lockoutUntilMillis <= 0L || duration == 0L) return PinAttemptState(failures)
+        val wall = clock.wallMillis.coerceAtLeast(0L)
+        val sameBoot = clock.hasBootIdentity() && state.lockoutBootCount == clock.bootCount &&
+            state.lockoutStartedElapsedMillis >= 0L && clock.elapsedMillis >= state.lockoutStartedElapsedMillis &&
+            state.lockoutUntilElapsedMillis >= state.lockoutStartedElapsedMillis &&
+            state.lockoutUntilElapsedMillis - state.lockoutStartedElapsedMillis <= duration
+        if (sameBoot) {
+            val remaining = (state.lockoutUntilElapsedMillis - clock.elapsedMillis).coerceAtLeast(0L)
+            if (remaining == 0L) return PinAttemptState(failures)
+            return state.copy(
+                failedAttempts = failures,
+                lockoutUntilMillis = safeAdd(wall, remaining),
+                lockoutStartedWallMillis = (wall - (clock.elapsedMillis - state.lockoutStartedElapsedMillis)).coerceAtLeast(0L),
+            )
         }
+        // Legacy data and a different/unknown boot cannot establish elapsed continuity.
+        // Restore no more than the original penalty; a known rollback gets that bounded
+        // penalty once. Persisting the new anchor makes subsequent reads monotonic.
+        val remaining = if (wall < state.lockoutStartedWallMillis) duration else
+            wallRemaining(state.lockoutUntilMillis, wall).coerceAtMost(duration)
+        if (remaining == 0L) return PinAttemptState(failures)
+        return state.copy(
+            failedAttempts = failures,
+            lockoutUntilMillis = safeAdd(wall, remaining),
+            lockoutStartedWallMillis = if (clock.hasBootIdentity()) wall else state.lockoutStartedWallMillis,
+            lockoutStartedElapsedMillis = if (clock.hasBootIdentity()) clock.elapsedMillis else -1L,
+            lockoutUntilElapsedMillis = if (clock.hasBootIdentity()) safeAdd(clock.elapsedMillis, remaining) else -1L,
+            lockoutBootCount = if (clock.hasBootIdentity()) clock.bootCount else -1,
+        )
     }
 
     fun remainingMillis(state: PinAttemptState, nowMillis: Long): Long =
-        (normalize(state, nowMillis).lockoutUntilMillis - nowMillis).coerceAtLeast(0L)
+        remainingMillis(state, PinAttemptClock(-1L, nowMillis, -1))
+
+    fun remainingMillis(state: PinAttemptState, clock: PinAttemptClock): Long =
+        wallRemaining(normalize(state, clock).lockoutUntilMillis, clock.wallMillis)
+
+    private fun wallRemaining(until: Long, now: Long): Long = (until - now.coerceAtLeast(0L)).coerceAtLeast(0L)
+
+    private fun PinAttemptClock.hasBootIdentity(): Boolean = elapsedMillis >= 0L && bootCount >= 0
 
     private fun lockoutMillis(failures: Int): Long = when (failures) {
         in 0..4 -> 0L

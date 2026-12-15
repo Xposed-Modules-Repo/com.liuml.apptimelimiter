@@ -1,8 +1,5 @@
 package com.liuml.apptimelimiter.backup
 
-import java.nio.charset.StandardCharsets
-import java.security.MessageDigest
-
 enum class WebDavConflictChoice { KEEP_LOCAL, USE_REMOTE, CANCEL }
 
 data class WebDavConflictSummary(
@@ -28,7 +25,5 @@ object WebDavConflictPolicy {
     fun isConflict(local: PortableBackupV1, remote: PortableBackupV1): Boolean =
         digest(local) != digest(remote)
 
-    private fun digest(backup: PortableBackupV1): String = MessageDigest.getInstance("SHA-256")
-        .digest(PortableBackupCodec.encode(backup).toByteArray(StandardCharsets.UTF_8))
-        .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    private fun digest(backup: PortableBackupV1): String = PortableBackupDiffPolicy.fingerprint(backup)
 }

@@ -28,6 +28,42 @@ class ControlSessionTokenPolicyTest {
     }
 
     @Test
+    fun sameIncidentCanAdoptNewProcessSession() {
+        assertTrue(
+            ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                current = token(),
+                currentIncident = "quota:42",
+                candidate = token("new-process"),
+                candidateIncident = "quota:42",
+            ),
+        )
+    }
+
+    @Test
+    fun adoptionRejectsDifferentIncidentOrControlIdentity() {
+        assertFalse(
+            ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                token(), "quota:42", token("new-process"), "quota:43",
+            ),
+        )
+        assertFalse(
+            ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                token(), "quota:42", token("new-process").copy(ruleVersion = 99L), "quota:42",
+            ),
+        )
+        assertFalse(
+            ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                token(), "quota:42", token("new-process").copy(packageName = "com.example.other"), "quota:42",
+            ),
+        )
+        assertFalse(
+            ControlSessionTokenPolicy.canAdoptSessionForIncident(
+                token(), "quota:42", token("new-process").copy(foregroundGeneration = 99L), "quota:42",
+            ),
+        )
+    }
+
+    @Test
     fun blankIdentityIsRejected() {
         assertFalse(
             ControlSessionTokenPolicy.isStructurallyValid(token("") ),

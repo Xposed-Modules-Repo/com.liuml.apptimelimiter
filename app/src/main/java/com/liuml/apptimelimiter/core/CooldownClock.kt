@@ -37,6 +37,15 @@ object CooldownClock {
         check(prefs !in failed) { "Cooldown storage failed; restart required" }
     }
 
+    /**
+     * Drops a sticky failure mark so the next attempt can probe storage again. The mark exists
+     * to stop silent retries after a failed commit, but keeping it for the process lifetime
+     * turned one transient failure into a permanent full-length cooldown.
+     */
+    @Synchronized fun clearFailure(prefs: SharedPreferences) {
+        failed.remove(prefs)
+    }
+
     /** commit(false) may already have changed SharedPreferences' in-memory map. */
     @Synchronized fun commit(prefs: SharedPreferences, editor: SharedPreferences.Editor) {
         check(prefs !in failed) { "Cooldown storage failed; restart required" }

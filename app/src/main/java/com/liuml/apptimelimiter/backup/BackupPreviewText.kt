@@ -9,7 +9,15 @@ class BackupPreviewText(private val english: Boolean) {
     fun text(chinese: String, english: String) = if (this.english) english else chinese
     fun error(reason: String): String = if (PortableBackupDiffPolicy.isStalePreview(reason)) {
         text("当前配置已变化，已拒绝导入。请重新预览后确认。", "The current configuration changed. Import was rejected. Refresh the preview and confirm again.")
-    } else reason
+    } else when (reason) {
+        "backup_too_large" -> text("备份超过 2 MiB，未写入配置。请减少配置后重试。", "Backup exceeds 2 MiB. No configuration was written.")
+        "invalid_rule_schedule", "invalid_group_schedule" -> text("每项最多支持 32 个有效时段，已拒绝导入。", "At most 32 valid windows per entry are supported. Import was rejected.")
+        "recovery_required", "backup_recovery_conflict" -> text("上次操作尚未恢复，恢复快照已保留。请先处理恢复问题，勿重复导入。", "Recovery is required. The original snapshot was retained; resolve recovery before importing again.")
+        "backup_configuration_verify_failed" -> text("导入后的配置校验失败，已恢复原配置。", "Imported configuration did not verify. The original configuration was restored.")
+        "webdav_conflict" -> text("云端备份已变化，未覆盖。请先下载并预览差异。", "Remote backup changed and was not overwritten. Download it and review the differences.")
+        "webdav_strong_etag_required" -> text("服务器未提供可安全写入的强 ETag，已拒绝覆盖。", "The server did not provide a strong ETag. Overwriting was refused.")
+        else -> reason
+    }
     fun change(value: BackupChange) = when (value) {
         BackupChange.ADDED -> text("新增", "Added")
         BackupChange.MODIFIED -> text("修改", "Modified")
@@ -25,6 +33,19 @@ class BackupPreviewText(private val english: Boolean) {
         return runCatching {
             val parsed = JSONTokener(raw).nextValue()
             when {
+                field == "dailyReductionPlan" && parsed is String -> {
+                    val p = com.liuml.apptimelimiter.core.DailyReductionPolicy.decode(parsed)
+                    if (p == null) text("无递减计划", "No reduction plan") else {
+                        val v = com.liuml.apptimelimiter.core.DailyReductionPolicy.view(p)
+                        val pauses = p.pauses.joinToString(" / ") { when (it) {
+                            com.liuml.apptimelimiter.core.ReductionPause.MANUAL -> text("手动暂停", "Manual pause")
+                            com.liuml.apptimelimiter.core.ReductionPause.DAILY_DISABLED -> text("每日限制已关闭", "Daily limit disabled")
+                            com.liuml.apptimelimiter.core.ReductionPause.GROUP -> text("由分组管控", "Group control")
+                        } }.ifEmpty { text("无", "None") }
+                        text("${duration(p.startSeconds)} → ${duration(p.targetSeconds)}；每${p.intervalDays}天减少${duration(p.stepSeconds)}\n导入当天基础额度：${duration(v.limitSeconds)}；暂停原因：$pauses",
+                            "${duration(p.startSeconds)} → ${duration(p.targetSeconds)}; reduce ${duration(p.stepSeconds)} every ${p.intervalDays} days\nImport-day base allowance: ${duration(v.limitSeconds)}; pauses: $pauses")
+                    }
+                }
                 parsed is Boolean -> if (parsed) text("开启", "On") else text("关闭", "Off")
                 field.endsWith("Seconds") && parsed is Number -> duration(parsed.toLong())
                 field == "scheduleWindows" -> {
@@ -46,6 +67,8 @@ class BackupPreviewText(private val english: Boolean) {
                     (0 until parsed.length()).joinToString("\n") { "• ${parsed.getString(it)}" }
                 field in setOf("extensionDailyLimit", "extensionSessionLimit", "extensionFreeDailyLimit") ->
                     text("$parsed 次", "$parsed times")
+                field == "pomodoroLongBreakInterval" && parsed is Number -> text("每 $parsed 轮", "Every $parsed rounds")
+                field.startsWith("pomodoro") && parsed is Number -> text("$parsed 分钟", "$parsed min")
                 parsed is String -> enumLabel(field, parsed)
                 parsed is Number -> parsed.toString()
                 else -> text("见高级详情", "See advanced details")
@@ -85,8 +108,18 @@ class BackupPreviewText(private val english: Boolean) {
             "name" to ("分组名称" to "Group name"), "packageNames" to ("分组成员" to "Group members"),
             "enabled" to ("启用规则" to "Rule enabled"),
             "sessionPlanningEnabled" to ("本次使用计划" to "Session planning"),
+            "preOpenWaitEnabled" to ("打开前等待" to "Pre-open wait"),
+            "preOpenWaitSeconds" to ("基础等待秒数" to "Base wait seconds"),
+            "preOpenWaitEscalationEnabled" to ("递增等待" to "Escalating wait"),
+            "preOpenWaitStepSeconds" to ("每次增加等待" to "Wait increment"),
+            "preOpenWaitMaxSeconds" to ("最大等待秒数" to "Maximum wait seconds"),
+            "preOpenSkipAllowed" to ("允许跳过本次计划" to "Allow skipping this plan"),
+            "preOpenSkipAllowed" to ("允许跳过本次计划" to "Allow skipping this plan"),
             "dailyEnabled" to ("每日限额" to "Daily limit enabled"),
             "dailyLimitSeconds" to ("每日可用时长" to "Daily allowance"),
+            "dailyReductionPlan" to ("每日额度递减计划" to "Daily reduction plan"),
+            "effectiveDailyLimitSeconds" to ("导入当天基础额度" to "Import-day base allowance"),
+            "allowOrdinaryExtension" to ("允许普通延时" to "Allow ordinary extensions"),
             "perLaunchEnabled" to ("单次打开限额" to "Per-launch limit enabled"),
             "perLaunchLimitSeconds" to ("单次可用时长" to "Per-launch allowance"),
             "scheduleEnabled" to ("时段限制" to "Schedule enabled"),
@@ -94,6 +127,7 @@ class BackupPreviewText(private val english: Boolean) {
             "cooldownEnabled" to ("退出后冷却" to "Cooldown enabled"),
             "cooldownSeconds" to ("冷却时长" to "Cooldown duration"),
             "exitWarningEnabled" to ("退出提醒" to "Exit warning"),
+            "sessionReplanEnabled" to ("允许重计划" to "Allow replanning"),
             "fullScreenExitWarningEnabled" to ("全屏退出提醒" to "Full-screen exit warning"),
             "exitWarningVibrationEnabled" to ("退出提醒振动" to "Exit warning vibration"),
             "usageMilestoneReminderEnabled" to ("使用时长提醒" to "Usage milestone reminder"),
@@ -104,12 +138,17 @@ class BackupPreviewText(private val english: Boolean) {
             "customTimeQuotes" to ("自定义短句" to "Custom quotes"),
             "automaticUpdateCheckEnabled" to ("自动检查更新" to "Automatic update checks"),
             "extensionEnabled" to ("延时退出" to "Extensions enabled"),
-            "extensionSeconds" to ("每次延长时长" to "Extension duration"),
-            "extensionDailyLimit" to ("每日延时次数" to "Daily extension limit"),
+            "extensionSeconds" to ("单次最长延时" to "Maximum extension"),
+            "extensionDailyLimit" to ("每日最多延时次数" to "Daily extension limit"),
             "extensionSessionLimit" to ("单次会话延时次数" to "Session extension limit"),
             "extensionFreeDailyLimit" to ("每日免费延时次数" to "Daily free extension limit"),
             "diagnosticsEnabled" to ("诊断记录" to "Diagnostics"),
             "usageStatsEnabled" to ("使用统计" to "Usage statistics"),
+            "pomodoroFocusMinutes" to ("番茄钟专注时长" to "Pomodoro focus duration"),
+            "pomodoroShortBreakMinutes" to ("番茄钟短休时长" to "Pomodoro short break"),
+            "pomodoroLongBreakMinutes" to ("番茄钟长休时长" to "Pomodoro long break"),
+            "pomodoroLongBreakInterval" to ("番茄钟长休间隔" to "Pomodoro long-break interval"),
+            "pomodoroExcludedPackages" to ("专注模式组排除应用" to "Pomodoro group exclusions"),
         )
     }
 }

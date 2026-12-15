@@ -1,7 +1,10 @@
 package com.liuml.apptimelimiter.security
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Base64
+import com.liuml.apptimelimiter.core.CooldownClock
+import com.liuml.apptimelimiter.core.PinAttemptClock
 import com.liuml.apptimelimiter.core.PinAttemptDecision
 import com.liuml.apptimelimiter.core.PinAttemptPolicy
 import com.liuml.apptimelimiter.core.PinAttemptState
@@ -15,6 +18,8 @@ data class ChildLockSnapshot(
     val biometricRecoveryEnabled: Boolean,
     val failedAttempts: Int,
     val lockoutUntilMillis: Long,
+    /** UI deadline sampled on this boot; never persist or reuse it across a reboot. */
+    val lockoutUntilElapsedMillis: Long = 0L,
 )
 
 sealed interface PinVerificationResult {
@@ -26,17 +31,25 @@ sealed interface PinVerificationResult {
 }
 
 /** Private credential store. Nothing in this class is mirrored to XSharedPreferences. */
-class ChildLockRepository(context: Context) {
+class ChildLockRepository(context: Context, private val clockSource: (() -> PinAttemptClock)? = null) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val random = SecureRandom()
 
     fun snapshot(): ChildLockSnapshot = synchronized(STORE_LOCK) {
+        // Project the monotonic remainder onto wall time for the existing UI contract.
+        // Snapshot is read-only; verify persists any boot/legacy rebase before hashing.
+        val now = clock()
+        val state = PinAttemptPolicy.normalize(readAttemptState(), now)
+        val remaining = PinAttemptPolicy.remainingMillis(state, now)
         ChildLockSnapshot(
             enabled = isEnabled(),
             biometricRecoveryEnabled = prefs.getBoolean(KEY_BIOMETRIC_RECOVERY, false),
-            failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0),
-            lockoutUntilMillis = prefs.getLong(KEY_LOCKOUT_UNTIL, 0L).coerceAtLeast(0L),
+            failedAttempts = state.failedAttempts,
+            lockoutUntilMillis = state.lockoutUntilMillis,
+            lockoutUntilElapsedMillis = if (remaining > 0L) {
+                now.elapsedMillis + remaining.coerceAtMost(Long.MAX_VALUE - now.elapsedMillis)
+            } else 0L,
         )
     }
 
@@ -59,28 +72,32 @@ class ChildLockRepository(context: Context) {
             .putInt(KEY_ITERATIONS, ITERATIONS)
             .putInt(KEY_FAILED_ATTEMPTS, 0)
             .putLong(KEY_LOCKOUT_UNTIL, 0L)
+            .remove(KEY_LOCKOUT_STARTED_WALL)
+            .remove(KEY_LOCKOUT_STARTED_ELAPSED)
+            .remove(KEY_LOCKOUT_UNTIL_ELAPSED)
+            .remove(KEY_LOCKOUT_BOOT)
             .commit()
     }
 
-    fun verify(
-        pin: String,
-        nowMillis: Long = System.currentTimeMillis(),
-    ): PinVerificationResult = synchronized(STORE_LOCK) {
+    fun verify(pin: String): PinVerificationResult = verify(pin, clock())
+
+    /** Retain the former test/caller wall-clock argument without discarding boot evidence. */
+    fun verify(pin: String, nowMillis: Long): PinVerificationResult = verify(pin, clock().copy(wallMillis = nowMillis))
+
+    private fun verify(pin: String, clock: PinAttemptClock): PinVerificationResult = synchronized(STORE_LOCK) {
         if (!isEnabled()) return@synchronized PinVerificationResult.NotConfigured
         if (!isValidPinFormat(pin)) return@synchronized PinVerificationResult.Rejected(0L)
-        val storedState = PinAttemptState(
-            failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0),
-            lockoutUntilMillis = prefs.getLong(KEY_LOCKOUT_UNTIL, 0L).coerceAtLeast(0L),
-        )
-        val state = PinAttemptPolicy.normalize(storedState, nowMillis)
+        val storedState = readAttemptState()
+        val state = PinAttemptPolicy.normalize(storedState, clock)
         if (state != storedState) {
             if (!persistState(state)) {
                 return@synchronized PinVerificationResult.Error("state_persist_failed")
             }
         }
-        if (PinAttemptPolicy.remainingMillis(state, nowMillis) > 0L) {
+        val remaining = PinAttemptPolicy.remainingMillis(state, clock)
+        if (remaining > 0L) {
             return@synchronized PinVerificationResult.Locked(
-                PinAttemptPolicy.remainingMillis(state, nowMillis),
+                remaining,
             )
         }
         val salt = decode(prefs.getString(KEY_SALT, null))
@@ -96,7 +113,7 @@ class ChildLockRepository(context: Context) {
         val decision = PinAttemptPolicy.evaluate(
             state = state,
             pinMatches = MessageDigest.isEqual(expected, actual),
-            nowMillis = nowMillis,
+            clock = clock,
         )
         if (!persistAttempt(decision)) {
             return@synchronized PinVerificationResult.Error("attempt_persist_failed")
@@ -141,10 +158,27 @@ class ChildLockRepository(context: Context) {
     private fun persistAttempt(decision: PinAttemptDecision): Boolean =
         persistState(decision.state)
 
+    private fun clock(): PinAttemptClock = clockSource?.invoke() ?: PinAttemptClock(
+        SystemClock.elapsedRealtime(), System.currentTimeMillis(), CooldownClock.bootCount(appContext),
+    )
+
+    private fun readAttemptState() = PinAttemptState(
+        failedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0),
+        lockoutUntilMillis = prefs.getLong(KEY_LOCKOUT_UNTIL, 0L).coerceAtLeast(0L),
+        lockoutStartedWallMillis = prefs.getLong(KEY_LOCKOUT_STARTED_WALL, 0L).coerceAtLeast(0L),
+        lockoutStartedElapsedMillis = prefs.getLong(KEY_LOCKOUT_STARTED_ELAPSED, -1L),
+        lockoutUntilElapsedMillis = prefs.getLong(KEY_LOCKOUT_UNTIL_ELAPSED, -1L),
+        lockoutBootCount = prefs.getInt(KEY_LOCKOUT_BOOT, -1),
+    )
+
     private fun persistState(state: PinAttemptState): Boolean =
         prefs.edit()
             .putInt(KEY_FAILED_ATTEMPTS, state.failedAttempts)
             .putLong(KEY_LOCKOUT_UNTIL, state.lockoutUntilMillis)
+            .putLong(KEY_LOCKOUT_STARTED_WALL, state.lockoutStartedWallMillis)
+            .putLong(KEY_LOCKOUT_STARTED_ELAPSED, state.lockoutStartedElapsedMillis)
+            .putLong(KEY_LOCKOUT_UNTIL_ELAPSED, state.lockoutUntilElapsedMillis)
+            .putInt(KEY_LOCKOUT_BOOT, state.lockoutBootCount)
             .commit()
 
     private fun derive(pin: String, salt: ByteArray, iterations: Int): ByteArray {
@@ -172,6 +206,10 @@ class ChildLockRepository(context: Context) {
         private const val KEY_ITERATIONS = "iterations"
         private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
         private const val KEY_LOCKOUT_UNTIL = "lockout_until"
+        private const val KEY_LOCKOUT_STARTED_WALL = "lockout_started_wall"
+        private const val KEY_LOCKOUT_STARTED_ELAPSED = "lockout_started_elapsed"
+        private const val KEY_LOCKOUT_UNTIL_ELAPSED = "lockout_until_elapsed"
+        private const val KEY_LOCKOUT_BOOT = "lockout_boot"
         private const val KEY_BIOMETRIC_RECOVERY = "biometric_recovery"
         private const val SALT_BYTES = 24
         private const val KEY_BITS = 256

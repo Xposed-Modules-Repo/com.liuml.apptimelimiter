@@ -24,6 +24,7 @@ data class XposedFrameworkSnapshot(
     val capturedAtMillis: Long = 0L,
     val stale: Boolean = false,
     val errorMessage: String? = null,
+    val revision: Long = 0L,
 )
 
 enum class ScopeSyncPackageState {
@@ -42,6 +43,14 @@ data class ScopeSyncSnapshot(
     val pendingPackages: Set<String> = emptySet(),
     val failedPackages: Set<String> = emptySet(),
     val lastError: String? = null,
+
+    /**
+     * T-SCOPE：作用域申请的三态（未申请过 / 待批准 / 申请失败）。
+     *
+     * `null` 表示眼下没有等待作用域的目标应用（已同步或无可同步项），界面据此走“已同步”分支。
+     * 由 `ScopeRequestStatePolicy.resolve` 统一推导，不要在界面里自己判。
+     */
+    val requestState: ScopeRequestState? = null,
     val targetGeneration: String = "",
     val updatedAtMillis: Long = 0L,
 ) {

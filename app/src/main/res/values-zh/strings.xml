@@ -1,7 +1,99 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="settings_allow_session_replan">允许重计划</string>
+    <string name="pre_open_decision_unavailable">决策状态已失效，请重新打开应用</string>
+    <string name="pre_open_target_exit_failed">暂时无法退出目标应用，请留在此页面稍后重试</string>
+    <string name="pomodoro_notification_channel">番茄钟阶段提醒</string>
     <string name="app_name">时停</string>
     <string name="module_description">按应用限制前台使用时长，达到限制后退出应用</string>
     <string name="non_root_accessibility_label">时停普通保护</string>
     <string name="non_root_accessibility_description">仅识别当前前台应用包名，并按你设置的时间规则返回桌面或显示限制提示；不会读取页面文字和输入内容。</string>
+
+    <!-- 管控锁恢复：意图仍要求开启，但私有 PIN 记录已丢失。 -->
+    <string name="child_lock_inconsistent_title">管控锁状态异常</string>
+    <string name="child_lock_inconsistent_body">管控锁仍要求开启，但设备上已找不到 PIN 记录（可能由清除数据、还原或迁移异常导致）。为安全起见，管控锁保持开启，规则与设置修改已阻断。</string>
+    <string name="child_lock_inconsistent_banner_body">管控锁设置仍要求开启，但设备上已找不到 PIN 记录（可能由清除数据、还原或迁移异常导致）。为安全起见，管控锁保持开启；重建 PIN 前设置页与规则修改都处于阻断状态。</string>
+    <string name="child_lock_inconsistent_verify_hint">验证锁屏凭据或强生物识别后可设置新的家长 PIN。</string>
+    <string name="child_lock_inconsistent_no_credential">当前设备没有可用的锁屏或强生物识别，无法验证身份；需联系设备管理员。</string>
+    <string name="child_lock_rebuild_action">验证并重建 PIN</string>
+    <string name="child_lock_rebuild_banner_action">验证设备凭据并重建 PIN</string>
+    <string name="child_lock_rebuild_unavailable">当前设备没有可用的锁屏或强生物识别；需联系设备管理员恢复管控锁</string>
+    <string name="child_lock_disable_failed">关闭管控锁失败，设置未改动；请重试。</string>
+    <string name="child_lock_credential_title">验证设备凭据</string>
+    <string name="child_lock_credential_subtitle">通过后可设置新的家长 PIN</string>
+    <string name="action_cancel">取消</string>
+
+    <!-- 决策页用量行：labelKey 由 core/SessionPlanUsagePolicy 提供，数字与单位与语言无关。 -->
+    <string name="usage_line_target">目标应用：%1$s</string>
+    <string name="usage_line_approval">授权方式：%1$s</string>
+    <string name="usage_line_daily">今日已用 %1$s / %2$s，剩余 %3$s</string>
+    <string name="usage_line_gate_success">今日成功进入：%1$s</string>
+    <string name="usage_line_gate_wait">本次等待：%1$s秒</string>
+    <string name="usage_line_group_daily">分组今日已用 %1$s / %2$s，剩余 %3$s</string>
+    <string name="usage_line_per_launch">本次已用 %1$s / %2$s，剩余 %3$s</string>
+    <string name="usage_line_group_per_launch">分组本次已用 %1$s / %2$s，剩余 %3$s</string>
+    <string name="usage_line_daily_launch">今日启动 %1$s / %2$s 次</string>
+    <string name="usage_line_cooldown">冷却剩余 %1$s</string>
+    <string name="usage_line_schedule">当前不在允许时段</string>
+    <string name="usage_line_next_window">下一个可用时段：%1$s</string>
+    <string name="usage_line_unavailable">数据不可用</string>
+    <string name="usage_line_no_allowance">当前没有生效的额度限制</string>
+    <string name="usage_line_quota_remaining">剩余 %1$s</string>
+    <string name="usage_line_unavailable_missing">数据不可用（未能读取）</string>
+    <string name="usage_line_quota_remaining_missing">数据不可用（未能读取）</string>
+    <string name="usage_line_daily_missing">今日用量暂不可用</string>
+    <string name="usage_line_group_daily_missing">分组今日用量暂不可用</string>
+    <string name="usage_line_per_launch_missing">本次用量暂不可用</string>
+    <string name="usage_line_group_per_launch_missing">分组本次用量暂不可用</string>
+    <string name="usage_line_daily_launch_missing">今日启动次数暂不可用</string>
+    <string name="usage_line_next_window_missing">下一个可用时段暂不可用</string>
+    <string name="usage_line_target_missing">目标应用暂不可用</string>
+    <string name="usage_line_approval_missing">授权方式暂不可用</string>
+    <string name="usage_line_schedule_missing">允许时段暂不可用</string>
+    <string name="usage_line_cooldown_missing">冷却暂不可用</string>
+
+
+    <!-- 规则模拟：factory 对读不到的输入填 0，预览必须逐项点明。 -->
+    <string name="simulation_assumption_zero_usage">按 0 用量估算：%1$s</string>
+    <string name="simulation_unknown_daily_usage">每日额度</string>
+    <string name="simulation_unknown_group_daily_usage">分组每日额度</string>
+    <string name="simulation_unknown_session_usage">本次额度</string>
+    <string name="simulation_unknown_group_session_usage">分组本次额度</string>
+    <string name="simulation_unknown_daily_launch_usage">今日启动次数</string>
+    <string name="simulation_unknown_cooldown">冷却</string>
+    <string name="simulation_label_separator">、</string>
+
+    <!-- 规则/分组编辑器中原本只有中文字面量的文案（REV-C3 / A-27）。 -->
+    <string name="group_name_label">分组名称</string>
+    <string name="group_name_required">请填写分组名称</string>
+    <string name="group_name_max_length">最多 %1$d 个字符</string>
+    <string name="group_daily_total_title">每日累计</string>
+    <string name="group_daily_total_description">组内成员共同消耗一个每日额度</string>
+    <string name="group_allow_skip_once">允许本次不计划</string>
+    <string name="group_delete_action">删除分组</string>
+    <string name="rule_current_title">当前规则</string>
+    <string name="action_refresh">刷新</string>
+    <string name="editor_change_not_persisted">%1$s 未完成，当前草稿已保留，请重试。</string>
+    <string name="editor_change_not_synced">%1$s 已写入，但读取或同步未完成。当前草稿已保留，请重试完成读取和同步。</string>
+    <string name="editor_action_disable_rule">规则停用</string>
+    <string name="editor_action_save_rule">规则保存</string>
+    <string name="editor_action_save_group">分组保存</string>
+    <string name="editor_action_delete_group">分组删除</string>
+    <string name="spoken_duration_hours_minutes">%1$d 小时 %2$d 分钟</string>
+    <string name="spoken_duration_hours">%1$d 小时</string>
+    <string name="spoken_duration_minutes">%1$d 分钟</string>
+    <string name="availability_cooldown">冷却中，%1$s 后可用</string>
+    <string name="availability_daily_reset">%1$s 重置</string>
+    <string name="availability_session_reset">%1$s 后可开始新一轮</string>
+    <string name="availability_schedule">%1$s 进入可用时段</string>
+    <string name="webdav_error_strong_etag">服务器没有提供强 ETag，无法安全地做条件上传。请在服务器上开启或修复 ETag 支持。</string>
+    <string name="webdav_error_conflict">云端副本在你上次下载后已经变化。请重新下载并查看差异。</string>
+    <string name="webdav_error_verify_failed">上传后回读校验不一致，本次没有替换任何内容，请重试。</string>
+    <string name="webdav_error_https_required">该地址要求使用 HTTPS。把地址改成 https:// 后重试。</string>
+    <string name="webdav_error_busy">已有同步正在进行，请稍后重试。</string>
+    <string name="webdav_error_generic">WebDAV 操作失败，请检查地址、账号密码和网络后重试。</string>
+    <!-- 家长验证账本（只读统计，见 ParentAuthLedgerPolicy）：未知用 ≥N，不得写成 0。 -->
+    <string name="parent_auth_ledger_title">家长验证记录</string>
+    <string name="parent_auth_ledger_summary">最近 31 天：申请解锁 %1$s 次，批准 %2$s 次</string>
+    <string name="parent_auth_ledger_lower_bound">部分早期日期没有记录，标 ≥ 的数字是下界，不代表 0 次。</string>
 </resources>

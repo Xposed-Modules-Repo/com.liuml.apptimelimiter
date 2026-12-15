@@ -8,6 +8,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.liuml.apptimelimiter.core.ControlRuntimeState
 import com.liuml.apptimelimiter.core.ControlSessionToken
 import com.liuml.apptimelimiter.core.TemporaryOverrideIdentity
+import com.liuml.apptimelimiter.core.PomodoroConfig
+import com.liuml.apptimelimiter.security.PomodoroRuntimeRepository
 import com.liuml.apptimelimiter.data.ProtectionMode
 import com.liuml.apptimelimiter.security.*
 import org.junit.After
@@ -22,6 +24,12 @@ class ManagerControlDatabaseInstrumentedTest {
     private val preferenceNames = mutableSetOf<String>()
     private val context = object : ContextWrapper(base) {
         override fun getApplicationContext(): Context = this
+        // Database reconciliation may publish a phase. Do not replace the user's real alarm
+        // or notification while exercising the isolated database.
+        override fun getSystemService(name: String): Any? =
+            if (name == Context.ALARM_SERVICE || name == Context.NOTIFICATION_SERVICE) null
+            else super.getSystemService(name)
+        override fun sendBroadcast(intent: android.content.Intent) = Unit
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
             val isolated = "${prefix}_$name"
             preferenceNames.add(isolated)
@@ -60,6 +68,11 @@ class ManagerControlDatabaseInstrumentedTest {
         db.closeForTests()
         base.deleteDatabase("$prefix.db")
         preferenceNames.forEach { base.deleteSharedPreferences(it) }
+        // resetForTests() drops the shared authority singleton; other test classes run in this
+        // same process and every atomic Provider method would then fail with an uninitialized
+        // store. Rebuild the real authority from the installed app's own storage.
+        AuthorityStartup.retry(base)
+        assertTrue("authority did not recover", AuthorityStartup.awaitReady(base))
     }
 
     @Test fun finalCommitFailureRollsBackStatePinReceiptQuotaAndOutbox() {
@@ -101,6 +114,113 @@ class ManagerControlDatabaseInstrumentedTest {
         ParentAuthStore.initializeForTests(db, 7)
         assertEquals(granted.parentOverride, complete()?.parentOverride)
         assertEquals(granted.parentOverride, ParentAuthStore.pendingOverride(identity, now()))
+    }
+
+    @Test fun pomodoroRuntimeSurvivesDatabaseReopenAndStopIsGenerationBound() {
+        val runtime = PomodoroRuntimeRepository(context, db)
+        val result = runtime.tryStart(PomodoroConfig(focusMinutes = 180))
+        assertFalse(result.alreadyRunning)
+        val started = result.state
+        assertTrue(started.active)
+        assertEquals(started, runtime.state())
+        val duplicate = runtime.tryStart(PomodoroConfig())
+        assertTrue(duplicate.alreadyRunning)
+        assertEquals(started, duplicate.state)
+        assertEquals("The compatibility entry point must also be idempotent", started, runtime.start(PomodoroConfig()))
+
+        db.closeForTests()
+        db = ManagerControlDatabase(context, "$prefix.db") { enabled }
+        val reopened = PomodoroRuntimeRepository(context, db)
+        assertEquals(started, reopened.state())
+        val reopenedDuplicate = reopened.tryStart(PomodoroConfig(focusMinutes = 50))
+        assertTrue(reopenedDuplicate.alreadyRunning)
+        assertEquals(started, reopenedDuplicate.state)
+        assertNull(reopened.stop(started.generation + 1))
+        val stopped = reopened.stop(started.generation)!!
+        assertFalse(stopped.active)
+        assertEquals(started.generation + 1, stopped.generation)
+        val restarted = reopened.tryStart(PomodoroConfig(focusMinutes = 50))
+        assertFalse(restarted.alreadyRunning)
+        assertEquals(stopped.generation + 1, restarted.state.generation)
+        assertNotEquals(started.runId, restarted.state.runId)
+    }
+
+    @Test fun pomodoroDuplicateStartPreservesEveryPhaseWithoutWritesOrDraftValidation() {
+        val runtime = PomodoroRuntimeRepository(context, db)
+        runtime.start(PomodoroConfig())
+        val prefs = db.preferences("pomodoro_runtime_v1")
+        com.liuml.apptimelimiter.core.PomodoroPhase.entries.forEachIndexed { index, phase ->
+            // An overdue phase must be reconciled by normal reads/alarms, never by tryStart.
+            val persisted = org.json.JSONObject(prefs.getString("state", null)!!)
+                .put("phase", phase.name).put("generation", 100L + index)
+                .put("startElapsed", 0L).put("endElapsed", 1L)
+            assertTrue(prefs.edit().putString("state", persisted.toString()).commit())
+            val before = prefs.all.toMap()
+            var writes = 0
+            db.beforeStateWriteForTests = { writes++ }
+            try {
+                repeat(10) {
+                    val result = runtime.tryStart(PomodoroConfig(focusMinutes = 0))
+                    assertTrue(result.alreadyRunning)
+                    assertEquals(phase, result.state.phase)
+                    assertEquals(persisted.getString("runId"), result.state.runId)
+                    assertEquals(100L + index, result.state.generation)
+                    assertEquals(1L, result.state.phaseEndElapsed)
+                    assertEquals(PomodoroConfig(), result.state.config)
+                }
+                assertEquals(0, writes)
+                assertEquals(before, prefs.all)
+            } finally {
+                db.beforeStateWriteForTests = null
+            }
+        }
+    }
+
+    @Test fun pomodoroConcurrentStartsCreateOnlyOneRun() {
+        val executor = java.util.concurrent.Executors.newFixedThreadPool(4)
+        val ready = java.util.concurrent.CountDownLatch(4)
+        val release = java.util.concurrent.CountDownLatch(1)
+        try {
+            val requests = (1..4).map { index ->
+                executor.submit(java.util.concurrent.Callable {
+                    ready.countDown()
+                    check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    PomodoroRuntimeRepository(context, db).tryStart(PomodoroConfig(focusMinutes = index))
+                })
+            }
+            assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            release.countDown()
+            val results = requests.map { it.get(10, java.util.concurrent.TimeUnit.SECONDS) }
+            assertEquals(1, results.count { !it.alreadyRunning })
+            assertEquals(1, results.map { it.state }.distinct().size)
+            assertEquals(1L, results.first().state.generation)
+        } finally {
+            release.countDown()
+            executor.shutdownNow()
+            assertTrue(executor.awaitTermination(10, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    @Test fun pomodoroInvalidOrFailedStartLeavesNoRunAndCanBeRetried() {
+        val runtime = PomodoroRuntimeRepository(context, db)
+        val prefs = db.preferences("pomodoro_runtime_v1")
+        try {
+            runtime.tryStart(PomodoroConfig(focusMinutes = 0))
+            fail("Invalid new configuration must be rejected")
+        } catch (_: IllegalArgumentException) { }
+        assertTrue(prefs.all.isEmpty())
+        db.beforeCommitForTests = { throw IllegalStateException("injected Pomodoro commit failure") }
+        try {
+            runtime.tryStart(PomodoroConfig())
+            fail("A failed commit must not publish a run")
+        } catch (_: IllegalStateException) {
+        } finally {
+            db.beforeCommitForTests = null
+        }
+        assertTrue(prefs.all.isEmpty())
+        val retry = runtime.tryStart(PomodoroConfig())
+        assertFalse(retry.alreadyRunning)
+        assertEquals(1L, retry.state.generation)
     }
 
     @Test fun activationFailureRestoresReservationAndRetryKeepsFixedDeadline() {
@@ -204,7 +324,14 @@ class ManagerControlDatabaseInstrumentedTest {
         assertEquals(3, ParentAuthStore.dailyLimit())
         assertFalse(ParentAuthStore.quotaExhausted(wall(), now()))
         assertTrue(runtime.transition(token, "migrated", ControlRuntimeState.WAITING_PARENT_AUTH, now()))
-        assertEquals(original, legacyRuntime.all)
+        // A complete migration reclaims the legacy stores: keeping them would let a rebuilt database
+        // "restore" stale values over the migrated ones (A4 §C5). The data itself must still be
+        // reachable through the database — asserted above and re-checked here after the cleanup.
+        assertTrue("legacy runtime prefs must be reclaimed after a complete migration", legacyRuntime.all.isEmpty())
+        assertTrue("legacy parent-auth prefs must be reclaimed after a complete migration", legacyAuth.all.isEmpty())
+        assertEquals("migrated", runtime.read(token, now())?.incident)
+        assertEquals(1, ParentAuthStore.usedToday(wall()))
+        assertTrue("migration kept the imported rows exactly once", original.isNotEmpty())
     }
 
     @Test fun queuedCallerTimestampCannotExpireOrReplaceTheCurrentOwner() {

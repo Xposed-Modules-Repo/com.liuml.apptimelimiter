@@ -13,10 +13,13 @@ android {
         applicationId = "com.liuml.apptimelimiter"
         minSdk = 27
         targetSdk = 35
-        versionCode = 64
-        versionName = "0.11.25"
+        versionCode = 65
+        versionName = "0.11.26"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        val localBuildId = providers.gradleProperty("timeStopBuildId").orElse("workspace-unidentified").get()
+        require(localBuildId.matches(Regex("[A-Za-z0-9._-]{1,100}"))) { "Invalid timeStopBuildId" }
+        buildConfigField("String", "LOCAL_BUILD_ID", "\"$localBuildId\"")
     }
 
     flavorDimensions += "distribution"
@@ -30,8 +33,8 @@ android {
         }
         create("modern") {
             dimension = "distribution"
-            versionCode = 64
-            versionName = "0.11.25"
+            versionCode = 65
+            versionName = "0.11.26"
             buildConfigField("boolean", "MODERN_XPOSED_ENABLED", "true")
             buildConfigField("boolean", "LEGACY_MIGRATION_EXPORT_ENABLED", "false")
         }
@@ -115,6 +118,6 @@ tasks.register<Copy>("stageTransitionDebugApks") {
         rename { "app-time-limiter-v0.11.13-migration.apk" }
     }
     from(layout.buildDirectory.file("outputs/apk/modern/debug/app-modern-debug.apk")) {
-        rename { "app-time-limiter-v0.11.14-modern.apk" }
+        rename { "app-time-limiter-v0.11.25-modern.apk" }
     }
 }

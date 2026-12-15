@@ -6,6 +6,15 @@ import org.junit.Test
 
 class RestrictionPagePresentationPolicyTest {
     @Test
+    fun `active cooldown is visible even when another restriction remains`() {
+        val copy = RestrictionPagePresentationPolicy.copy(
+            RuleDecisionSnapshot(cooldownRemainingMillis = 298_250L, appDailyRemainingMillis = 0L),
+            null, "暂停", "", false,
+        )
+        assertTrue(copy.message.contains("04:59"))
+    }
+
+    @Test
     fun `temporary access is hidden when neither PIN nor extension is available`() {
         assertFalse(RestrictionPagePresentationPolicy.showTemporaryAccess(false, false))
         assertTrue(RestrictionPagePresentationPolicy.showTemporaryAccess(true, false))

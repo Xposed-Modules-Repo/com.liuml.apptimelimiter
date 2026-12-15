@@ -12,16 +12,24 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.view.accessibility.AccessibilityEvent
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.liuml.apptimelimiter.AuthorityStartup
 import com.liuml.apptimelimiter.data.NonRootCompatibilityMode
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import java.lang.ref.WeakReference
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 
 class TimeStopAccessibilityService : AccessibilityService() {
     private var coordinator: ForegroundControlCoordinator? = null
     private var receiverRegistered = false
     private var packageReceiverRegistered = false
     private var compatibilityMode = NonRootCompatibilityMode.STANDARD
+    private val startup = AccessibilityCoordinatorStartup(
+        CoroutineScope(Dispatchers.Main), AuthorityStartup.readiness, ::connectCoordinator,
+    )
 
     private val environmentReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -34,6 +42,8 @@ class TimeStopAccessibilityService : AccessibilityService() {
                 Intent.ACTION_TIMEZONE_CHANGED,
                 Intent.ACTION_DATE_CHANGED,
                 -> coordinator?.onTimeEnvironmentChanged()
+                com.liuml.apptimelimiter.ipc.PomodoroAlarmReceiver.ACTION_STATE_CHANGED ->
+                    coordinator?.onPomodoroStateChanged()
             }
         }
     }
@@ -46,6 +56,12 @@ class TimeStopAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        AuthorityStartup.ensureStarted(applicationContext)
+        if (!AuthorityStartup.isReady) Log.i("TimeStop", "ACCESSIBILITY_AUTHORITY_PENDING")
+        startup.start()
+    }
+
+    private fun connectCoordinator() {
         coordinator?.destroy()
         coordinator = ForegroundControlCoordinator(this)
         activeService = WeakReference(this)
@@ -54,6 +70,7 @@ class TimeStopAccessibilityService : AccessibilityService() {
         registerPackageReceiver()
         coordinator?.recoverForegroundFromUsageStats()
         NonRootProtectionStatusRepository.get(this).notifyServiceConnectionChanged(true)
+        Log.i("TimeStop", "ACCESSIBILITY_COORDINATOR_READY")
         if (RuleRepository(this).getGlobalSettings().diagnosticsEnabled) {
             DiagnosticsRepository(this).append(
                 level = "INFO",
@@ -65,6 +82,7 @@ class TimeStopAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (coordinator == null) return
         val eventType = event?.eventType ?: return
         val source = ForegroundSignalPolicy.sourceForEvent(
             eventType = eventType,
@@ -93,12 +111,13 @@ class TimeStopAccessibilityService : AccessibilityService() {
         coordinator?.onServiceInterrupted()
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        disconnectCoordinator()
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
-        coordinator?.destroy()
-        coordinator = null
-        if (activeService?.get() === this) {
-            activeService = null
-        }
+        disconnectCoordinator()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(environmentReceiver) }
             receiverRegistered = false
@@ -107,8 +126,19 @@ class TimeStopAccessibilityService : AccessibilityService() {
             runCatching { unregisterReceiver(packageReceiver) }
             packageReceiverRegistered = false
         }
-        NonRootProtectionStatusRepository.get(this).notifyServiceConnectionChanged(false)
         super.onDestroy()
+    }
+
+    private fun disconnectCoordinator() {
+        startup.stop()
+        val published = activeService?.get() === this
+        if (published) activeService = null
+        coordinator?.destroy()
+        coordinator = null
+        if (published) {
+            NonRootProtectionStatusRepository.get(this).notifyServiceConnectionChanged(false)
+            Log.i("TimeStop", "ACCESSIBILITY_COORDINATOR_DISCONNECTED")
+        }
     }
 
     private fun registerEnvironmentReceiver() {
@@ -120,13 +150,9 @@ class TimeStopAccessibilityService : AccessibilityService() {
             addAction(Intent.ACTION_TIME_CHANGED)
             addAction(Intent.ACTION_TIMEZONE_CHANGED)
             addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(com.liuml.apptimelimiter.ipc.PomodoroAlarmReceiver.ACTION_STATE_CHANGED)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(environmentReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(environmentReceiver, filter)
-        }
+        ContextCompat.registerReceiver(this, environmentReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
         coordinator?.onScreenInteractiveChanged(isInteractive())
     }

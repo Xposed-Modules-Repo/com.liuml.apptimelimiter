@@ -1,5 +1,6 @@
 package com.liuml.apptimelimiter.security
 
+import com.liuml.apptimelimiter.localization.UiLanguage
 import android.content.Context
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
@@ -118,7 +119,7 @@ class BiometricRecoveryManager(context: Context) {
             .setSubtitle(subtitle)
             .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
             .setNegativeButtonText(
-                if (activity.resources.configuration.locales[0]?.language == "en") {
+                if (UiLanguage.isEnglish(activity)) {
                     "Cancel"
                 } else {
                     "取消"

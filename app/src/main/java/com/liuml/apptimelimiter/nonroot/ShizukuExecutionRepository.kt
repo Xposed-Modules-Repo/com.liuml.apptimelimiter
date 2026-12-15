@@ -46,7 +46,7 @@ class ShizukuExecutionRepository private constructor(
             .processNameSuffix("time_stop")
             .daemon(false)
             .tag(USER_SERVICE_TAG)
-            .version(BuildConfig.VERSION_CODE * 100 + 2)
+            .version(BuildConfig.VERSION_CODE * 100 + 3)
     }
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "time-stop-shizuku").apply { isDaemon = true }
@@ -199,7 +199,7 @@ class ShizukuExecutionRepository private constructor(
             else -> Unit
         }
         if (remote != null) {
-            execute(packageName, callback)
+            execute(packageName, callback = callback)
             return
         }
         val request = PendingRepair(packageName, callback)
@@ -220,6 +220,7 @@ class ShizukuExecutionRepository private constructor(
 
     fun forceStop(
         packageName: String,
+        stillCurrent: () -> Boolean,
         callback: (ShizukuExecutionResult) -> Unit,
     ) {
         val validation = validateTarget(packageName)
@@ -233,7 +234,7 @@ class ShizukuExecutionRepository private constructor(
             -> callback(ShizukuExecutionResult.UNAVAILABLE)
             ShizukuExecutionState.PERMISSION_REQUIRED ->
                 callback(ShizukuExecutionResult.PERMISSION_REQUIRED)
-            ShizukuExecutionState.READY -> execute(packageName, callback)
+            ShizukuExecutionState.READY -> execute(packageName, stillCurrent, callback)
             // Enforcement must never wait indefinitely for a UserService connection. Report a
             // bounded failure so the coordinator can immediately show the ordinary restriction
             // page; a later connection remains available for the next enforcement event.
@@ -296,6 +297,7 @@ class ShizukuExecutionRepository private constructor(
 
     private fun execute(
         packageName: String,
+        stillCurrent: () -> Boolean = { true },
         callback: (ShizukuExecutionResult) -> Unit,
     ) {
         val service = remote
@@ -304,11 +306,15 @@ class ShizukuExecutionRepository private constructor(
             callback(ShizukuExecutionResult.FAILED)
             return
         }
+        val deadline = android.os.SystemClock.elapsedRealtime() + 2_500L
         executor.execute {
             val result = runCatching {
-                service.forceStopPackage(
+                if (android.os.SystemClock.elapsedRealtime() > deadline || !stillCurrent() ||
+                    validateTarget(packageName) != null) return@runCatching ShizukuExecutionUserService.RESULT_REJECTED
+                service.forceStopPackageBefore(
                     packageName,
                     Process.myUid() / PER_USER_RANGE,
+                    deadline,
                 )
             }.getOrDefault(ShizukuExecutionUserService.RESULT_FAILED)
             callback(

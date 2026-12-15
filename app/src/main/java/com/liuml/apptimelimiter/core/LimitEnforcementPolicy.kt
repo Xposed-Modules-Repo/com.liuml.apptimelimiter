@@ -6,25 +6,46 @@ enum class LimitBlockReason {
     SCHEDULE,
     COOLDOWN,
     QUOTA,
+    DAILY_LAUNCH_LIMIT,
 }
 
+@Deprecated(
+    "判定顺序已收敛到 GateOutcomePolicy（S01–S17）的 GateRequest；本类型只保留给旧调用点与展示。",
+)
 data class LimitGateSnapshot(
     val scheduleBlocked: Boolean,
     val cooldownRemainingMillis: Long,
     val quotaReached: Boolean,
+    val dailyLaunchLimitReached: Boolean = false,
 )
 
+@Deprecated(
+    "判定结论已收敛到 GateOutcomePolicy（S01–S17）的 GateDecision；本类型只保留给旧调用点与展示。",
+)
 data class LimitGateDecision(
     val blockingReason: LimitBlockReason?,
     val sessionPlanAllowed: Boolean,
     val startsCooldownWhenNewlyBlocked: Boolean,
 )
 
+/**
+ * 旧的 gate 计算器。
+ *
+ * **判定顺序的唯一真源已经搬到 [GateOutcomePolicy]**（S01–S17，见
+ * `docs/audit-20261119/A1-管控优先级-方案.md` §6.2）：它多了"这件事根本没轮到判定"的阶段、
+ * 把启动次数并进同一张表，并且把"要不要起冷却"从 `reason == QUOTA` 升级成
+ * [ForceExitReasonPolicy] 的三个条件。
+ *
+ * 本对象在批 1 接线（B1）之后**只作展示与兼容**：`LimitGateSnapshot`/`LimitGateDecision`
+ * 仍被 Hook 与旧测试构造，语义保持不变；新代码一律走 [GateOutcomePolicy.decide] 与
+ * [GateOutcomePolicy.cooldownClaim]，不要再往这里加分支。
+ */
 object LimitEnforcementPolicy {
     fun parseMode(raw: String?): LimitEnforcementMode =
         raw?.let { runCatching { LimitEnforcementMode.valueOf(it) }.getOrNull() }
             ?: LimitEnforcementMode.FORCE_EXIT
 
+    @Deprecated("判定顺序已收敛到 GateOutcomePolicy（S01–S17）；这里只保留给旧调用点。")
     fun firstBlockingReason(
         scheduleBlocked: Boolean,
         cooldownActive: Boolean,
@@ -37,11 +58,13 @@ object LimitEnforcementPolicy {
         ),
     ).blockingReason
 
+    @Deprecated("判定顺序已收敛到 GateOutcomePolicy（S01–S17）；本函数只保留给旧调用点。")
     fun evaluate(snapshot: LimitGateSnapshot): LimitGateDecision {
         val reason = when {
             snapshot.scheduleBlocked -> LimitBlockReason.SCHEDULE
             snapshot.cooldownRemainingMillis > 0L -> LimitBlockReason.COOLDOWN
             snapshot.quotaReached -> LimitBlockReason.QUOTA
+            snapshot.dailyLaunchLimitReached -> LimitBlockReason.DAILY_LAUNCH_LIMIT
             else -> null
         }
         return LimitGateDecision(
@@ -51,6 +74,9 @@ object LimitEnforcementPolicy {
         )
     }
 
+    @Deprecated(
+        "冷却认领已收敛到 GateOutcomePolicy.cooldownClaim / ForceExitReasonPolicy（额度 + 无窗口 + 无可买延时）。",
+    )
     fun shouldStartCooldown(
         decision: LimitGateDecision,
         newlyBlocked: Boolean,
@@ -62,8 +88,10 @@ object LimitEnforcementPolicy {
             configuredDurationMillis > 0L &&
             existingRemainingMillis <= 0L
 
-    fun shouldInstallMediaHooks(mode: LimitEnforcementMode): Boolean =
-        mode == LimitEnforcementMode.EXTERNAL_BREAK_PAGE
+    fun shouldInstallMediaHooks(
+        mode: LimitEnforcementMode,
+        preOpenGateEnabled: Boolean = false,
+    ): Boolean = mode == LimitEnforcementMode.EXTERNAL_BREAK_PAGE || preOpenGateEnabled
 }
 
 object ActivityCallbackPolicy {

@@ -28,4 +28,21 @@ object ControlSessionTokenPolicy {
     ): Boolean = isStructurallyValid(token) &&
         isStructurallyValid(current) &&
         token == current
+
+    fun canAdoptSessionForIncident(
+        current: ControlSessionToken,
+        currentIncident: String,
+        candidate: ControlSessionToken,
+        candidateIncident: String,
+    ): Boolean = isStructurallyValid(current) &&
+        isStructurallyValid(candidate) &&
+        currentIncident.isNotBlank() &&
+        currentIncident == candidateIncident &&
+        current.packageName == candidate.packageName &&
+        current.groupId == candidate.groupId &&
+        current.ruleVersion == candidate.ruleVersion &&
+        current.groupVersion == candidate.groupVersion &&
+        current.protectionMode == candidate.protectionMode &&
+        current.modeGeneration == candidate.modeGeneration &&
+        current.foregroundGeneration == candidate.foregroundGeneration
 }

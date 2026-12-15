@@ -11,6 +11,13 @@ data class ScreenInteractiveTransition(
     val interactive: Boolean,
 ) : UsageTimelineEvent
 
+/** Changes only accounting; it must never synthesize an Activity pause/resume or a launch. */
+private data class ControlVisibilityTransition(
+    val packageName: String,
+    override val timestampMillis: Long,
+    val visible: Boolean,
+) : UsageTimelineEvent
+
 sealed interface UsageTimelineEvent {
     val timestampMillis: Long
 }
@@ -33,11 +40,13 @@ object UsageEventDurationCalculator {
         startMillis: Long,
         endMillis: Long,
         transitions: List<UsageTimelineEvent>,
+        exclusions: Map<String, List<ControlUsageInterval>> = emptyMap(),
     ): Map<String, Long> = calculateSummaries(
         packageNames = packageNames,
         startMillis = startMillis,
         endMillis = endMillis,
         transitions = transitions,
+        exclusions = exclusions,
     ).mapValues { it.value.durationMillis }
 
     fun calculateSummaries(
@@ -45,11 +54,13 @@ object UsageEventDurationCalculator {
         startMillis: Long,
         endMillis: Long,
         transitions: List<UsageTimelineEvent>,
+        exclusions: Map<String, List<ControlUsageInterval>> = emptyMap(),
     ): Map<String, CalculatedUsageSummary> = calculateSnapshot(
         packageNames = packageNames,
         startMillis = startMillis,
         endMillis = endMillis,
         transitions = transitions,
+        exclusions = exclusions,
     ).summaries
 
     fun calculateSnapshot(
@@ -57,6 +68,7 @@ object UsageEventDurationCalculator {
         startMillis: Long,
         endMillis: Long,
         transitions: List<UsageTimelineEvent>,
+        exclusions: Map<String, List<ControlUsageInterval>> = emptyMap(),
     ): CalculatedUsageSnapshot {
         val tracked = packageNames.toSet()
         if (tracked.isEmpty() || endMillis <= startMillis) {
@@ -67,6 +79,10 @@ object UsageEventDurationCalculator {
             )
         }
         val foreground = tracked.associateWith { false }.toMutableMap()
+        val controlDepth = mutableMapOf<String, Int>()
+        // Track intervals admitted by the OS event stream separately from control suppression.
+        // A hide must not revive an Activity whose resume happened while the screen was off.
+        val countingEligible = mutableSetOf<String>()
         val startedAt = mutableMapOf<String, Long>()
         val durations = tracked.associateWith { 0L }.toMutableMap()
         val launchCounts = tracked.associateWith { 0 }.toMutableMap()
@@ -77,6 +93,7 @@ object UsageEventDurationCalculator {
         var boundaryInitialized = false
 
         fun startCounting(packageName: String, timestampMillis: Long) {
+            if (controlDepth.getOrDefault(packageName, 0) > 0) return
             if (startedAt.isEmpty()) totalStartedAt = timestampMillis
             startedAt[packageName] = timestampMillis
         }
@@ -91,6 +108,7 @@ object UsageEventDurationCalculator {
             if (boundaryInitialized) return
             if (interactive) {
                 foreground.filterValues { it }.keys.forEach { packageName ->
+                    countingEligible.add(packageName)
                     startCounting(packageName, startMillis)
                     // A session carried across midnight still contributes one use session today.
                     launchCounts[packageName] = 1
@@ -109,6 +127,20 @@ object UsageEventDurationCalculator {
 
         fun applyTransition(transition: UsageTimelineEvent, beforeBoundary: Boolean) {
             when (transition) {
+                is ControlVisibilityTransition -> {
+                    val packageName = transition.packageName
+                    val depth = controlDepth.getOrDefault(packageName, 0)
+                    val nextDepth = (depth + if (transition.visible) 1 else -1).coerceAtLeast(0)
+                    controlDepth[packageName] = nextDepth
+                    if (!beforeBoundary) {
+                        if (depth == 0 && nextDepth > 0) {
+                            stopCounting(packageName, transition.timestampMillis)
+                        } else if (depth > 0 && nextDepth == 0 && interactive && packageName in countingEligible) {
+                            startCounting(packageName, transition.timestampMillis)
+                        }
+                    }
+                }
+
                 is UsageTransition -> {
                     val packageName = transition.packageName
                     if (packageName !in tracked) return
@@ -116,6 +148,7 @@ object UsageEventDurationCalculator {
                         if (foreground[packageName] != true) {
                             foreground[packageName] = true
                             if (!beforeBoundary && interactive) {
+                                countingEligible.add(packageName)
                                 val started = transition.timestampMillis.coerceAtLeast(startMillis)
                                 startCounting(packageName, started)
                                 launchCounts[packageName] = launchCounts.getValue(packageName) + 1
@@ -123,6 +156,7 @@ object UsageEventDurationCalculator {
                             }
                         }
                     } else if (foreground[packageName] == true) {
+                        countingEligible.remove(packageName)
                         if (!beforeBoundary) stopCounting(packageName, transition.timestampMillis)
                         foreground[packageName] = false
                     }
@@ -142,6 +176,7 @@ object UsageEventDurationCalculator {
                         }
                     }
                     if (!transition.interactive) {
+                        countingEligible.clear()
                         foreground.keys.forEach { foreground[it] = false }
                         startedAt.clear()
                         totalStartedAt = null
@@ -151,7 +186,19 @@ object UsageEventDurationCalculator {
             }
         }
 
-        transitions.asSequence()
+        val controlTransitions = exclusions.asSequence()
+            .filter { (packageName, _) -> packageName in tracked }
+            .flatMap { (packageName, intervals) ->
+                intervals.asSequence().flatMap { interval ->
+                    val start = maxOf(startMillis, interval.startWall)
+                    val end = minOf(endMillis, interval.endWall)
+                    if (end <= start) emptySequence() else sequenceOf(
+                        ControlVisibilityTransition(packageName, start, true),
+                        ControlVisibilityTransition(packageName, end, false),
+                    )
+                }
+            }
+        (transitions.asSequence() + controlTransitions)
             .sortedBy(UsageTimelineEvent::timestampMillis)
             .forEach { transition ->
                 if (transition.timestampMillis < startMillis) {

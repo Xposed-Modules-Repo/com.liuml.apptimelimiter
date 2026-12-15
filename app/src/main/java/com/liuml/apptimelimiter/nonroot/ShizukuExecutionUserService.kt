@@ -13,9 +13,14 @@ class ShizukuExecutionUserService() : IShizukuExecutionService.Stub() {
     // Shizuku starts UserService with app_process, where non-SDK API restrictions are disabled.
     // Keep this suppression local; ordinary app-process code must not call this API.
     @SuppressLint("SoonBlockedPrivateApi")
-    override fun forceStopPackage(packageName: String?, userId: Int): Int {
+    override fun forceStopPackage(packageName: String?, userId: Int): Int =
+        forceStopPackageBefore(packageName, userId, android.os.SystemClock.elapsedRealtime() + 2_500L)
+
+    @SuppressLint("SoonBlockedPrivateApi")
+    override fun forceStopPackageBefore(packageName: String?, userId: Int, deadlineElapsed: Long): Int {
         val target = packageName.orEmpty()
-        if (!PACKAGE_NAME.matches(target) || userId < 0) return RESULT_REJECTED
+        if (!managerCaller() || !PACKAGE_NAME.matches(target) || userId < 0 ||
+            !PrivilegedTaskAccess.allowed(target, userId)) return RESULT_REJECTED
         return runCatching {
             val binder = SystemServiceHelper.getSystemService(Context.ACTIVITY_SERVICE)
                 ?: return RESULT_UNSUPPORTED
@@ -30,6 +35,7 @@ class ShizukuExecutionUserService() : IShizukuExecutionService.Stub() {
                         arrayOf(String::class.java, Int::class.javaPrimitiveType),
                     )
             } ?: return RESULT_UNSUPPORTED
+            if (android.os.SystemClock.elapsedRealtime() > deadlineElapsed) return RESULT_REJECTED
             method.invoke(service, target, userId)
             RESULT_OK
         }.getOrDefault(RESULT_FAILED)
