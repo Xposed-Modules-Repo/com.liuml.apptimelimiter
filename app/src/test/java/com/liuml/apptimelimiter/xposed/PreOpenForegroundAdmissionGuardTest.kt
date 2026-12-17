@@ -26,13 +26,16 @@ class PreOpenForegroundAdmissionGuardTest {
     }
 
     @Test
-    fun completedRoundIsRestoredBeforeHardLimitsAndFallsThroughToRealTiming() {
+    fun expiredPersonalRoundSettlesBeforeAnyAdmissionCanBeReused() {
         val resume = source.substringAfter("private fun processResumedActivity(")
             .substringBefore("fun onActivityPaused(")
+        val settle = resume.indexOf("completeRestCycleIfNeeded(activity, rule")
+        val gateReturn = resume.indexOf("completePreOpenGateOnResume(activity, rule")
         val restore = resume.indexOf("restoreOpeningAdmission(activity, rule")
         val limits = resume.indexOf("enforceBlockingConditions(", restore.coerceAtLeast(0))
         val timing = resume.indexOf("scheduleDeadline(activity, rule)", limits.coerceAtLeast(0))
-        assertTrue("A valid receipt restores admission before limit evaluation and the timer",
+        assertTrue("Settlement precedes either route for reusing the old opening", settle >= 0 && gateReturn > settle && restore > gateReturn)
+        assertTrue("A valid same-round receipt restores admission before limit evaluation and the timer",
             restore >= 0 && limits > restore && timing > limits)
     }
 

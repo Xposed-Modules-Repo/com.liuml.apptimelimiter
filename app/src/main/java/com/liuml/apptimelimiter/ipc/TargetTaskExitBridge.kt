@@ -149,16 +149,26 @@ class TargetTaskExitBridge(
 
         fun activityMode(activity: Activity): TargetWindowMode {
             val multi = activity.isInMultiWindowMode || activity.isInPictureInPictureMode
-            val mode = runCatching {
+            val mode = windowingMode(activity)
+            // Keep the existing exit policy independent of the Activity presentation policy.
+            val windowedConfiguration = mode == 0 && com.liuml.apptimelimiter.core.WindowRestrictionPolicy
+                .configurationIsWindowed(activity.resources.configuration.toString())
+            val explicitFullscreen = mode == 0 && Regex("\\bmWindowingMode=fullscreen\\b")
+                .containsMatchIn(activity.resources.configuration.toString())
+            return TargetTaskExitPolicy.mode(if (explicitFullscreen) 1 else mode, multi || windowedConfiguration)
+        }
+
+        internal fun controlWindow(activity: Activity) =
+            com.liuml.apptimelimiter.core.TaskControlWindowPolicy.classify(
+                windowingMode(activity), activity.isInMultiWindowMode, activity.isInPictureInPictureMode,
+                activity.resources.configuration.toString(),
+            )
+
+        private fun windowingMode(activity: Activity): Int =
+            runCatching {
                 val field = android.content.res.Configuration::class.java.getField("windowConfiguration")
                 val window = field.get(activity.resources.configuration)
                 window.javaClass.getMethod("getWindowingMode").invoke(window) as Int
             }.getOrDefault(0)
-            // Some OEMs expose floating mode in Configuration but restrict the hidden getter.
-            // This fallback only selects an in-window panel; it never authorizes global Home.
-            val windowedConfiguration = mode == 0 && com.liuml.apptimelimiter.core.WindowRestrictionPolicy
-                .configurationIsWindowed(activity.resources.configuration.toString())
-            return TargetTaskExitPolicy.mode(mode, multi || windowedConfiguration)
-        }
     }
 }

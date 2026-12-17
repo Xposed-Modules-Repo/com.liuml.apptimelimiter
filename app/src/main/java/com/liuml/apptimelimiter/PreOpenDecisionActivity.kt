@@ -43,6 +43,8 @@ class PreOpenDecisionActivity : Activity() {
     private var english = false
     private var exitAttempt: ExitAttempt? = null
     private var resumed = false
+    private var decisionVisibilityLogged = false
+    private var missingUsageRows = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -122,8 +124,10 @@ class PreOpenDecisionActivity : Activity() {
                     TargetUiPalette.resolve(this, settings.themeMode, settings.themeColor), english, ::complete, ::exitTarget)
                 view.restoreDraft(draft)
                 panel = view
+                missingUsageRows = com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot.fromBundle(ticket).usageTexts.count { it.missing }
                 setContentView(view)
                 PlanPopup.configure(window, view.colors)
+                view.post { reportDecisionVisible() }
             }
         }
     }
@@ -211,6 +215,19 @@ class PreOpenDecisionActivity : Activity() {
         super.onResume()
         resumed = true
         if (exitAttempt != null) { busy = true; observeExit() }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) reportDecisionVisible()
+    }
+
+    private fun reportDecisionVisible() {
+        val cycle = intent.getLongExtra(EXTRA_DIAGNOSTIC_CYCLE, -1L)
+        if (cycle < 0L || decisionVisibilityLogged || !resumed || !hasWindowFocus() || panel?.isShown != true) return
+        decisionVisibilityLogged = true
+        android.util.Log.i("AppTimeLimiter", "PRE_OPEN_GATE_SHOWN package=$target cycle=$cycle " +
+            "presentation=fullscreen_activity;usageRowsMissing=$missingUsageRows")
     }
 
     override fun onPause() {
@@ -321,6 +338,7 @@ class PreOpenDecisionActivity : Activity() {
     companion object {
         const val EXTRA_TOKEN = "pre_open_gate_token"
         const val EXTRA_BRIDGE = "pre_open_gate_exit_bridge"
+        const val EXTRA_DIAGNOSTIC_CYCLE = "pre_open_gate_diagnostic_cycle"
         fun createIntent(context: Context, token: String, bridge: Bundle? = null): Intent =
             Intent().setClassName("com.liuml.apptimelimiter", PreOpenDecisionActivity::class.java.name).apply {
                 putExtra(EXTRA_TOKEN, token)

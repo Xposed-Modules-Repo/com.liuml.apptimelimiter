@@ -16,6 +16,24 @@ import org.junit.Test
  */
 class ControlActivityEntryPolicyTest {
 
+    @Test
+    fun taskPageAdmitsTheConfiguredResultCallerForItsOwnPackage() {
+        assertTrue(ControlActivityEntryPolicy.allowsTaskResultCaller(
+            "com.example.child", "com.example.child", "com.example.manager", setOf("com.example.child"),
+        ))
+    }
+
+    @Test
+    fun taskPageRejectsMissingMismatchedUnconfiguredAndManagerResultCallers() {
+        val target = "com.example.child"
+        val manager = "com.example.manager"
+        val configured = setOf(target, manager, "com.example.other")
+        assertFalse(ControlActivityEntryPolicy.allowsTaskResultCaller(null, target, manager, configured))
+        assertFalse(ControlActivityEntryPolicy.allowsTaskResultCaller("com.example.other", target, manager, configured))
+        assertFalse(ControlActivityEntryPolicy.allowsTaskResultCaller(target, target, manager, emptySet()))
+        assertFalse(ControlActivityEntryPolicy.allowsTaskResultCaller(manager, manager, manager, configured))
+    }
+
     private val selfUid = 10_000
     private val managedUid = 10_123
     private val strangerUid = 10_999

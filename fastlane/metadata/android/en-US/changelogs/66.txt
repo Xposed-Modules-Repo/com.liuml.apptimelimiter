@@ -1,0 +1,4 @@
+LSPosed full-screen limit pages, focus blocks, and warnings open in the managed app's existing task.
+Fixed skipped pre-launch plans after cooldown expiry, including the first launch after a force-stop.
+Fixed some cross-process callback failures and expanded cooldown and pre-launch diagnostics.
+The extension button may still occasionally be missing.

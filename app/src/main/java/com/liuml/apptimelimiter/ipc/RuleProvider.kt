@@ -1462,7 +1462,8 @@ class RuleProvider : ContentProvider() {
                 val identity = runtimeToken(ruleRepository, packageName, session)
                 if (extras?.getLong(RuleContract.KEY_VERSION, Long.MIN_VALUE) != identity.ruleVersion ||
                     extras?.getLong(RuleContract.KEY_GROUP_VERSION, Long.MIN_VALUE) != identity.groupVersion ||
-                    extras?.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, Long.MIN_VALUE) != identity.modeGeneration) return denied("stale_control_identity")
+                    extras?.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, Long.MIN_VALUE) != identity.modeGeneration)
+                    return denied(RuleContract.REASON_STALE_CONTROL_IDENTITY)
                 val now = SystemClock.elapsedRealtime()
                 val record = controlRuntime.claim(identity, incidentId, now)
                     ?: controlRuntime.adoptSessionForIncident(identity, incidentId, now)

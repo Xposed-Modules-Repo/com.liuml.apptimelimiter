@@ -16,6 +16,7 @@ import com.liuml.apptimelimiter.core.PreOpenProviderWait
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 import com.liuml.apptimelimiter.ipc.PreOpenGateClient
+import com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot
 import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
 import com.liuml.apptimelimiter.security.ControlActivityTokens
@@ -46,6 +47,8 @@ internal class TargetPreOpenController(
     private val recheckAuthority: (Activity) -> Boolean,
     private val trace: (String) -> Unit,
     private val onVisibility: (Boolean) -> Unit,
+    private val onDecisionShown: (Activity, Int) -> Unit,
+    private val diagnosticCycle: Long?,
 ) {
     var active = true
         private set
@@ -280,6 +283,8 @@ internal class TargetPreOpenController(
         panel = view
         if (showDialog(current, view)) {
             clearProviderWait()
+            val missingCount = PreOpenGateSnapshot.fromBundle(state).usageTexts.count { it.missing }
+            onDecisionShown(current, missingCount)
         } else {
             external = true
             panel = null
@@ -427,6 +432,7 @@ internal class TargetPreOpenController(
                 val intent = PreOpenDecisionActivity.createIntent(current, token, transport)
                     .putExtra("package", identity.packageName)
                     .putExtra("pre_open_plan_draft", draft ?: -1L)
+                diagnosticCycle?.let { intent.putExtra(PreOpenDecisionActivity.EXTRA_DIAGNOSTIC_CYCLE, it) }
                 intent.putExtra(ControlActivityTokens.EXTRA_TOKEN, entryToken)
                 if (runCatching { current.startActivity(intent) }.isFailure) {
                     trace("external_failed")

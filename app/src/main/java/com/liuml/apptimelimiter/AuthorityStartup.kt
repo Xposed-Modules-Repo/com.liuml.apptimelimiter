@@ -65,12 +65,14 @@ object AuthorityStartup {
     }
 
     /** Only for background receivers/services. Never block Android's main thread. */
-    fun awaitReady(context: Context, timeoutMillis: Long = 8_000L): Boolean {
+    const val READY_TIMEOUT_MILLIS = 8_000L
+
+    fun awaitReady(context: Context, timeoutMillis: Long = READY_TIMEOUT_MILLIS): Boolean {
         if (isReady) return true
         check(android.os.Looper.myLooper() != android.os.Looper.getMainLooper())
         ensureStarted(context)
         return try {
-            authorityFinished.await(timeoutMillis.coerceIn(0L, 8_000L), java.util.concurrent.TimeUnit.MILLISECONDS) && isReady
+            authorityFinished.await(timeoutMillis.coerceIn(0L, READY_TIMEOUT_MILLIS), java.util.concurrent.TimeUnit.MILLISECONDS) && isReady
         } catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
     }
 }

@@ -18,6 +18,16 @@ import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
  */
 object ControlActivityGuard {
 
+    internal fun admitTaskCaller(activity: Activity, targetPackage: String?): Boolean {
+        val caller = activity.callingPackage
+        val configured = runCatching { RuleRepository(activity.applicationContext).configuredPackages() }
+            .getOrDefault(emptySet())
+        val admitted = ControlActivityEntryPolicy.allowsTaskResultCaller(caller, targetPackage, activity.packageName, configured)
+        android.util.Log.i("TimeStop", "TASK_CONTROL_CALLER task=${activity.taskId}; " +
+            "page=${activity.javaClass.simpleName}; resultCaller=$caller; admitted=$admitted")
+        return admitted
+    }
+
     /** 各页可能携带“这是给哪个包看的”的 extra 名，按顺序取第一个非空值。 */
     private val TARGET_PACKAGE_EXTRAS = listOf("package", "target_package", "extra_package")
 

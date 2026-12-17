@@ -309,4 +309,5 @@ object RuleContract {
     const val KEY_LEVEL = "level"
     const val KEY_EVENT = "event"
     const val KEY_MESSAGE = "message"
+    const val REASON_STALE_CONTROL_IDENTITY = "stale_control_identity"
 }

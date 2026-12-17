@@ -95,6 +95,21 @@
             android:taskAffinity="${applicationId}.preopen"
             android:theme="@style/Theme.AppTimeLimiter.PlanPopup" />
 
+        <activity android:name=".TaskLimitBlockActivity"
+            android:exported="true" android:launchMode="standard"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.AppTimeLimiter.BreakPage" />
+
+        <activity android:name=".TaskFocusBlockActivity"
+            android:exported="true" android:launchMode="standard"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.AppTimeLimiter.BreakPage" />
+
+        <activity android:name=".TaskWarningActivity"
+            android:exported="true" android:launchMode="standard"
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.AppTimeLimiter.BreakPage" />
+
         <activity
             android:name=".FocusBlockActivity"
             android:excludeFromRecents="true"

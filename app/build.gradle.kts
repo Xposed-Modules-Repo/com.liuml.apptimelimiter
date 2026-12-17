@@ -13,8 +13,8 @@ android {
         applicationId = "com.liuml.apptimelimiter"
         minSdk = 27
         targetSdk = 35
-        versionCode = 65
-        versionName = "0.11.26"
+        versionCode = 66
+        versionName = "0.11.27"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val localBuildId = providers.gradleProperty("timeStopBuildId").orElse("workspace-unidentified").get()
@@ -33,8 +33,8 @@ android {
         }
         create("modern") {
             dimension = "distribution"
-            versionCode = 65
-            versionName = "0.11.26"
+            versionCode = 66
+            versionName = "0.11.27"
             buildConfigField("boolean", "MODERN_XPOSED_ENABLED", "true")
             buildConfigField("boolean", "LEGACY_MIGRATION_EXPORT_ENABLED", "false")
         }

@@ -7,9 +7,12 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
+import android.os.RemoteException
 import android.os.ResultReceiver
 import android.os.SystemClock
+import com.liuml.apptimelimiter.ipc.ExtensionEndReceipt
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
@@ -25,6 +28,7 @@ import com.liuml.apptimelimiter.core.ControlUsageSnapshot
 import com.liuml.apptimelimiter.core.ExtensionQuotaDecision
 import com.liuml.apptimelimiter.core.QuotaKind
 import com.liuml.apptimelimiter.core.LimitEnforcementPolicy
+import com.liuml.apptimelimiter.core.RuleActivationPolicy
 import com.liuml.apptimelimiter.core.RuleDecisionSnapshot
 import com.liuml.apptimelimiter.core.RuntimeChangePolicy
 import com.liuml.apptimelimiter.core.RuleUsageMeasurement
@@ -42,6 +46,7 @@ import com.liuml.apptimelimiter.core.RestrictionUsageDisplay
 import com.liuml.apptimelimiter.ui.UsageLineText
 import com.liuml.apptimelimiter.data.GlobalSettings
 import com.liuml.apptimelimiter.data.LimitEnforcementMode
+import com.liuml.apptimelimiter.data.ProtectionMode
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.data.ScheduleCodec
 import com.liuml.apptimelimiter.data.ScheduleMode
@@ -73,7 +78,7 @@ import com.liuml.apptimelimiter.security.ControlActivityGuard
  * Optional standalone break page. It intentionally belongs to Time Stop so Android pauses the
  * target Activity. Some vendor ROMs may show an associated-launch confirmation before opening it.
  */
-class LimitBlockActivity : Activity() {
+open class LimitBlockActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private var refreshGeneration = 0L
@@ -142,6 +147,10 @@ class LimitBlockActivity : Activity() {
     private var resumed = false
     private var runtimeRenewedAt = 0L
     private var targetExitTransport: Bundle? = null
+    private var watchedTargetBinder: IBinder? = null
+    private val targetProcessDeath = IBinder.DeathRecipient {
+        handler.post { finishAfterTargetProcessDeath() }
+    }
     private var taskExitInFlight = false
     private var taskExitFailedReason = ""
     private var taskExitPendingReason = ""
@@ -166,7 +175,25 @@ class LimitBlockActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!ControlActivityGuard.admit(this, savedInstanceState != null)) return
+        if (this is TaskLimitBlockActivity && !TaskControlLaunch.matches(this, firstCreation = savedInstanceState == null)) {
+            restoreVisibilityAttempt(savedInstanceState, intent)
+            failVisibility("target_task_mismatch")
+            finish()
+            return
+        }
+        val callerAdmitted = ControlActivityGuard.admit(
+            this,
+            restoring = savedInstanceState != null,
+            requireResultCaller = this is TaskLimitBlockActivity,
+        )
+        if (!callerAdmitted) {
+            if (this is TaskLimitBlockActivity) {
+                restoreVisibilityAttempt(savedInstanceState, intent)
+                failVisibility("caller_not_admitted")
+                finish()
+            }
+            return
+        }
         if (AuthorityStartup.isReady) {
             initializePage(savedInstanceState)
             return
@@ -175,6 +202,11 @@ class LimitBlockActivity : Activity() {
         startupPending = true
         startupSavedState = savedInstanceState?.let { Bundle(it) }
         restoreVisibilityAttempt(savedInstanceState, intent)
+        val startupWaitStartedAt = SystemClock.elapsedRealtime()
+        val taskAttempt = visibilityAttemptId.takeIf { this is TaskLimitBlockActivity }.orEmpty()
+        if (taskAttempt.isNotBlank()) {
+            android.util.Log.i("TimeStop", "BREAK_PAGE_AUTHORITY_WAIT task=$taskId attempt=$taskAttempt")
+        }
         buildContent(GlobalSettings())
         showConfirmingCopy()
         parentUnlockView.visibility = View.GONE
@@ -185,6 +217,10 @@ class LimitBlockActivity : Activity() {
             handler.post {
                 if (isFinishing || isDestroyed) return@post
                 startupPending = false
+                if (taskAttempt.isNotBlank()) {
+                    val waitedMs = SystemClock.elapsedRealtime() - startupWaitStartedAt
+                    android.util.Log.i("TimeStop", "BREAK_PAGE_AUTHORITY_RESULT task=$taskId attempt=$taskAttempt ready=$ready elapsedMs=$waitedMs")
+                }
                 if (!ready) {
                     failVisibility("authority_not_ready")
                     finishWithoutAnimation("authority_not_ready")
@@ -198,8 +234,34 @@ class LimitBlockActivity : Activity() {
         }
     }
 
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        checkTaskWindow()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        checkTaskWindow()
+    }
+
+    private fun checkTaskWindow(): Boolean {
+        if (this is TaskLimitBlockActivity && !isFinishing && !TaskControlLaunch.matches(this)) {
+            failVisibility("target_became_windowed")
+            finishWithoutAnimation("target_became_windowed")
+            return false
+        }
+        return !isFinishing
+    }
+
     private fun initializePage(savedInstanceState: Bundle?) {
         restoreVisibilityAttempt(savedInstanceState, intent)
+        if (this is TaskLimitBlockActivity &&
+            !ControlActivityGuard.admitTaskCaller(this, intent.getStringExtra(EXTRA_TARGET_PACKAGE))
+        ) {
+            failVisibility("caller_not_admitted")
+            finishWithoutAnimation("caller_not_admitted")
+            return
+        }
         savedInstanceState?.let { saved ->
             readResultReceiver(saved, STATE_DUPLICATE_RECEIVER)?.let { receiver ->
                 pendingDuplicateVisibility = PendingDuplicateVisibility(receiver,
@@ -260,18 +322,44 @@ class LimitBlockActivity : Activity() {
         // A pre-0.11 Hook process sends no control session id, so the provider claim can never
         // succeed for it. That page only carries restart guidance (no PIN entry), and closing it
         // instantly would hide the very instructions it exists to show.
-        if (controlSessionId.isNotBlank() && !claimRestrictionUi()) {
-            diagnostic("INFO", targetPackage, "BREAK_PAGE_DUPLICATE_SUPPRESSED", "source=provider_claim")
-            failVisibility("duplicate_restriction_ui")
-            finishWithoutAnimation("duplicate_restriction_ui")
-            return
+        if (controlSessionId.isNotBlank()) {
+            val failure = claimRestrictionUiFailure()
+            if (failure != null) {
+                diagnostic("INFO", targetPackage, "BREAK_PAGE_CLAIM_REJECTED", "reason=$failure")
+                failVisibility(failure)
+                finishWithoutAnimation(failure)
+                return
+            }
         }
+        if (this is TaskLimitBlockActivity && !watchTargetProcess()) return
         diagnostic(
             "INFO",
             targetPackage,
             if (restored) "BREAK_PAGE_ACTIVITY_RECREATED" else "BREAK_PAGE_ACTIVITY_CREATED",
             "attempt=${launchAttemptId.take(12)}, nonRoot=$nonRoot, restored=$restored",
         )
+    }
+
+    private fun watchTargetProcess(): Boolean {
+        val transport = targetExitTransport ?: return true
+        if (transport.getInt(TargetTaskExitBridge.TASK_ID, -1) != taskId) return true
+        val binder = transport.getBinder(TargetTaskExitBridge.EXTRA) ?: return true
+        watchedTargetBinder = binder
+        return try {
+            binder.linkToDeath(targetProcessDeath, 0)
+            true
+        } catch (_: RemoteException) {
+            finishAfterTargetProcessDeath()
+            false
+        }
+    }
+
+    private fun finishAfterTargetProcessDeath() {
+        if (watchedTargetBinder == null || !authorized || isFinishing || isDestroyed) return
+        // This page belongs to the original caller. Leaving it in the task can consume the
+        // next launcher entry after Android removes the original target Activity.
+        failVisibility("target_process_died")
+        finishWithoutAnimation("target_process_died")
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -322,6 +410,10 @@ class LimitBlockActivity : Activity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        if (this is TaskLimitBlockActivity) {
+            failIncomingVisibility(intent, "task_page_requires_fresh_launch")
+            return
+        }
         if (startupPending) {
             failIncomingVisibility(intent, "authority_starting")
             return
@@ -364,15 +456,16 @@ class LimitBlockActivity : Activity() {
             return
         }
         // Same rule as onCreate: a legacy Hook process has no session id to claim with.
-        if (incomingSessionId.isNotBlank() && !claimRestrictionUi(
+        val claimFailure = if (incomingSessionId.isNotBlank()) claimRestrictionUiFailure(
                 incomingPackage,
                 incomingIncidentId,
                 incomingSessionId,
                 incomingRuleVersion,
                 incomingGroupVersion,
-            )
-        ) {
-            val existingPageIsAuthoritative = authorized && incomingIncidentId == restrictionIncidentId
+            ) else null
+        if (claimFailure != null) {
+            val existingPageIsAuthoritative = claimFailure == "duplicate_restriction_ui" &&
+                authorized && incomingIncidentId == restrictionIncidentId
             diagnostic(
                 "INFO",
                 incomingPackage,
@@ -382,7 +475,7 @@ class LimitBlockActivity : Activity() {
             if (existingPageIsAuthoritative) {
                 queueDuplicateVisibility(intent)
             } else {
-                failIncomingVisibility(intent, "duplicate_break_page")
+                failIncomingVisibility(intent, claimFailure)
             }
             return
         }
@@ -405,6 +498,11 @@ class LimitBlockActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!checkTaskWindow()) return
+        if (watchedTargetBinder?.isBinderAlive == false) {
+            finishAfterTargetProcessDeath()
+            return
+        }
         resumed = true
         if (!authorized) return
         resumeAuthorizedPage()
@@ -458,6 +556,10 @@ class LimitBlockActivity : Activity() {
     }
 
     override fun onDestroy() {
+        watchedTargetBinder?.let { binder ->
+            runCatching { binder.unlinkToDeath(targetProcessDeath, 0) }
+        }
+        watchedTargetBinder = null
         resumed = false
         extensionFlow?.detach()
         extensionFlow = null
@@ -524,6 +626,7 @@ class LimitBlockActivity : Activity() {
     }
 
     private fun scheduleTaskFrontFallback() {
+        if (this is TaskLimitBlockActivity) return
         if (isFinishing || isDestroyed || parentAuthInFlight) return
         if (isWindowActuallyVisible()) {
             diagnostic(
@@ -792,7 +895,8 @@ class LimitBlockActivity : Activity() {
         if (requestedPackage.isBlank()) return false
         if (token.isBlank()) {
             if (!source.getBooleanExtra(EXTRA_TOKENLESS_LAUNCH, false)) return false
-            return acceptTokenlessLaunch(requestedPackage)
+            return if (this is TaskLimitBlockActivity) acceptSameTaskLaunch(source, requestedPackage)
+            else acceptTokenlessLaunch(requestedPackage)
         }
         val extras = Bundle().apply {
             putString(RuleContract.KEY_BREAK_SESSION_TOKEN, token)
@@ -805,6 +909,30 @@ class LimitBlockActivity : Activity() {
                 extras,
             )
         }.getOrNull()?.getBoolean(RuleContract.KEY_OK, false) == true
+    }
+
+    private fun acceptSameTaskLaunch(source: Intent, requestedPackage: String): Boolean {
+        // onCreate already verified the task/window and Android's result caller. Recheck the
+        // current rule after authority startup before accepting the Hook's restriction session.
+        val session = source.getStringExtra(EXTRA_CONTROL_SESSION_ID).orEmpty()
+        val admitted = session.isNotBlank() && !source.getBooleanExtra(EXTRA_NON_ROOT, false) &&
+            !source.getBooleanExtra(EXTRA_AD_ONLY, false) && runCatching {
+                val repository = RuleRepository(this)
+                val settings = repository.getGlobalSettings()
+                settings.protectionMode == ProtectionMode.XPOSED &&
+                    settings.limitEnforcementMode == LimitEnforcementMode.EXTERNAL_BREAK_PAGE &&
+                    RuleActivationPolicy.hasEffectiveRule(
+                        repository.getRule(requestedPackage),
+                        repository.groupForPackage(requestedPackage),
+                    )
+            }.getOrDefault(false)
+        diagnostic(
+            if (admitted) "INFO" else "WARN",
+            requestedPackage,
+            "BREAK_PAGE_TASK_AUTH",
+            "task=$taskId, attempt=${source.getStringExtra(EXTRA_LAUNCH_ATTEMPT_ID).orEmpty().take(12)}, admitted=$admitted",
+        )
+        return admitted
     }
 
     /**
@@ -1105,7 +1233,7 @@ class LimitBlockActivity : Activity() {
         // A worker must never renew an old incident after a main-thread release/new Intent.
         // Reuse its read-only rule snapshot, then renew synchronously after the generation check.
         if (android.os.SystemClock.elapsedRealtime() - runtimeRenewedAt >= 30_000L &&
-            !claimRestrictionUi(ruleSnapshot = rule)) {
+            claimRestrictionUiFailure(ruleSnapshot = rule) != null) {
             leaveToHomeAndFinish("runtime_lease_expired")
             return
         }
@@ -1861,10 +1989,7 @@ class LimitBlockActivity : Activity() {
                                 scheduleRestrictionRefresh(0L)
                             }
                         }
-                        hook.send(0, Bundle().apply {
-                            putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
-                            putParcelable(EXTRA_EXTENSION_ENDED_RECEIVER, reply)
-                        })
+                        hook.send(0, ExtensionEndReceipt.create(round, reply))
                     }
                 },
             )
@@ -2039,18 +2164,18 @@ class LimitBlockActivity : Activity() {
         exitBoundTarget("user_exit")
     }
 
-    private fun claimRestrictionUi(
+    private fun claimRestrictionUiFailure(
         packageName: String = targetPackage,
         incidentId: String = restrictionIncidentId,
         sessionId: String = controlSessionId,
         ruleVersion: Long = initialRuleVersion,
         groupVersion: Long = initialGroupVersion,
         ruleSnapshot: Bundle? = null,
-    ): Boolean {
-        if (packageName.isBlank() || incidentId.isBlank() || sessionId.isBlank()) return false
+    ): String? {
+        if (packageName.isBlank() || incidentId.isBlank() || sessionId.isBlank()) return "invalid_control_identity"
         val rule = ruleSnapshot ?: runCatching { contentResolver.call(RuleContract.CONTENT_URI,
             RuleContract.METHOD_GET_RULE, packageName, null) }.getOrNull()
-            ?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) } ?: return false
+            ?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) } ?: return "restriction_rule_unavailable"
         val candidateIdentity = Bundle().apply {
             putString(RuleContract.KEY_PROCESS_SESSION_ID, sessionId)
             putLong(RuleContract.KEY_VERSION, ruleVersion)
@@ -2067,10 +2192,16 @@ class LimitBlockActivity : Activity() {
                 packageName,
                 Bundle(candidateIdentity).apply { putString(RuleContract.KEY_INCIDENT_ID, incidentId) },
             )
-        }.getOrNull() ?: return false
-        if (!response.getBoolean(RuleContract.KEY_OK, false)) return false
+        }.getOrNull() ?: return "restriction_claim_unavailable"
+        if (!response.getBoolean(RuleContract.KEY_OK, false)) {
+            return when (response.getString(RuleContract.KEY_MESSAGE)) {
+                RuleContract.REASON_STALE_CONTROL_IDENTITY -> RuleContract.REASON_STALE_CONTROL_IDENTITY
+                "restriction_ui_active" -> "duplicate_restriction_ui"
+                else -> "restriction_claim_rejected"
+            }
+        }
         val claimedIncidentId = response.getString(RuleContract.KEY_INCIDENT_ID).orEmpty()
-        if (claimedIncidentId != incidentId) return false
+        if (claimedIncidentId != incidentId) return "restriction_incident_mismatch"
         controlSessionId = sessionId
         initialRuleVersion = ruleVersion
         initialGroupVersion = groupVersion
@@ -2088,7 +2219,7 @@ class LimitBlockActivity : Activity() {
         restrictionIncidentId = claimedIncidentId
         runtimeRenewedAt = android.os.SystemClock.elapsedRealtime()
         restrictionUiOwned = true
-        return true
+        return null
     }
 
     private fun transitionRuntime(next: String): Boolean {
@@ -2233,7 +2364,7 @@ class LimitBlockActivity : Activity() {
         const val EXTRA_RUNTIME_REVISION = "runtime_revision"
         const val EXTRA_GROUP_RUNTIME_REVISION = "group_runtime_revision"
         const val EXTRA_COOLDOWN_ENDS_AT = "cooldown_ends_at"
-        const val EXTRA_EXTENSION_ENDED_RECEIVER = "extension_ended_receiver"
+        const val EXTRA_EXTENSION_ENDED_RECEIVER = ExtensionEndReceipt.REPLY_RECEIVER
         /** Set when the hook could not mint a break-session token and the page must verify the caller. */
         const val EXTRA_TOKENLESS_LAUNCH = "tokenless_launch"
         const val EXTRA_SESSION_RESET_AT = "session_reset_at"

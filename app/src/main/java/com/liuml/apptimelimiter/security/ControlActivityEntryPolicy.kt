@@ -16,6 +16,10 @@ package com.liuml.apptimelimiter.security
  */
 object ControlActivityEntryPolicy {
 
+    /** The framework's result recipient must be the configured target of this page. */
+    fun allowsTaskResultCaller(caller: String?, target: String?, manager: String, configured: Set<String>): Boolean =
+        !caller.isNullOrBlank() && caller == target && caller != manager && caller in configured
+
     const val EVENT_REJECTED = "CONTROL_ACTIVITY_REJECTED"
 
     /** 判定结果；`wire` 是写进诊断的稳定串，不要本地化。 */

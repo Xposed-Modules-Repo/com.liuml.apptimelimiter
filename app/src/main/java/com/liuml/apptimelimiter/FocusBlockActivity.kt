@@ -34,7 +34,7 @@ import java.util.concurrent.Executors
 import com.liuml.apptimelimiter.security.ControlActivityGuard
 
 /** Focus-only blocker; authority reads never run on the UI thread or spend ordinary quotas. */
-class FocusBlockActivity : Activity() {
+open class FocusBlockActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private var target: FocusTarget? = null
@@ -66,8 +66,23 @@ class FocusBlockActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!ControlActivityGuard.admit(this, savedInstanceState != null)) return
-        target = parseTarget(intent)?.takeIf { callerMayShow(it.packageName) } ?: run { finish(); return }
+        if (this is TaskFocusBlockActivity && !TaskControlLaunch.matches(this, firstCreation = savedInstanceState == null)) {
+            TaskControlLaunch.report(intent, false)
+            finish()
+            return
+        }
+        val callerAdmitted = if (this is TaskFocusBlockActivity) {
+            ControlActivityGuard.admitTaskCaller(this, intent.getStringExtra(EXTRA_PACKAGE))
+        } else ControlActivityGuard.admit(this, savedInstanceState != null)
+        if (!callerAdmitted) {
+            if (this is TaskFocusBlockActivity) {
+                TaskControlLaunch.report(intent, false)
+                finish()
+            }
+            return
+        }
+        target = parseTarget(intent)?.takeIf { this is TaskFocusBlockActivity || callerMayShow(it.packageName) }
+            ?: run { finish(); return }
         val restore = savedInstanceState?.getString(STATE_TARGET) == target?.packageName &&
             savedInstanceState?.getString(STATE_RUN) == target?.runId
         targetExitTransport = TargetTaskExitBridge.transport(
@@ -99,6 +114,7 @@ class FocusBlockActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!checkTaskWindow()) return
         if (target == null || isFinishing) return
         resumed = true
         readGeneration++
@@ -108,6 +124,36 @@ class FocusBlockActivity : Activity() {
             receiverRegistered = true
         }
         requestRefresh()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (this is TaskFocusBlockActivity && hasFocus && resumed && !isFinishing) {
+            window.decorView.post {
+                if (hasWindowFocus() && !isFinishing && panel?.isActuallyVisible() == true) {
+                    TaskControlLaunch.report(intent, true)
+                }
+            }
+        }
+    }
+
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        checkTaskWindow()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: android.content.res.Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        checkTaskWindow()
+    }
+
+    private fun checkTaskWindow(): Boolean {
+        if (this is TaskFocusBlockActivity && !isFinishing && !TaskControlLaunch.matches(this)) {
+            TaskControlLaunch.report(intent, false)
+            finish()
+            return false
+        }
+        return !isFinishing
     }
 
     override fun onPause() {
@@ -142,6 +188,7 @@ class FocusBlockActivity : Activity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (this is TaskFocusBlockActivity) return
         // A replacement launch has to pass the same caller attestation as the first one.
         if (parseTarget(intent)?.takeIf { callerMayShow(it.packageName) } == null) return
         // Validate a replacement off-thread before replacing the currently authoritative page.
