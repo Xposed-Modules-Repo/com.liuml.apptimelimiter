@@ -26,22 +26,20 @@ enum class RuntimeDiagnosticStage { CLAIM, TRANSITION, PIN_ISSUED, PIN_CONSUMED,
 enum class RuntimeDiagnosticResult { ACCEPTED, DENIED }
 enum class RuntimeDiagnosticReason { NONE, EXPIRED, CANCELLED }
 
-/** Manager-private authority. No PIN material and no writes to legacy preferences after migration. */
+/** Manager-private authority. Stores current runtime state without opening old preference files. */
 class ManagerControlDatabase internal constructor(context: Context, name: String = "manager_control_v1.db",
-    migrationReady: () -> Boolean = {
+    authorityReady: () -> Boolean = {
         !com.liuml.apptimelimiter.BuildConfig.MODERN_XPOSED_ENABLED ||
-            com.liuml.apptimelimiter.migration.MigrationCoordinator.get(context).canInitializeRepositories()
+            com.liuml.apptimelimiter.AuthorityStartup.storageReady
     },
     private val diagnosticsEnabled: () -> Boolean = {
         runCatching { com.liuml.apptimelimiter.data.RuleRepository(context).getGlobalSettings().diagnosticsEnabled }.getOrDefault(false)
     }) {
-    // Must precede both repository-backed callbacks and opening/migrating the SQLite file.
-    init { check(migrationReady()) { "Control database migration gate is closed" } }
+    // Must precede both repository-backed callbacks and opening the SQLite file.
+    init { check(authorityReady()) { "Control database authority is not initialized" } }
     private val appContext = context.applicationContext
     // Created on the first corrupt read only: never opens the diagnostics file during construction.
     private val diagnostics by lazy { com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository(appContext) }
-    /** 迁移来源的两个 namespace；顺序决定回收顺序（先可丢的租约，后含配额的授权）。 */
-    private val legacyNamespaces = listOf(ControlRuntimeStore.PREFS_NAME, "parent_auth_runtime")
     private val helper = object : SQLiteOpenHelper(context, name, null, 1) {
         override fun onCreate(db: SQLiteDatabase) {
             db.execSQL("CREATE TABLE state (namespace TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(namespace,key))")
@@ -54,146 +52,6 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
     @Volatile private var diagnosticsAllowed = diagnosticsEnabled()
     internal var beforeCommitForTests: (() -> Unit)? = null
     internal var beforeStateWriteForTests: ((String) -> Unit)? = null
-
-    init {
-        // Repository reads stay outside the SQLite lock, and only after the gate above.
-        val legacyDay = java.time.LocalDate.now().toString()
-        val legacyQuotaUsed = com.liuml.apptimelimiter.data.RuleRepository(context).legacyParentUnlockCount(legacyDay)
-        var migratedNow = false
-        transaction {
-            val migrated = db.rawQuery("SELECT value FROM metadata WHERE key='legacy_import_v1'", null).use { it.moveToFirst() }
-            if (!migrated) {
-                listOf(ControlRuntimeStore.PREFS_NAME, "parent_auth_runtime").forEach { namespace ->
-                    val editor = preferences(namespace).edit()
-                    context.getSharedPreferences(namespace, Context.MODE_PRIVATE).all.forEach { (key, value) ->
-                        when (value) {
-                            is String -> editor.putString(key, value)
-                            is Int -> editor.putInt(key, value)
-                            is Long -> editor.putLong(key, value)
-                            is Boolean -> editor.putBoolean(key, value)
-                            is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
-                        }
-                    }
-                    check(editor.commit())
-                }
-                val auth = preferences("parent_auth_runtime")
-                if (auth.getString("quota_day", "").isNullOrBlank()) {
-                    check(auth.edit().putString("quota_day", legacyDay).putInt("quota_count", legacyQuotaUsed).commit())
-                }
-                db.execSQL("INSERT INTO metadata VALUES('legacy_import_v1','1')")
-                recordLegacyImportDigests()
-                migratedNow = true
-            }
-        }
-        // A4 §7.2：回收放在事务外执行——事务里删 SP 会把失败面放大到整个迁移。
-        // 只在这两种情况下进入：
-        // 1) 本次真的做过迁移（旧 SP 刚被灌进 DB，必须清掉，否则降级安装会被回填）；
-        // 2) 指纹记录还没写过（升级上来的老用户：迁移早已完成但从未清理）。
-        // 已经清干净的用户下次构造只多一条 metadata 查询，不会再打开两个 SP 文件。
-        if (migratedNow || !legacyDigestRecorded()) {
-            runCatching { reclaimLegacyPreferences() }
-        }
-    }
-
-    /** 指纹记录是否存在：存在即说明清理已经跑过一轮，不必每次都打开旧 SP。 */
-    private fun legacyDigestRecorded(): Boolean = runCatching {
-        db.rawQuery("SELECT 1 FROM metadata WHERE key='legacy_import_v1_digest'", null).use { it.moveToFirst() }
-    }.getOrDefault(false)
-
-
-    private fun legacyDigests(): JSONObject = runCatching {
-        db.rawQuery("SELECT value FROM metadata WHERE key='legacy_import_v1_digest'", null).use { c ->
-            if (c.moveToFirst()) JSONObject(c.getString(0)) else JSONObject()
-        }
-    }.getOrDefault(JSONObject())
-
-    /** 迁移事务内记录源指纹：清理时用它证明“迁走的字节确实进了 DB”。 */
-    private fun recordLegacyImportDigests() {
-        val out = JSONObject()
-        legacyNamespaces.forEach { namespace ->
-            val values = appContext.getSharedPreferences(namespace, Context.MODE_PRIVATE).all
-            if (values.isNotEmpty()) out.put(namespace, LegacyPreferenceReclaimPolicy.digest(values))
-        }
-        db.execSQL("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_import_v1_digest',?)", arrayOf<Any>(out.toString()))
-    }
-
-    /**
-     * A4 §7.2：迁移完成后删除已迁走的旧 SP。
-     *
-     * 幂等、可重入：SP 已删或已空时直接跳过；指纹/内容任一不一致都保留文件并诊断。
-     */
-    private fun reclaimLegacyPreferences() {
-        val digests = legacyDigests()
-        legacyNamespaces.forEach { namespace ->
-            runCatching { reclaimLegacyNamespace(namespace, digests) }
-                .onFailure { error ->
-                    reportLegacyCleanupFailure(namespace, "exception:" + error.javaClass.simpleName)
-                }
-        }
-        // 两个命名空间都已经空了（或从未存在）时也要留一条记录，
-        // 否则下一轮构造会重复进来做同样的空转检查。
-        if (!legacyDigestRecorded()) {
-            runCatching {
-                db.execSQL("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_import_v1_digest',?)", arrayOf<Any>("{}"))
-            }
-        }
-    }
-
-    private fun reclaimLegacyNamespace(namespace: String, digests: JSONObject) {
-        val legacyPrefs = appContext.getSharedPreferences(namespace, Context.MODE_PRIVATE)
-        val legacy = legacyPrefs.all
-        if (legacy.isEmpty()) return
-        val database = preferences(namespace).all
-        val currentDigest = LegacyPreferenceReclaimPolicy.digest(legacy)
-        val decision = LegacyPreferenceReclaimPolicy.decide(
-            storedDigest = digests.optString(namespace, "").takeIf { it.isNotBlank() },
-            currentDigest = currentDigest,
-            legacyEmpty = false,
-            databaseEmpty = database.isEmpty(),
-            contentMatches = LegacyPreferenceReclaimPolicy.contentMatches(database, legacy),
-        )
-        when (decision) {
-            LegacyPreferenceReclaimPolicy.Decision.NOTHING_TO_DO -> Unit
-            LegacyPreferenceReclaimPolicy.Decision.RECLAIM -> {
-                if (!legacyPrefs.edit().clear().commit()) {
-                    reportLegacyCleanupFailure(namespace, "clear_failed")
-                    return
-                }
-                if (!appContext.deleteSharedPreferences(namespace)) {
-                    reportLegacyCleanupFailure(namespace, "delete_failed")
-                    return
-                }
-                reportLegacyEvent(LegacyPreferenceReclaimPolicy.EVENT_RECLAIMED, "INFO", namespace, "reclaimed")
-            }
-            LegacyPreferenceReclaimPolicy.Decision.DIGEST_MISSING -> {
-                // 旧版本升上来没有指纹：补写一份，本次不删，下次启动再校验一次。
-                digests.put(namespace, currentDigest)
-                db.execSQL("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_import_v1_digest',?)", arrayOf<Any>(digests.toString()))
-                reportLegacyEvent(LegacyPreferenceReclaimPolicy.EVENT_MIGRATION_INCOMPLETE, "WARN", namespace, "digest_backfilled")
-            }
-            LegacyPreferenceReclaimPolicy.Decision.DIGEST_MISMATCH ->
-                reportLegacyEvent(LegacyPreferenceReclaimPolicy.EVENT_MIGRATION_INCOMPLETE, "WARN", namespace, "content_mismatch")
-            LegacyPreferenceReclaimPolicy.Decision.DATABASE_EMPTY ->
-                reportLegacyEvent(LegacyPreferenceReclaimPolicy.EVENT_MIGRATION_INCOMPLETE, "WARN", namespace, "database_empty")
-        }
-    }
-
-    private fun reportLegacyCleanupFailure(namespace: String, reason: String) {
-        reportLegacyEvent(LegacyPreferenceReclaimPolicy.EVENT_CLEANUP_FAILED, "WARN", namespace, reason)
-    }
-
-    private fun reportLegacyEvent(event: String, level: String, namespace: String, reason: String) {
-        if (!diagnosticsAllowed) return
-        runCatching {
-            diagnostics.appendRateLimited(
-                level = level,
-                packageName = appContext.packageName,
-                event = event,
-                stateSignature = namespace,
-                message = LegacyPreferenceReclaimPolicy.diagnosticMessage(namespace, reason),
-            )
-        }
-    }
 
     /** Nested callers join the owner's transaction. Never publish success before endTransaction. */
     @Synchronized internal fun <T> transaction(block: () -> T): T {

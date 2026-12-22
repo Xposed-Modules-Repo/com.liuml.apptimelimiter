@@ -9,6 +9,8 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.liuml.apptimelimiter.data.AppGroup
 import com.liuml.apptimelimiter.data.AppRule
 import com.liuml.apptimelimiter.data.RuleRepository
+import com.liuml.apptimelimiter.data.InstalledAppsRepository
+import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import com.liuml.apptimelimiter.migration.PreferenceMapCodec
 import com.liuml.apptimelimiter.migration.PrivateRecoveryJournal
@@ -31,7 +33,7 @@ import java.util.concurrent.TimeoutException
 
 /**
  * Only run on a disposable emulator/device with no user data. Context wrapping cannot isolate
- * MigrationCoordinator's process singleton or MigrationCrypto's app-UID Keystore alias.
+ * AuthorityStartup's process state or the private recovery app-UID Keystore alias.
  * The class-level opt-in runs before any test instance creates files or preferences.
  */
 class PortableImportRecoveryInstrumentedTest {
@@ -45,7 +47,7 @@ class PortableImportRecoveryInstrumentedTest {
         deviceProtectedDataDir = File(root, "device").absolutePath
     }
     private val requestedGrants = Collections.synchronizedList(mutableListOf<String>())
-    private var failLifecycleCommit = false
+    private var failNextAuthorityCommit = false
     private var failedWriteSnapshot: Map<String, *> = emptyMap<String, Any>()
     private val context = object : ContextWrapper(base) {
         override fun getApplicationContext(): Context = this
@@ -59,6 +61,10 @@ class PortableImportRecoveryInstrumentedTest {
             // Exercise reconciliation without changing the installed app's actual URI grants.
             requestedGrants += toPackage
         }
+        override fun checkUriPermission(uri: Uri, pid: Int, uid: Int, modeFlags: Int): Int =
+            if (uri == RuleContract.VISIBILITY_URI) android.content.pm.PackageManager.PERMISSION_DENIED
+            else super.checkUriPermission(uri, pid, uid, modeFlags)
+
         override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
             val isolated = "${prefix}_$name"
             names += isolated
@@ -69,8 +75,8 @@ class PortableImportRecoveryInstrumentedTest {
                     return Proxy.newProxyInstance(SharedPreferences.Editor::class.java.classLoader,
                         arrayOf(SharedPreferences.Editor::class.java)) { proxy, method, args ->
                         val result = method.invoke(editor, *(args ?: emptyArray()))
-                        if (method.name == "commit" && name == "storage_lifecycle" && failLifecycleCommit) {
-                            failLifecycleCommit = false
+                        if (method.name == "commit" && name == "rules_manager" && failNextAuthorityCommit) {
+                            failNextAuthorityCommit = false
                             failedWriteSnapshot = base.getSharedPreferences("${prefix}_rules_manager", 0).all.toMap()
                             false
                         } else if (result is SharedPreferences.Editor) proxy else result
@@ -90,7 +96,7 @@ class PortableImportRecoveryInstrumentedTest {
         listOf(context.filesDir, context.noBackupFilesDir, context.cacheDir, context.codeCacheDir).forEach {
             assertEquals(root.canonicalFile, it.canonicalFile.parentFile)
         }
-        // RuleRepository.makeLegacyPreferencesReadable resolves this path, not the prefixed SP name.
+        // RuleRepository.makeHookMirrorReadable resolves this path, not the prefixed SP name.
         val mirrorDirectory = File(context.applicationInfo.dataDir, "shared_prefs").apply { check(mkdirs()) }
         assertEquals(root.canonicalFile, mirrorDirectory.canonicalFile.parentFile)
     }
@@ -112,47 +118,66 @@ class PortableImportRecoveryInstrumentedTest {
     }
 
     @Test fun dailyLaunchLimitSurvivesPortableImportAndReopen() {
-        val rules = repository()
-        assertFalse(rules.getRule("test.reader").dailyLaunchLimitEnabled)
-        assertEquals(5, rules.getRule("test.reader").dailyLaunchLimit)
-        val target = rules.exportPortableBackup("test", 64, includeInactiveRules = true).let { backup ->
-            backup.copy(rules = backup.rules.map {
-                it.copy(dailyLaunchLimitEnabled = true, dailyLaunchLimit = 7)
-            })
-        }
+        val installed = installedFixturePackage()
+        val missing = "test.reader"
+        val rules = repository(installed)
+        check(rules.save(AppRule(missing, enabled = true, dailyEnabled = true, dailyLimitSeconds = 1800)))
+        val backup = rules.exportPortableBackup("test", 64, includeInactiveRules = true)
+        val target = backup.copy(rules = backup.rules.map {
+            it.copy(dailyLaunchLimitEnabled = true, dailyLaunchLimit = 7)
+        })
         val decoded = PortableBackupCodec.decode(PortableBackupCodec.encode(target))
         val portable = PortableBackupRepository(context)
+        requestedGrants.clear()
         val result = portable.import(portable.preview(decoded).getOrThrow())
         assertTrue("Expected a successful import, got $result", result is PortableBackupOperationResult.Success)
 
         val reopened = RuleRepository(context)
-        val restored = reopened.getRule("test.reader")
-        assertTrue(restored.dailyLaunchLimitEnabled)
-        assertEquals(7, restored.dailyLaunchLimit)
-        val raw = reopened.rawAuthoritativeSnapshot()
-        assertEquals(true, raw["rule.test.reader.daily_launch_limit_enabled"])
-        assertEquals(7, raw["rule.test.reader.daily_launch_limit"])
+        for (pkg in listOf(installed, missing)) {
+            val restored = reopened.getRule(pkg)
+            assertTrue(restored.dailyLaunchLimitEnabled)
+            assertEquals(7, restored.dailyLaunchLimit)
+            val raw = reopened.rawAuthoritativeSnapshot()
+            assertEquals(true, raw["rule.$pkg.daily_launch_limit_enabled"])
+            assertEquals(7, raw["rule.$pkg.daily_launch_limit"])
+        }
+        assertEquals(setOf(installed), reopened.configuredPackages())
+        assertTrue(installed in requestedGrants)
+        assertFalse(missing in requestedGrants)
+        val exported = reopened.exportPortableBackup("test", 64, includeInactiveRules = true)
+        assertEquals(setOf(installed, missing), exported.rules.map(AppRule::packageName).toSet())
         val mirrored = context.getSharedPreferences(RuleRepository.PREFS_NAME, Context.MODE_PRIVATE)
-        assertTrue(mirrored.getBoolean("rule.test.reader.daily_launch_limit_enabled", false))
-        assertEquals(7, mirrored.getInt("rule.test.reader.daily_launch_limit", -1))
+        assertTrue(mirrored.getBoolean("rule.$installed.daily_launch_limit_enabled", false))
+        assertEquals(7, mirrored.getInt("rule.$installed.daily_launch_limit", -1))
+        assertFalse(mirrored.contains("storage.portable_retained_packages"))
+        assertTrue(reopened.deletePortableConfiguration(missing))
+        assertEquals(listOf(installed), reopened.exportPortableBackup("test", 64, includeInactiveRules = true)
+            .rules.map(AppRule::packageName))
         assertFalse(PrivateRecoveryJournal(context, PrivateRecoveryJournal.PORTABLE).exists())
     }
 
-    private fun repository(): RuleRepository {
-        check(context.getSharedPreferences("legacy_modern_migration", 0).edit().putBoolean("fresh_install", true).commit())
-        return RuleRepository(context).also {
-            check(it.save(AppRule("test.reader", enabled = true, dailyEnabled = true, dailyLimitSeconds = 1800)))
-        }
+    private fun installedFixturePackage(): String {
+        val visible = InstalledAppsRepository(context).loadLaunchableApps()
+        check(visible.none { it.packageName == "test.reader" }) { "Missing-package fixture is installed" }
+        return checkNotNull(visible.firstOrNull()).packageName
     }
 
-    @Test fun failedLifecycleCommitRestoresOriginalConfigurationBeforeReportingFailure() {
-        val rules = repository()
-        check(rules.saveGroup(AppGroup("readers", "Readers", packageNames = setOf("test.reader"))))
+    private fun repository(pkg: String = "test.reader"): RuleRepository = RuleRepository(context).also {
+        it.initializeModernStorage()
+        check(it.save(AppRule(pkg, enabled = true, dailyEnabled = true, dailyLimitSeconds = 1800)))
+    }
+
+    @Test fun failedAuthorityCommitRestoresOriginalConfigurationBeforeReportingFailure() {
+        val pkg = installedFixturePackage()
+        val rules = repository(pkg)
+        check(rules.saveGroup(AppGroup("readers", "Readers", packageNames = setOf(pkg))))
         // Future identities simulate wall-clock rollback as well as versions ahead of rulesetGeneration.
         val future = 9_000_000_000_000L
+        val ruleVersion = "rule.$pkg.version"
+        val membershipVersion = RuleRepository.KEY_PACKAGE_GROUP_VERSION_PREFIX + pkg
         check(rules.replaceRawAuthoritativeSnapshot(rules.rawAuthoritativeSnapshot() + mapOf(
-            "rule.test.reader.version" to future, "group.readers.version" to future + 1L,
-            "package_group_version.test.reader" to future + 2L,
+            ruleVersion to future, "group.readers.version" to future + 1L,
+            membershipVersion to future + 2L,
             RuleRepository.KEY_PROTECTION_MODE_GENERATION to future + 3L)))
         val rawBefore = rules.rawAuthoritativeSnapshot()
         val portable = PortableBackupRepository(context)
@@ -160,15 +185,21 @@ class PortableImportRecoveryInstrumentedTest {
         val target = before.copy(rules = before.rules.map { it.copy(dailyLimitSeconds = 300) })
         val preview = portable.preview(target).getOrThrow()
         val generation = rules.rulesetGeneration()
-        failLifecycleCommit = true
-        assertTrue(portable.import(preview) is PortableBackupOperationResult.Failure)
-        assertEquals(1800L, rules.getRule("test.reader").dailyLimitSeconds)
+        failNextAuthorityCommit = true
+        val result = portable.import(preview)
+        assertEquals(PortableBackupOperationResult.Failure("replace_configuration_failed"), result)
+        assertFalse("Modern authority commit injection must have fired", failNextAuthorityCommit)
+        assertEquals(300L, failedWriteSnapshot["rule.$pkg.daily_limit_seconds"])
+        assertEquals(1800L, rules.getRule(pkg).dailyLimitSeconds)
         assertTrue(rules.rulesetGeneration() > generation)
         val rawAfter = rules.rawAuthoritativeSnapshot()
         listOf(RuleRepository.KEY_RULESET_GENERATION, RuleRepository.KEY_PROTECTION_MODE_GENERATION,
-            "rule.test.reader.version", "group.readers.version", "package_group_version.test.reader").forEach { key ->
-            assertTrue("$key must advance beyond the original", (rawAfter[key] as Long) > (rawBefore[key] as Long))
-            assertTrue("$key must advance beyond the attempted import", (rawAfter[key] as Long) > (failedWriteSnapshot[key] as Long))
+            ruleVersion, "group.readers.version", membershipVersion).forEach { key ->
+            val restored = checkNotNull(rawAfter[key] as? Long) { "Missing restored identity: $key" }
+            val original = checkNotNull(rawBefore[key] as? Long) { "Missing original identity: $key" }
+            val attempted = checkNotNull(failedWriteSnapshot[key] as? Long) { "Missing attempted identity: $key" }
+            assertTrue("$key must advance beyond the original", restored > original)
+            assertTrue("$key must advance beyond the attempted import", restored > attempted)
         }
         assertFalse(PrivateRecoveryJournal(context, PrivateRecoveryJournal.PORTABLE).exists())
         assertEquals(PortableBackupDiffPolicy.fingerprint(before), PortableBackupDiffPolicy.fingerprint(
@@ -191,6 +222,10 @@ class PortableImportRecoveryInstrumentedTest {
             .toString())
         check(rules.replacePortableConfiguration(target))
         val attempted = rules.rawAuthoritativeSnapshot()
+        val landed = rules.exportPortableBackup("test", 64, includeInactiveRules = true)
+        assertEquals("New write must match the recorded target before simulating reopen",
+            PortableImportPolicy.recoveryFingerprint(PortableImportPolicy.appliedConfiguration(target)),
+            PortableImportPolicy.recoveryFingerprint(landed))
         PortableBackupRepository.recoverPendingImport(context)
         val reopened = RuleRepository(context)
         assertEquals(1800L, reopened.getRule("test.reader").dailyLimitSeconds)
@@ -266,7 +301,7 @@ class PortableImportRecoveryInstrumentedTest {
     companion object {
         @JvmStatic @BeforeClass fun requireDisposableDevice() {
             assumeTrue(
-                "Only run on a disposable device: MigrationCoordinator and the app Keystore remain shared; " +
+                "Only run on a disposable device: AuthorityStartup and the app Keystore remain shared; " +
                     "set portableRecoveryEnvironment=disposable-device explicitly.",
                 InstrumentationRegistry.getArguments().getString("portableRecoveryEnvironment") == "disposable-device",
             )

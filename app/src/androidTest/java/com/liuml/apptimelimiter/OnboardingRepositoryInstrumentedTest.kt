@@ -10,6 +10,9 @@ import com.liuml.apptimelimiter.data.AppRule
 import com.liuml.apptimelimiter.data.OnboardingRepository
 import com.liuml.apptimelimiter.data.OnboardingState
 import com.liuml.apptimelimiter.data.ProtectionMode
+import com.liuml.apptimelimiter.data.RuleRepository
+import com.liuml.apptimelimiter.data.AppGroup
+import com.liuml.apptimelimiter.data.OnboardingSaveResult
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -62,6 +65,45 @@ class OnboardingRepositoryInstrumentedTest {
         assertEquals(reopened, OnboardingRepository(context).load())
     }
 
+    @Test fun officialSaveIsIdempotentAndRecoversWithoutReapplyingSettings() {
+        val rules = RuleRepository(authorityContext)
+        val draft = AppRule("dev.timestop.test.fixture", enabled = true, dailyEnabled = true)
+        val settings = rules.getGlobalSettings()
+        val operation = UUID.randomUUID().toString()
+        val baseline = rules.getRule(draft.packageName).version
+        assertEquals(OnboardingSaveResult.SAVED, rules.saveOnboardingRule(draft, baseline,
+            settings.protectionModeGeneration, settings.protectionMode, null, operation))
+        val version = rules.getRule(draft.packageName).version
+        assertTrue(version > baseline)
+        val reopened = RuleRepository(authorityContext)
+        assertTrue(reopened.recoverOnboardingSave(draft, settings.protectionMode, null, operation))
+        assertEquals(OnboardingSaveResult.SAVED, reopened.saveOnboardingRule(draft, baseline,
+            settings.protectionModeGeneration, settings.protectionMode, null, operation))
+        assertEquals(OnboardingSaveResult.SAVED, reopened.saveOnboardingRule(draft, version,
+            settings.protectionModeGeneration, settings.protectionMode, null, UUID.randomUUID().toString()))
+        assertEquals(version, reopened.getRule(draft.packageName).version)
+        assertTrue(reopened.save(draft))
+        assertEquals(version, reopened.getRule(draft.packageName).version)
+    }
+
+    @Test fun homeEditsAndGroupMembershipWinOverStaleWizardDraft() {
+        val rules = RuleRepository(authorityContext)
+        val pkg = "dev.timestop.test.conflict"
+        val settings = rules.getGlobalSettings()
+        val draft = AppRule(pkg, enabled = true, dailyEnabled = true, dailyLimitSeconds = 90)
+        val baseline = rules.getRule(pkg).version
+        assertTrue(rules.save(draft.copy(dailyLimitSeconds = 120)))
+        assertEquals(OnboardingSaveResult.RULE_CONFLICT, rules.saveOnboardingRule(draft, baseline,
+            settings.protectionModeGeneration, settings.protectionMode, null, UUID.randomUUID().toString()))
+        assertEquals(120L, rules.getRule(pkg).dailyLimitSeconds)
+        val peer = "dev.timestop.test.grouped"
+        val peerBaseline = rules.getRule(peer).version
+        assertTrue(rules.saveGroup(AppGroup("qa-onboarding", "QA", perLaunchEnabled = true, packageNames = setOf(peer))))
+        assertEquals(OnboardingSaveResult.GROUP_CONFLICT, rules.saveOnboardingRule(draft.copy(packageName = peer),
+            peerBaseline, settings.protectionModeGeneration, settings.protectionMode, null, UUID.randomUUID().toString()))
+        assertFalse(rules.getRule(peer).enabled)
+    }
+
     private val base = InstrumentationRegistry.getInstrumentation().targetContext
     private val preferenceName = "onboarding_test_${UUID.randomUUID()}"
     private val context = object : ContextWrapper(base) {
@@ -70,10 +112,18 @@ class OnboardingRepositoryInstrumentedTest {
             base.getSharedPreferences(preferenceName, mode)
     }
     private val repository = OnboardingRepository(context)
+    private val authorityNames = linkedSetOf<String>()
+    private val authorityContext = object : ContextWrapper(base) {
+        override fun getApplicationContext(): Context = this
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences =
+            base.getSharedPreferences(preferenceName + "_" + name, Context.MODE_PRIVATE)
+                .also { authorityNames += preferenceName + "_" + name }
+    }
 
     @After
     fun cleanup() {
         base.deleteSharedPreferences(preferenceName)
+        authorityNames.forEach(base::deleteSharedPreferences)
     }
 
     @Test

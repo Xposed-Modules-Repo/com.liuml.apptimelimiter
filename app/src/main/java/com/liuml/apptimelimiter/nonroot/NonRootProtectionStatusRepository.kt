@@ -59,6 +59,16 @@ class NonRootProtectionStatusRepository private constructor(
     @Synchronized
     fun refresh() {
         shizuku.refresh()
+        publishCurrentStatus()
+        TimeStopAccessibilityService.refreshConfiguration()
+    }
+
+    /** For an immediate UI check that must also publish to other screens without reconfiguring services. */
+    @Synchronized
+    internal fun sampleAndPublishAccessibility(): AccessibilityRuntimeSnapshot = publishCurrentStatus()
+
+    // Both callers hold the repository monitor, so an older sample cannot overwrite a newer one.
+    private fun publishCurrentStatus(): AccessibilityRuntimeSnapshot {
         val settings = RuleRepository(appContext).getGlobalSettings()
         val accessibility = readAccessibilityRuntimeSnapshot(appContext)
         recordAccessibilityStateTransition(accessibility, settings.diagnosticsEnabled)
@@ -89,7 +99,7 @@ class NonRootProtectionStatusRepository private constructor(
             shizukuPermissionGranted = shizukuState == ShizukuExecutionState.READY ||
                 shizukuState == ShizukuExecutionState.CONNECTING,
         )
-        TimeStopAccessibilityService.refreshConfiguration()
+        return accessibility
     }
 
     fun recordAccessibilitySignal(

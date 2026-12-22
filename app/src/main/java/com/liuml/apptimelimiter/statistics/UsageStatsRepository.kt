@@ -83,35 +83,6 @@ class UsageStatsRepository(context: Context) {
         recoverPendingWrite()
     }
 
-    internal fun exportMigrationSnapshot(): Map<String, *> = rawMigrationStorageSnapshot()
-        .filterKeys { key ->
-            !key.startsWith("heartbeat.") &&
-                !key.startsWith("hook_version.") &&
-                !key.startsWith("hook_mode_generation.")
-        }
-        .toMap()
-
-    internal fun rawMigrationStorageSnapshot(): Map<String, *> = synchronized(LOCK) {
-        check(recoverPendingWrite()) { "Statistics storage is unavailable" }
-        prefs.all.toMap()
-    }
-
-    internal fun importMigrationSnapshot(values: Map<String, *>): Boolean = synchronized(LOCK) {
-        if (prefs in FAILED_STORES) return@synchronized false
-        val editor = prefs.edit().clear()
-        values.forEach { (key, value) ->
-            when (value) {
-                is Boolean -> editor.putBoolean(key, value)
-                is Int -> editor.putInt(key, value)
-                is Long -> editor.putLong(key, value)
-                is Float -> editor.putFloat(key, value)
-                is String -> editor.putString(key, value)
-                is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
-            }
-        }
-        editor.durableCommit()
-    }
-
     fun record(
         packageName: String,
         durationMillis: Long,

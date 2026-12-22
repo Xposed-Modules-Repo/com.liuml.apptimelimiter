@@ -68,7 +68,6 @@ import com.liuml.apptimelimiter.security.PomodoroRuntimeRepository
 import com.liuml.apptimelimiter.core.PomodoroPolicy
 import com.liuml.apptimelimiter.core.ControlRuntimeState
 import com.liuml.apptimelimiter.core.ControlSessionToken
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
 import java.time.LocalDate
 import java.security.SecureRandom
 import java.util.concurrent.Executors
@@ -138,7 +137,6 @@ class RuleProvider : ContentProvider() {
         if (!com.liuml.apptimelimiter.AuthorityStartup.isReady &&
             !com.liuml.apptimelimiter.AuthorityStartup.awaitReady(ctx, AUTHORITY_READY_WAIT_MILLIS)
         ) return false
-        if (BuildConfig.MODERN_XPOSED_ENABLED && !MigrationCoordinator.get(ctx).canInitializeRepositories()) return false
         if (deviceUsageStatsRepository == null) deviceUsageStatsRepository = DeviceUsageStatsRepository(ctx)
         return true
     }
@@ -175,7 +173,7 @@ class RuleProvider : ContentProvider() {
     private fun dispatchCall(method: String, arg: String?, extras: Bundle?): Bundle? {
         return runCatching {
             if (!initializeControlAuthority(requireNotNull(context))) return gateResponse(ControlActionResult.UNAVAILABLE).apply {
-                putString("reason", "migration_not_ready")
+                putString("reason", "authority_not_ready")
             }
             if (method in atomicControlMethods) {
                 ManagerControlDatabase.get(requireNotNull(context)).refreshDiagnosticsSetting()
@@ -217,12 +215,7 @@ class RuleProvider : ContentProvider() {
 
     private fun callInternal(method: String, arg: String?, extras: Bundle?): Bundle? {
         val appContext = context ?: return Bundle().apply { putBoolean(RuleContract.KEY_OK, false) }
-        if (
-            BuildConfig.MODERN_XPOSED_ENABLED &&
-            !MigrationCoordinator.get(appContext).canInitializeRepositories()
-        ) {
-            return denied("migration_not_ready")
-        }
+        if (!com.liuml.apptimelimiter.AuthorityStartup.isReady) return denied("authority_not_ready")
         val ruleRepository = RuleRepository(appContext)
         return when (method) {
             RuleContract.METHOD_REPORT_CONTROL_SURFACE -> {
@@ -629,6 +622,13 @@ class RuleProvider : ContentProvider() {
                         RuleContract.KEY_GROUP_COOLDOWN_SOURCE_PACKAGE,
                         groupCooldownRecord?.sourcePackage.orEmpty(),
                     )
+                }.also {
+                    if (Binder.getCallingUid() != Process.myUid() &&
+                        settings.protectionMode == ProtectionMode.XPOSED &&
+                        ruleSnapshotMayExecute && (personalRuleActive || group != null)) {
+                        com.liuml.apptimelimiter.data.OnboardingTargetContact.record(packageName, rule.version,
+                            group?.version ?: 0L, settings.protectionModeGeneration)
+                    }
                 }
             }
 

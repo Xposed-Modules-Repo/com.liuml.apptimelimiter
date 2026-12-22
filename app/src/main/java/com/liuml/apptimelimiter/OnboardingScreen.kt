@@ -76,12 +76,13 @@ import com.liuml.apptimelimiter.data.OnboardingRepository
 import com.liuml.apptimelimiter.data.OnboardingModeSave
 import com.liuml.apptimelimiter.data.OnboardingTargetLoad
 import com.liuml.apptimelimiter.data.OnboardingState
+import com.liuml.apptimelimiter.data.OnboardingSaveResult
+import com.liuml.apptimelimiter.data.OnboardingTargetContact
 import com.liuml.apptimelimiter.data.ProtectionMode
 import com.liuml.apptimelimiter.data.ForceStopEnhancement
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.core.ExtensionQuotaPolicy
 import com.liuml.apptimelimiter.data.ScheduleMode
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
 import com.liuml.apptimelimiter.nonroot.AccessibilityRuntimeSnapshot
 import com.liuml.apptimelimiter.nonroot.NonRootProtectionStatusRepository
 import com.liuml.apptimelimiter.nonroot.RootExecutor
@@ -92,13 +93,10 @@ import com.liuml.apptimelimiter.xposedstatus.XposedStatusRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.first
 import org.json.JSONObject
 import java.time.ZonedDateTime
-import kotlin.coroutines.resume
 
 @Composable
 internal fun OnboardingScreen(
@@ -133,6 +131,11 @@ internal fun OnboardingScreen(
     var ruleEditorBase by remember { mutableStateOf<AppRule?>(null) }
     var ruleEditorOriginal by remember { mutableStateOf<AppRule?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var showDeferConfirmation by remember { mutableStateOf(false) }
+    var saveFailureCode by remember { mutableStateOf<String?>(null) }
+    var readiness by remember { mutableStateOf<OnboardingReadiness?>(null) }
+    var targetContact by remember { mutableStateOf(false) }
+    val ruleSaved = OnboardingPhase.RULE_SAVED in state.completedPhases
     val modeSave = remember { OnboardingModeSave() }
     val targetLoad = remember { OnboardingTargetLoad() }
     var saveMessage by remember { mutableStateOf(state.recentErrorSummary?.let { onboardingFailureText(context, it) }) }
@@ -160,7 +163,7 @@ internal fun OnboardingScreen(
     val selectedPackage = state.targetPackageName
 
     LaunchedEffect(state) {
-        if (saving || state.status == OnboardingStatus.COMPLETED || state.sessionGeneration < 0L) return@LaunchedEffect
+        if (saving || state.step == OnboardingStep.VERIFY || state.status == OnboardingStatus.COMPLETED || state.sessionGeneration < 0L) return@LaunchedEffect
         val draft = state
         try {
             check(withContext(Dispatchers.IO) { onboardingRepository.save(draft) }) { "onboarding_draft_save_failed" }
@@ -174,7 +177,7 @@ internal fun OnboardingScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 refreshRevision++
-                scope.launch(Dispatchers.IO) { runCatching { nonRootStatusRepository.refresh() } }
+                // MainActivity.onResume already refreshes shared protection services.
                 xposedStatusRepository.refresh()
             }
         }
@@ -186,6 +189,8 @@ internal fun OnboardingScreen(
         try {
         val deviceSettings = withContext(Dispatchers.IO) { repository.getGlobalSettings() }
         currentProtectionMode = deviceSettings.protectionMode
+        if (state.baselineModeGeneration == null && state.step.ordinal < OnboardingStep.REVIEW.ordinal)
+            state = state.copy(baselineModeGeneration = deviceSettings.protectionModeGeneration, baselineGlobal = OnboardingGlobalDraft.from(deviceSettings))
         val configured = withContext(Dispatchers.IO) { repository.configuredPackages() }
         existingPackages = configured
         if (state.selectedMode == null || state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION ||
@@ -198,9 +203,10 @@ internal fun OnboardingScreen(
         if (!initialSettingsReady && !state.globalDraftConfirmed) globalDraft = OnboardingGlobalDraft.from(deviceSettings)
         existingDetails = withContext(Dispatchers.IO) {
             configured.associateWith { packageName ->
+                val (rule, group) = repository.readOnboardingRule(packageName)
                 ExistingRuleInfo(
-                    rule = repository.getRule(packageName),
-                    groupName = repository.groupForPackage(packageName)?.name,
+                    rule = rule,
+                    groupName = group?.name,
                     providerPrerequisitesMet = repository.verifyRuleProviderGrant(packageName),
                 )
             }
@@ -222,13 +228,13 @@ internal fun OnboardingScreen(
     LaunchedEffect(selectedPackage, refreshRevision, state.entryMode) {
         try {
             targetLoad.load(selectedPackage,
-                read = { pkg -> withContext(Dispatchers.IO) { repository.getRule(pkg) to repository.groupForPackage(pkg) } },
+                read = { pkg -> withContext(Dispatchers.IO) { repository.readOnboardingRule(pkg) } },
                 publish = { loaded ->
                     selectedGroup = loaded?.second
                     selectedGroupName = loaded?.second?.name
                     if (loaded != null && state.targetPackageName == selectedPackage &&
                         (state.ruleDraft?.packageName != selectedPackage || state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION)) {
-                        saveState(state.copy(ruleDraft = loaded.first))
+                        saveState(state.copy(ruleDraft = loaded.first, baselineRuleVersion = loaded.first.version))
                     }
                 }, loading = { targetRuleLoading = it })
         } catch (cancelled: CancellationException) { throw cancelled }
@@ -254,7 +260,10 @@ internal fun OnboardingScreen(
     }
 
     suspend fun requestRootEnhancement() {
-        if (rootRequestInFlight || selectedMode == null || selectedMode != currentProtectionMode) return
+        if (rootRequestInFlight || selectedMode == null || selectedMode != currentProtectionMode ||
+            existingPackages.isNotEmpty() || state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION) return
+        if (withContext(Dispatchers.IO) { repository.getGlobalSettings().childLockEnabled ||
+                com.liuml.apptimelimiter.security.ChildLockRepository(context).isEnabled() }) return
         rootRequestInFlight = true
         try {
         val requestedMode = selectedMode
@@ -325,11 +334,6 @@ internal fun OnboardingScreen(
         }
     }
 
-    suspend fun persistProgress() {
-        val draft = state
-        check(withContext(Dispatchers.IO) { onboardingRepository.save(draft) }) { "onboarding_draft_save_failed" }
-    }
-
     suspend fun validateTarget(packageName: String, requireUnassigned: Boolean): InstalledApp =
         withContext(Dispatchers.IO) {
             val app = installedAppsRepository.loadLaunchableApps()
@@ -345,249 +349,167 @@ internal fun OnboardingScreen(
             app
         }
 
-    suspend fun saveAndVerify(): Boolean {
-        if (saving) return false
+    fun reportSetup(code: String) {
+        android.util.Log.i("TimeStop-Onboarding", code)
+    }
+
+    suspend fun verifyProtection(requestScope: Boolean = false) {
+        val pkg = state.targetPackageName ?: return
+        val mode = state.selectedMode ?: return
+        val inspectOnly = state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION
+        if (requestScope && mode == ProtectionMode.XPOSED && !inspectOnly)
+            ScopeSyncCoordinator.get(context).syncNow()
+        val live = xposedStatusRepository.snapshot.value
+        val checked = withContext(Dispatchers.IO) {
+            val (saved, group) = repository.readOnboardingRule(pkg)
+            val settings = repository.getGlobalSettings()
+            val modeMatches = settings.protectionMode == mode
+            val provider = modeMatches && mode == ProtectionMode.XPOSED &&
+                (repository.verifyRuleProviderGrant(pkg) || (!inspectOnly && repository.grantRuleAccess(pkg)))
+            val mirror = modeMatches && (mode != ProtectionMode.XPOSED ||
+                // Inspect-only setup must not change rules, grants or scope.
+                (if (inspectOnly) repository.isRuleMirrorCurrent() else repository.synchronizeAndVerifyRuleMirror()))
+            val runtime = if (mode == ProtectionMode.ACCESSIBILITY) {
+                nonRootStatusRepository.sampleAndPublishAccessibility()
+            } else {
+                NonRootProtectionStatusRepository.readAccessibilityRuntimeSnapshot(context)
+            }
+            val contact = modeMatches && mode == ProtectionMode.XPOSED &&
+                OnboardingTargetContact.isCurrent(pkg, saved.version, group?.takeIf { it.enabled }?.version ?: 0L,
+                    settings.protectionModeGeneration)
+            val status = OnboardingReadiness(
+                authorityReady = AuthorityStartup.isReady,
+                ruleSaved = RuleActivationPolicy.hasEffectiveRule(saved, group),
+                providerAccess = provider, ruleMirror = mirror,
+                protectionMode = mode.takeIf { modeMatches },
+                accessibilityConnected = runtime.serviceConnected, usageAccess = runtime.usageAccessGranted,
+                xposedApiAvailable = live.connected && !live.stale && live.apiVersion >= 102,
+                targetInScope = live.connected && !live.stale && pkg in live.scopePackages,
+            )
+            Triple(status, runtime, contact).also {
+                if (!modeMatches) reportSetup("ONBOARDING_CHECK_MODE_CHANGED")
+                if (mode == ProtectionMode.XPOSED && !provider) reportSetup("ONBOARDING_CHECK_PROVIDER_GRANT")
+                if (mode == ProtectionMode.XPOSED && !mirror) reportSetup("ONBOARDING_CHECK_MIRROR")
+                if (mode == ProtectionMode.ACCESSIBILITY && !runtime.serviceConnected) reportSetup("ONBOARDING_CHECK_ACCESSIBILITY")
+                if (mode == ProtectionMode.ACCESSIBILITY && !runtime.usageAccessGranted) reportSetup("ONBOARDING_CHECK_USAGE_ACCESS")
+            }
+        }
+        readiness = checked.first
+        accessibilityState = checked.second
+        targetContact = checked.third
+    }
+
+    suspend fun saveConfiguration() {
+        if (saving || ruleSaved) return
         saving = true
         saveMessage = null
         saveMessageIsError = false
-        saveState(state.copy(step = OnboardingStep.VERIFY, recentErrorSummary = null))
+        saveFailureCode = null
+        var code: String? = null
         try {
-            check(MigrationCoordinator.get(context).canInitializeRepositories()) {
-                "migration_gate_not_ready"
-            }
-            val mode = state.selectedMode ?: error("protection_mode_not_selected")
             val pkg = state.targetPackageName ?: error("target_not_selected")
-            val draft = state.ruleDraft ?: error("rule_not_configured")
-            val global = state.globalDraft ?: globalDraft
-            val inspectingExisting = state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION
-            validateTarget(pkg, requireUnassigned = !inspectingExisting)
-            val currentGroup = withContext(Dispatchers.IO) { repository.groupForPackage(pkg) }
-            val currentRule = withContext(Dispatchers.IO) { repository.getRule(pkg) }
-            check(draft.packageName == pkg && RuleActivationPolicy.hasEffectiveRule(
-                if (inspectingExisting) currentRule else draft, currentGroup,
-            )) {
-                "choose_at_least_one_control_feature"
-            }
-            check(draft.dailyReductionPlan == null ||
-                com.liuml.apptimelimiter.core.DailyReductionPolicy.valid(draft.dailyReductionPlan!!)) {
-                "invalid_daily_reduction_plan"
-            }
-            check(!draft.scheduleEnabled || draft.scheduleWindows.isNotEmpty() &&
-                draft.scheduleWindows.all { it.isValid() }) { "invalid_schedule_windows" }
-
-            // Confirm live prerequisites before activating a first-install mode. Scope is requested
-            // after saving the target because the coordinator derives its targets from saved rules.
-            if (mode == ProtectionMode.XPOSED) {
-                val previousRevision = xposedStatusRepository.snapshot.value.revision
-                xposedStatusRepository.refresh()
-                withTimeout(15_000L) {
-                    xposedStatusRepository.snapshot.first { snapshot ->
-                        snapshot.revision > previousRevision &&
-                            snapshot.connected && !snapshot.stale && snapshot.apiVersion >= 102
-                    }
+            val mode = state.selectedMode ?: error("protection_mode_not_selected")
+            val draft = state.ruleDraft?.takeIf { it.packageName == pkg } ?: error("rule_not_configured")
+            val inspectOnly = state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION
+            val requested = state.copy(step = OnboardingStep.VERIFY, recentErrorSummary = null,
+                saveOperation = if (inspectOnly) null else state.saveOperation ?: java.util.UUID.randomUUID().toString())
+            state = requested
+            // Enter the uncancellable section before starting the durable operation. Both writes
+            // are bounded local commits, and the authority receipt bridges a process death.
+            val saved = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                check(onboardingRepository.save(requested)) { "onboarding_draft_save_failed" }
+                if (!inspectOnly && !repository.onboardingSaveRecorded(requested.saveOperation, pkg))
+                    validateTarget(pkg, requireUnassigned = false)
+                val previousMode = repository.getGlobalSettings().protectionMode
+                val result = if (inspectOnly) {
+                    val (existing, group) = repository.readOnboardingRule(pkg)
+                    if (RuleActivationPolicy.hasEffectiveRule(existing, group))
+                        OnboardingSaveResult.SAVED else OnboardingSaveResult.INVALID_RULE
+                } else repository.saveOnboardingRule(draft, requested.baselineRuleVersion,
+                    requested.baselineModeGeneration, mode, requested.globalDraft.takeIf { requested.globalDraftConfirmed },
+                    requireNotNull(requested.saveOperation), requested.baselineGlobal)
+                check(result == OnboardingSaveResult.SAVED) { "onboarding_${result.name.lowercase(java.util.Locale.ROOT)}" }
+                if (!inspectOnly) {
+                    val settings = repository.getGlobalSettings()
+                    runCatching {
+                        if (settings.protectionMode != previousMode)
+                            TimeStopAccessibilityService.notifyProtectionModeChanged(settings.protectionMode, settings.protectionModeGeneration)
+                        ScopeSyncCoordinator.get(context).notifyConfigurationChanged()
+                        com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(context)
+                    }.onFailure { reportSetup("ONBOARDING_CHECK_CONFIGURATION_NOTIFY") }
                 }
-            } else {
-                val live = withContext(Dispatchers.IO) {
-                    NonRootProtectionStatusRepository.readAccessibilityRuntimeSnapshot(context)
-                }
-                check(live.serviceConnected) { "accessibility_service_not_connected" }
-                check(live.usageAccessGranted) { "usage_stats_access_not_granted" }
-                accessibilityState = live
+                val confirmed = requested.copy(completedPhases = requested.completedPhases + OnboardingPhase.RULE_SAVED)
+                if (!onboardingRepository.save(confirmed)) code = "onboarding_saved_progress_failed"
+                confirmed
             }
-            val settingsBefore = withContext(Dispatchers.IO) { repository.getGlobalSettings() }
-            check(settingsBefore.protectionMode == mode || (!inspectingExisting &&
-                withContext(Dispatchers.IO) { repository.configuredPackages().isEmpty() })) {
-                "onboarding_mode_change_requires_settings"
-            }
-            val effectiveGlobal = if (state.globalDraftConfirmed) {
-                global
-            } else {
-                OnboardingGlobalDraft.from(settingsBefore)
-            }
-            val desiredSettings = settingsBefore.copy(
-                protectionMode = mode,
-                extensionEnabled = effectiveGlobal.extensionEnabled,
-                extensionSeconds = effectiveGlobal.extensionSeconds.coerceIn(
-                    RuleRepository.MIN_EXTENSION_SECONDS,
-                    RuleRepository.MAX_EXTENSION_SECONDS,
-                ),
-                extensionDailyLimit = ExtensionQuotaPolicy.normalizeDailyLimit(effectiveGlobal.extensionDailyLimit),
-                extensionSessionLimit = ExtensionQuotaPolicy.DEFAULT_SESSION_LIMIT,
-                exitWarningEnabled = effectiveGlobal.exitWarningEnabled,
-                fullScreenExitWarningEnabled = effectiveGlobal.fullScreenExitWarningEnabled,
-                exitWarningVibrationEnabled = effectiveGlobal.exitWarningVibrationEnabled,
-                usageMilestoneReminderEnabled = effectiveGlobal.usageMilestoneReminderEnabled,
-                limitEnforcementMode = effectiveGlobal.limitEnforcementMode,
-            )
-            check(inspectingExisting || withContext(Dispatchers.IO) { repository.saveGlobalSettings(desiredSettings) }) {
-                "global_settings_save_failed"
-            }
-            val savedSettings = withContext(Dispatchers.IO) { repository.getGlobalSettings() }
-            check(savedSettings.protectionMode == mode) { "protection_mode_changed" }
-            if (settingsBefore.protectionMode != mode) {
-                currentProtectionMode = savedSettings.protectionMode
-                TimeStopAccessibilityService.notifyProtectionModeChanged(
-                    savedSettings.protectionMode,
-                    savedSettings.protectionModeGeneration,
-                )
-            }
-            state = state.copy(
-                completedPhases = state.completedPhases + OnboardingPhase.MODE_SELECTED,
-                recentErrorSummary = null,
-            )
-            persistProgress()
-
-            val existing = withContext(Dispatchers.IO) { repository.getRule(pkg) }
-            val sameConfig = existing.copy(version = 0L) == draft.copy(version = 0L)
-            check(inspectingExisting || sameConfig || withContext(Dispatchers.IO) { repository.save(draft) }) {
-                "rule_save_failed"
-            }
-            val rereadRule = withContext(Dispatchers.IO) { repository.getRule(pkg) }
-            check((inspectingExisting || rereadRule.copy(version = 0L) == draft.copy(version = 0L)) &&
-                RuleActivationPolicy.hasEffectiveRule(rereadRule, currentGroup)) {
-                "saved_rule_readback_mismatch"
-            }
-            state = state.copy(completedPhases = state.completedPhases + OnboardingPhase.RULE_SAVED)
-            persistProgress()
-
-            withContext(Dispatchers.IO) {
-                repository.grantRuleAccess(pkg)
-            }
-
-            check(withContext(Dispatchers.IO) { repository.synchronizeAndVerifyRuleMirror() }) {
-                "rule_mirror_sync_or_readback_failed"
-            }
-            state = state.copy(completedPhases = state.completedPhases + OnboardingPhase.RULE_MIRROR_SYNCED)
-            persistProgress()
-
-            var scopeReady = false
-            when (mode) {
-                ProtectionMode.ACCESSIBILITY -> {
-                    val live = withContext(Dispatchers.IO) {
-                        NonRootProtectionStatusRepository.readAccessibilityRuntimeSnapshot(context)
-                    }
-                    check(live.serviceConnected) { "accessibility_service_not_connected" }
-                    check(live.usageAccessGranted) { "usage_stats_access_not_granted" }
-                    accessibilityState = live
-                    state = state.copy(completedPhases = state.completedPhases + OnboardingPhase.PROTECTION_READY)
-                    persistProgress()
-                }
-                ProtectionMode.XPOSED -> {
-                    val scopeResult = withTimeout(120_000L) {
-                        suspendCancellableCoroutine<com.liuml.apptimelimiter.xposedstatus.ScopeSyncResult> { continuation ->
-                            ScopeSyncCoordinator.get(context).syncNow { result ->
-                                if (continuation.isActive) continuation.resume(result)
-                            }
-                        }
-                    }
-                    check(scopeResult.errorMessage == null) {
-                        "xposed_scope_sync_failed:${scopeResult.errorMessage.orEmpty()}"
-                    }
-                    val beforeScopeRefresh = xposedStatusRepository.snapshot.value.revision
-                    xposedStatusRepository.refresh()
-                    val current = withTimeout(15_000L) {
-                        xposedStatusRepository.snapshot.first { snapshot ->
-                            snapshot.revision > beforeScopeRefresh && snapshot.connected && !snapshot.stale && pkg in snapshot.scopePackages
-                        }
-                    }
-                    check(current.apiVersion >= 102 && pkg in current.scopePackages) {
-                        "xposed_target_scope_not_confirmed"
-                    }
-                    scopeReady = true
-                    state = state.copy(
-                        completedPhases = state.completedPhases +
-                            OnboardingPhase.PROTECTION_READY + OnboardingPhase.TARGET_SCOPE_READY,
-                    )
-                    persistProgress()
-                }
-            }
-
-            val finalRule = withContext(Dispatchers.IO) { repository.getRule(pkg) }
-            val providerPrerequisitesMet = withContext(Dispatchers.IO) {
-                repository.verifyRuleProviderGrant(pkg)
-            }
-            val finalMirror = withContext(Dispatchers.IO) { repository.synchronizeAndVerifyRuleMirror() }
-            val readiness = if (mode == ProtectionMode.ACCESSIBILITY) {
-                val live = withContext(Dispatchers.IO) {
-                    NonRootProtectionStatusRepository.readAccessibilityRuntimeSnapshot(context)
-                }
-                accessibilityState = live
-                OnboardingReadiness(
-                    migrationReady = MigrationCoordinator.get(context).canInitializeRepositories(),
-                    ruleSaved = if (inspectingExisting) RuleActivationPolicy.hasEffectiveRule(finalRule, currentGroup)
-                        else finalRule.copy(version = 0L) == draft.copy(version = 0L),
-                    providerAccess = providerPrerequisitesMet,
-                    ruleMirror = finalMirror,
-                    protectionMode = mode,
-                    accessibilityConnected = live.serviceConnected,
-                    usageAccess = live.usageAccessGranted,
-                )
-            } else {
-                val live = xposedStatusRepository.snapshot.value
-                OnboardingReadiness(
-                    migrationReady = MigrationCoordinator.get(context).canInitializeRepositories(),
-                    ruleSaved = if (inspectingExisting) RuleActivationPolicy.hasEffectiveRule(finalRule, currentGroup)
-                        else finalRule.copy(version = 0L) == draft.copy(version = 0L),
-                    providerAccess = providerPrerequisitesMet,
-                    ruleMirror = finalMirror,
-                    protectionMode = mode,
-                    xposedApiAvailable = live.connected && !live.stale && live.apiVersion >= 102,
-                    targetInScope = scopeReady && pkg in live.scopePackages,
-                )
-            }
-            check(withContext(Dispatchers.IO) { repository.getGlobalSettings().protectionMode } == mode) { "protection_mode_changed" }
-            check(OnboardingPolicy.canComplete(readiness)) { "protection_readiness_verification_failed" }
-            val completed = state.copy(
-                status = OnboardingStatus.COMPLETED,
-                completedPhases = OnboardingPolicy.completedPhases(readiness),
-                recentErrorSummary = null,
-            )
-            check(withContext(Dispatchers.IO) { onboardingRepository.markCompleted(completed) }) {
-                "onboarding_completion_commit_failed"
-            }
-            state = completed
-            saveMessage = if (providerPrerequisitesMet) {
-                t("请打开目标应用，验证实际管控与 Provider 通信。首次启用 Hook 后可能需要强停并重开。", "Open the target to verify protection and Provider communication. First-time Hook activation may require a force-stop and restart.")
-            } else {
-                t("基础管控已可用，但 Provider 通道尚未确认。部分高级能力可能受限，可稍后在引导或设置中修复。", "Basic control is available, but the Provider channel is not confirmed. Some advanced capabilities may be limited; repair it later from setup or settings.")
-            }
-            saveMessageIsError = false
-            return true
+            state = saved
+            reportSetup(if (inspectOnly) "ONBOARDING_EXISTING_RULE_CHECKED" else "ONBOARDING_RULE_SAVED")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (error: Exception) {
-            if (error is CancellationException && error !is kotlinx.coroutines.TimeoutCancellationException) throw error
-            val summary = (error.message ?: error.javaClass.simpleName).take(220)
-            state = state.copy(
-                status = OnboardingStatus.NEEDS_REPAIR,
-                step = OnboardingStep.VERIFY,
-                recentErrorSummary = summary,
-            )
-            val persisted = withContext(Dispatchers.IO) { onboardingRepository.save(state) }
-            saveMessage = onboardingFailureText(context, if (persisted) summary else "onboarding_draft_save_failed")
-            saveMessageIsError = true
-            return false
+            code = onboardingErrorCode(error)
         } finally {
+            code?.let {
+                reportSetup(it.uppercase(java.util.Locale.ROOT))
+                saveFailureCode = it
+                saveMessage = onboardingFailureText(context, it)
+                saveMessageIsError = true
+            }
             saving = false
         }
     }
 
-    fun deferSetup() {
-        if (saving) return
-        if (state.status == OnboardingStatus.COMPLETED) {
-            onCompleted(state.targetPackageName.orEmpty(), false)
-            return
+    LaunchedEffect(state.step, ruleSaved, refreshRevision) {
+        if (state.step != OnboardingStep.VERIFY || saving) return@LaunchedEffect
+        if (!ruleSaved && state.saveOperation != null && state.targetPackageName != null) {
+            val pending = state
+            val recorded = withContext(Dispatchers.IO) {
+                val rule = pending.ruleDraft ?: return@withContext false
+                val mode = pending.selectedMode ?: return@withContext false
+                repository.recoverOnboardingSave(rule, mode,
+                    pending.globalDraft.takeIf { pending.globalDraftConfirmed }, pending.saveOperation)
+            }
+            if (recorded && state == pending) {
+                val restored = pending.copy(completedPhases = pending.completedPhases + OnboardingPhase.RULE_SAVED)
+                withContext(Dispatchers.IO) { onboardingRepository.save(restored) }
+                if (state == pending) state = restored
+                return@LaunchedEffect
+            }
         }
+        if (ruleSaved) try {
+            verifyProtection()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            reportSetup("ONBOARDING_CHECK_UNAVAILABLE")
+            saveMessage = onboardingFailureText(context, "onboarding_check_unavailable")
+            saveMessageIsError = true
+        }
+    }
+
+    fun exitSetup(keepDraft: Boolean) {
+        if (saving) return
         saving = true
-        val draft = state
+        val snapshot = state
         scope.launch {
             try {
-                check(withContext(Dispatchers.IO) { onboardingRepository.defer(draft) }) {
-                    "onboarding_draft_save_failed"
+                // Returning Home replaces this composable within the resumed Activity. Publish
+                // current ordinary protection before switching, including any recent revocation.
+                if (!keepDraft && ruleSaved && snapshot.selectedMode == ProtectionMode.ACCESSIBILITY) {
+                    verifyProtection()
                 }
-                onLater()
+                val ready = readiness?.let(OnboardingPolicy::canComplete) == true
+                val ok = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                    if (keepDraft || !ready) onboardingRepository.defer(snapshot)
+                    else onboardingRepository.markCompleted(snapshot)
+                }
+                if (!ok && keepDraft) error("onboarding_draft_save_failed")
+                if (!ok) reportSetup("ONBOARDING_SAVED_PROGRESS_FAILED")
+                if (keepDraft) onLater() else onCompleted(snapshot.targetPackageName.orEmpty(), false)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                saveMessage = onboardingFailureText(context, error.message.orEmpty())
+                saveMessage = onboardingFailureText(context, onboardingErrorCode(error))
                 saveMessageIsError = true
             } finally {
                 saving = false
@@ -595,10 +517,35 @@ internal fun OnboardingScreen(
         }
     }
 
+    fun deferSetup() {
+        if (saving) return
+        if (ruleSaved || state.status == OnboardingStatus.COMPLETED) exitSetup(false)
+        else showDeferConfirmation = true
+    }
+
+    if (showDeferConfirmation) {
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { showDeferConfirmation = false },
+            title = { Text(t("规则还未正式保存", "The rule has not been saved")) },
+            text = { Text(t("可继续完成保存，也可保留草稿并从设置恢复。", "Continue setup or keep the draft and resume it from Settings.")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeferConfirmation = false
+                    if (state.step == OnboardingStep.VERIFY) scope.launch { saveConfiguration() }
+                }) { Text(t("继续保存", "Continue saving")) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeferConfirmation = false; exitSetup(true) }) {
+                    Text(t("保留草稿并退出", "Keep draft and exit"))
+                }
+            },
+        )
+    }
+
     BackHandler {
         if (saving) return@BackHandler
         val previous = OnboardingPolicy.previous(state.step)
-        if (previous == null || state.sessionGeneration < 0L) deferSetup() else navigate(previous)
+        if (ruleSaved || previous == null || state.sessionGeneration < 0L) deferSetup() else navigate(previous)
     }
 
     val stepIndex = OnboardingStep.entries.indexOf(state.step).coerceAtLeast(0)
@@ -647,7 +594,8 @@ internal fun OnboardingScreen(
                     accessibilityState = accessibilityState,
                     rootStatus = rootStatus,
                     rootEnabled = rootEnhancementEnabled,
-                    canEnableRoot = selectedMode == currentProtectionMode,
+                    canEnableRoot = selectedMode == currentProtectionMode && existingPackages.isEmpty() &&
+                        state.entryMode != OnboardingEntryMode.EXISTING_CONFIGURATION,
                     onRequestRoot = { if (!rootRequestInFlight) scope.launch { requestRootEnhancement() } },
                     onOpenAccessibility = {
                         runCatching {
@@ -674,7 +622,8 @@ internal fun OnboardingScreen(
                         scope.launch {
                             val prerequisitesMet = try {
                                 withContext(Dispatchers.IO) {
-                                    repository.grantRuleAccess(packageName)
+                                    if (state.entryMode != OnboardingEntryMode.EXISTING_CONFIGURATION)
+                                        repository.grantRuleAccess(packageName)
                                     repository.verifyRuleProviderGrant(packageName)
                                 }
                             } catch (cancelled: CancellationException) {
@@ -702,6 +651,8 @@ internal fun OnboardingScreen(
                             state.copy(
                                 targetPackageName = app.packageName,
                                 ruleDraft = state.ruleDraft?.takeIf { it.packageName == app.packageName },
+                                baselineRuleVersion = state.baselineRuleVersion.takeIf { state.targetPackageName == app.packageName },
+                                saveOperation = null,
                                 completedPhases = state.completedPhases - OnboardingPhase.RULE_SAVED,
                                 recentErrorSummary = null,
                             ),
@@ -744,15 +695,42 @@ internal fun OnboardingScreen(
                     target = selectedApp,
                     saving = saving,
                     ::t,
-                    onRetry = { scope.launch { if (saveAndVerify()) Unit } },
-                    onEdit = { navigate(OnboardingStep.REVIEW) },
+                    readiness = readiness?.let { checks ->
+                        if (selectedMode != ProtectionMode.XPOSED) checks else checks.copy(
+                            xposedApiAvailable = xposedSnapshot.connected && !xposedSnapshot.stale && xposedSnapshot.apiVersion >= 102,
+                            targetInScope = xposedSnapshot.connected && !xposedSnapshot.stale &&
+                                state.targetPackageName in xposedSnapshot.scopePackages,
+                        )
+                    },
+                    targetContact = targetContact,
+                    onRetry = {
+                        if (ruleSaved) scope.launch {
+                            try {
+                                xposedStatusRepository.refresh()
+                                verifyProtection(requestScope = true)
+                            }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) {
+                                saveMessage = onboardingFailureText(context, "onboarding_check_unavailable")
+                                saveMessageIsError = true
+                            }
+                        } else scope.launch { saveConfiguration() }
+                    },
+                    onEdit = {
+                        if (saveFailureCode in setOf("onboarding_rule_conflict", "onboarding_group_conflict", "onboarding_mode_conflict", "onboarding_settings_conflict")) {
+                            saveState(state.copy(step = OnboardingStep.MODE, selectedMode = currentProtectionMode,
+                                targetPackageName = null, ruleDraft = null, baselineRuleVersion = null,
+                                baselineModeGeneration = null, baselineGlobal = null, saveOperation = null, recentErrorSummary = null))
+                            refreshRevision++
+                        } else navigate(OnboardingStep.REVIEW)
+                    },
                     onOpenTarget = {
                         val pkg = state.targetPackageName.orEmpty()
                         try {
                             val launch = context.packageManager.getLaunchIntentForPackage(pkg)
                                 ?: throw android.content.ActivityNotFoundException()
                             context.startActivity(launch)
-                            onCompleted(pkg, true)
+                            refreshRevision++
                         } catch (_: android.content.ActivityNotFoundException) {
                             saveMessage = t("目标应用无法启动。请检查是否仍已安装，或返回主界面。", "Could not open the target app. Check that it is still installed or return to home.")
                             saveMessageIsError = true
@@ -761,7 +739,7 @@ internal fun OnboardingScreen(
                             saveMessageIsError = true
                         }
                     },
-                    onHome = { onCompleted(state.targetPackageName.orEmpty(), false) },
+                    onHome = { exitSetup(false) },
                 )
             }
             }
@@ -791,8 +769,7 @@ internal fun OnboardingScreen(
                                     }
                                     OnboardingStep.MODE -> persistSelectedMode()
                                     OnboardingStep.PERMISSION -> {
-                                        if (permissionReady) navigate(OnboardingStep.TARGET)
-                                        else saveMessage = t("所需授权尚未就绪；请完成授权并重新检测。", "Required access is not ready. Grant it, then check again.")
+                                        navigate(OnboardingStep.TARGET)
                                     }
                                     OnboardingStep.TARGET -> {
                                         val pkg = state.targetPackageName
@@ -820,16 +797,17 @@ internal fun OnboardingScreen(
                                             navigate(OnboardingStep.REVIEW)
                                         }
                                     }
-                                    OnboardingStep.REVIEW -> scope.launch { saveAndVerify() }
+                                    OnboardingStep.REVIEW -> saveConfiguration()
                                     OnboardingStep.VERIFY -> Unit
                                 }
                             }
                         },
-                        enabled = initialSettingsReady && !saving && (state.step != OnboardingStep.PERMISSION || permissionReady),
+                        enabled = initialSettingsReady && !saving,
                         modifier = Modifier.weight(1f),
                     ) {
                         Text(when (state.step) {
-                            OnboardingStep.REVIEW -> t("保存并验证", "Save and verify")
+                            OnboardingStep.REVIEW -> if (state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION)
+                                t("检查已有规则", "Check existing rule") else t("保存规则", "Save rule")
                             else -> t("继续", "Continue")
                         })
                     }
@@ -1233,8 +1211,8 @@ private fun ReviewStep(
             if (global.usageMilestoneReminderEnabled) add(t("半小时", "30-minute"))
         }.ifEmpty { listOf(t("关闭", "Off")) }.joinToString("、"))
         ReviewLine(t("授权", "Access"), if (permissionReady) t("当前模式基础授权已就绪", "Basic access for the selected mode is ready") else t("尚未就绪；保存后仍不会标记完成", "Not ready; setup will not be marked complete"))
-        Text(if (compatibilityBranch) t("确认后重新核验已有规则、镜像和基础保护条件；必要时请求作用域。Provider 实际通信仍需打开目标应用验证。", "Confirmation checks existing rules, mirror and basic prerequisites, requesting scope if needed. Actual Provider communication requires opening the target.")
-            else t("确认后会保存规则并校验 Provider、镜像和所选保护链路。LSPosed 会请求目标作用域；若中途失败，已成功的阶段会保留，稍后可重试。", "After confirmation, rules, Provider access, mirror, and protection are verified. LSPosed scope is requested. Successful stages are retained if a later stage fails."), style = MaterialTheme.typography.bodySmall)
+        Text(if (compatibilityBranch) t("只读检查已有规则与管控条件。", "Review existing rules and protection without editing them.")
+            else t("确认后先保存规则。下一步可以单独检查所选模式的权限和运行状态。", "Confirmation saves the rule first. Check permissions and runtime status separately in the next step."), style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -1245,56 +1223,53 @@ private fun VerifyStep(
     target: InstalledApp?,
     saving: Boolean,
     t: (String, String) -> String,
+    readiness: OnboardingReadiness?,
+    targetContact: Boolean,
     onRetry: () -> Unit,
     onEdit: () -> Unit,
     onOpenTarget: () -> Unit,
     onHome: () -> Unit,
 ) {
-    val completed = state.status == OnboardingStatus.COMPLETED
+    val saved = OnboardingPhase.RULE_SAVED in state.completedPhases
+    val ready = readiness?.let(OnboardingPolicy::canComplete) == true
+    val inspecting = state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            if (completed) t("基础设置已检查", "Basic setup checked") else t("保存并检查运行链路", "Save and verify the protection path"),
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-        )
-        Text(t("规则、镜像和所选模式的基础运行条件会分别复核；Provider、Root 等高级能力单独展示，不会阻断基础引导完成。", "Rules, the mirror and the selected mode's basic runtime conditions are verified separately. Provider and Root are shown as independent capabilities and do not block basic setup completion."))
-        listOf(
-            OnboardingPhase.MODE_SELECTED to t("保护方式已保存", "Protection method saved"),
-            OnboardingPhase.RULE_SAVED to if (state.entryMode == OnboardingEntryMode.EXISTING_CONFIGURATION)
-                t("已有目标规则已读回核对", "Existing target rule read back and checked")
-                else t("目标规则已写入并读回", "Target rule saved and read back"),
-            OnboardingPhase.PROVIDER_ACCESS_GRANTED to t("Provider 系统访问条件已检查（实际通信待目标确认）", "Provider system access checked (actual communication requires the target)"),
-            OnboardingPhase.RULE_MIRROR_SYNCED to t("规则镜像已同步并核对", "Rule mirror synchronized and checked"),
-            OnboardingPhase.PROTECTION_READY to if (selectedMode == ProtectionMode.XPOSED) t("LSPosed API 状态已核验", "LSPosed API status verified") else t("无障碍连接和 Usage Stats 已核验", "Accessibility connection and Usage access verified"),
-        ).forEach { (phase, label) ->
-            OnboardingStatusLine(label, if (phase in state.completedPhases) t("已完成", "Done") else t("待完成", "Pending"), phase in state.completedPhases)
+        Text(t("保存与管控检查", "Save and protection checks"),
+            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        @Composable fun checkLine(label: String, value: Boolean?) {
+            OnboardingStatusLine(label, when (value) {
+                true -> t("已确认", "Confirmed")
+                false -> t("未就绪", "Not ready")
+                null -> t("待检查", "Pending")
+            }, value == true)
         }
-        OnboardingStatusLine(
-            t("Provider 实际通信", "Provider communication"),
-            if (OnboardingPhase.PROVIDER_ACCESS_GRANTED in state.completedPhases) {
-                t("系统访问条件已确认；实际通信待目标应用验证", "System access prerequisites confirmed; target communication still needs verification")
-            } else {
-                if (completed) t("基础条件已通过，通信待修复；PIN、分组共享状态、决策页等依赖通道的能力可能受限。", "Basic checks passed; communication needs repair. PIN, shared group state and decision gates may be limited.")
-                else t("通信尚未确认；基础管控是否就绪仍以各检查项为准。", "Communication is not confirmed. Basic readiness still depends on the checks above.")
-            },
-            false,
-        )
+        checkLine(if (inspecting) t("已有规则只读核对", "Existing rule checked read-only")
+            else t("正式规则已保存", "Rule saved"), saved)
+        checkLine(t("基础管控就绪", "Basic protection ready"), readiness?.let { ready })
+        if (readiness?.ruleSaved == false) Text(t("当前规则已变更或停用，请在首页核对。", "The current rule was changed or disabled. Check it on Home."))
         if (selectedMode == ProtectionMode.XPOSED) {
-            OnboardingStatusLine(t("目标已加入 LSPosed 作用域", "Target is in LSPosed scope"), if (OnboardingPhase.TARGET_SCOPE_READY in state.completedPhases) t("已确认", "Confirmed") else t("待确认", "Pending"), OnboardingPhase.TARGET_SCOPE_READY in state.completedPhases)
+            checkLine(t("LSPosed 模块状态", "LSPosed status"), readiness?.xposedApiAvailable)
+            checkLine(t("目标应用作用域", "Target scope"), readiness?.targetInScope)
+            checkLine(t("Provider 系统授权", "Provider permission"), readiness?.providerAccess)
+            checkLine(t("目标应用实际读取 Provider", "Target actually read from Provider"), readiness?.let { targetContact })
+            checkLine(t("规则镜像", "Rule mirror"), readiness?.ruleMirror)
+        } else {
+            checkLine(t("无障碍服务已连接", "Accessibility connected"), readiness?.accessibilityConnected)
+            checkLine(t("使用情况访问已授权", "Usage access granted"), readiness?.usageAccess)
         }
-        if (target == null) OnboardingNotice(t("目标应用当前不可用，请返回重新选择。", "The target app is unavailable. Go back and select it again."), true)
-        if (saving) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                CircularProgressIndicator(Modifier.size(22.dp))
-                Text(t("正在保存并核验…", "Saving and verifying…"))
+        if (saved && !ready)
+            Text(t("可直接返回首页。待授权或检查失败不会撤销已保存的规则。", "You can return Home. Pending permissions or checks do not undo a saved rule."))
+        if (target == null) OnboardingNotice(t("目标应用当前不可用。", "The target app is unavailable."), true)
+        if (saving) CircularProgressIndicator(Modifier.size(22.dp))
+        if (saved) {
+            OutlinedButton(onClick = onHome, enabled = !saving) { Text(t("返回首页", "Return to Home")) }
+            Button(onClick = onRetry, enabled = !saving) { Text(t("重新检查管控", "Check protection again")) }
+            if (target != null) TextButton(onClick = onOpenTarget, enabled = !saving) {
+                Text(t("打开目标验证，返回后查看结果", "Open target and return to check results"))
             }
-        }
-        if (completed) {
-            Button(onClick = onOpenTarget, enabled = target != null) { Text(t("打开目标应用体验", "Open target app")) }
-            OutlinedButton(onClick = onHome) { Text(t("返回主界面", "Return to home")) }
         } else {
             OutlinedButton(onClick = onEdit, enabled = !saving) { Text(t("返回修改", "Back to edit")) }
-            Button(onClick = onRetry, enabled = !saving && target != null) { Text(t("重试保存与验证", "Retry save and verification")) }
+            Button(onClick = onRetry, enabled = !saving && target != null) { Text(t("重试保存规则", "Retry saving the rule")) }
         }
     }
 }
@@ -1418,9 +1393,28 @@ private fun ruleSummary(rule: AppRule?, t: (String, String) -> String): String {
     return values.ifEmpty { listOf(t("未启用管控功能", "No control enabled")) }.joinToString(" · ")
 }
 
+private fun onboardingErrorCode(error: Exception): String =
+    error.message?.takeIf { it in setOf(
+        "target_not_selected", "target_not_installed_or_not_launchable", "target_not_third_party",
+        "target_has_no_launcher_activity", "protection_mode_not_selected", "rule_not_configured",
+        "onboarding_draft_save_failed", "onboarding_group_conflict", "onboarding_rule_conflict",
+        "onboarding_mode_conflict", "onboarding_settings_conflict", "onboarding_control_locked", "onboarding_invalid_rule", "onboarding_storage_failed",
+        "onboarding_readback_failed",
+    ) } ?: "onboarding_check_unavailable"
+
 private fun onboardingFailureText(context: Context, reason: String): String {
     val english = UiLanguage.isEnglish(context)
     val message = when {
+        reason == "onboarding_group_conflict" -> "该应用已加入分组。请从首页检查分组，或在引导中选择其他应用。" to "The app joined a group. Review it on Home or choose another app."
+        reason == "onboarding_rule_conflict" -> "目标规则已被修改。引导未覆盖它，请重新选择并核对规则。" to "The target rule changed. It was kept. Re-select it to review."
+        reason == "onboarding_control_locked" -> "管控锁已启用。请在首页通过验证后编辑规则，引导可只读检查已有规则。" to "Control Lock is enabled. Edit through Home after verification, or use the guide to review existing rules."
+        reason == "onboarding_settings_conflict" -> "首页设置已变更。引导未覆盖这些设置，请重新核对。" to "Settings were changed on Home. Setup kept them. Review before continuing."
+        reason == "onboarding_mode_conflict" -> "保护方式已变化。请在首页设置中核对当前模式。" to "The protection mode changed. Review it in Settings."
+        reason == "onboarding_storage_failed" -> "规则写入失败，尚未确认保存。可重试。" to "Writing failed. Saving is unconfirmed. You can retry."
+        reason == "onboarding_readback_failed" -> "写入后读回未通过。请核对当前规则。" to "The written rule could not be verified. Check the current rule."
+        reason == "onboarding_invalid_rule" -> "请启用有效的个人规则后再保存。" to "Enable a valid personal rule before saving."
+        reason == "onboarding_saved_progress_failed" -> "正式规则已保存，引导进度更新失败。下次进入会从保存回执恢复。" to "The rule was saved. Setup progress could not be updated and will recover from the receipt."
+        reason == "onboarding_check_unavailable" -> "暂时无法完成管控检查。已保存的规则会保留。" to "Protection checks are unavailable. Saved rules are retained."
         reason.startsWith("onboarding_draft_save_failed") -> "引导进度未保存，请重试；当前页面和草稿已保留。" to "Setup progress was not saved. Your page and draft are retained; retry."
         reason.startsWith("unsupported_onboarding_schema") || reason.startsWith("onboarding_state_corrupt") -> "引导记录需要修复，已保留原始记录；请勿覆盖或清空应用数据。" to "Setup storage needs repair. The original record was preserved."
         reason.startsWith("onboarding_mode_change_requires_settings") -> "已有规则使用另一种保护方式。请返回保护方式步骤使用当前模式，或在设置中手动切换全局模式。" to "Existing rules use another protection method. Go back to use the current mode or switch it explicitly in Settings."

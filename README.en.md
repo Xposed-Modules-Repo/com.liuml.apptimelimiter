@@ -1,8 +1,13 @@
 # Time Stop
 
-[简体中文](README.md) · [Download 0.11.27](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/66-0.11.27) · [LSPosed module](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [Support development](README.md#支持开发)
+[简体中文](README.md) · [Download 0.11.28](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/67-0.11.28) · [LSPosed module](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [Support development](README.md#支持开发)
 
 Time Stop lets you control how long and how often you use Android apps. Set a daily budget, a per-session limit, a launch cap, or a weekly schedule. Apps in a group can share one budget. For example, give your video apps 30 minutes combined, limit each session to 10 minutes, and block them on weekday evenings.
+
+## New in 0.11.28
+
+- First-run setup reports saved rules separately from protection readiness. After granting permissions, recheck without saving the rule again.
+- Modern no longer starts legacy migration. An in-place update from Modern retains rules, groups, and settings. Configuration import and export are still available.
 
 ## New in 0.11.27
 
@@ -31,7 +36,7 @@ Time Stop lets you control how long and how often you use Android apps. Set a da
 2. Choose LSPosed or Accessibility protection in Time Stop and follow the in-app setup.
 3. For LSPosed, enable the module and select the managed apps in its scope. Force-stop and reopen those apps after installing or updating.
 
-Users migrating from the legacy entry point should follow the applicable two-stage migration instructions. The Obtainium source is `https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter`.
+This version no longer imports legacy migration data. If you still use the legacy build, follow the previous migration procedure with [the previous Modern release](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/66-0.11.27) first. The Obtainium source is `https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter`.
 
 ## Star or send feedback
 

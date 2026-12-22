@@ -1,0 +1,2 @@
+Fixed a false save error during first-run setup. Saved rules and protection readiness are shown separately.
+Removed legacy migration. In-place Modern updates retain rules, groups, and settings. Configuration backup import and export remain available.

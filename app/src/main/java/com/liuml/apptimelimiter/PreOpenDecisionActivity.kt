@@ -163,7 +163,8 @@ class PreOpenDecisionActivity : Activity() {
                 } else {
                     val code = result?.getString(RuleContract.KEY_GATE_RESULT_CODE)
                     if (code != null && code != "UNAVAILABLE") requestId = ""
-                    if (result == null || result.getString("reason") == "migration_not_ready") {
+                    val reason = result?.getString("reason")
+                    if (result == null || reason == "migration_not_ready" || reason == "authority_not_ready") {
                         showFailure(if (english) "Time Stop could not verify this session." else "时停暂时无法校验本次使用。")
                     } else {
                         panel?.setActionState(false, PreOpenPanelFactory.feedback(code, english))

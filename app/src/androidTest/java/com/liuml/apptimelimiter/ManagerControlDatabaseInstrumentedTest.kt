@@ -277,15 +277,6 @@ class ManagerControlDatabaseInstrumentedTest {
         assertTrue(db.pendingDiagnostics().isEmpty())
     }
 
-    @Test fun migrationMarkerNeverReimportsLegacyState() {
-        val legacy = context.getSharedPreferences(ControlRuntimeStore.PREFS_NAME, Context.MODE_PRIVATE)
-        assertTrue(legacy.edit().putString("should-not-import", "old").commit())
-        db.closeForTests()
-        db = ManagerControlDatabase(context, "$prefix.db") { enabled }
-        assertFalse(db.preferences(ControlRuntimeStore.PREFS_NAME).contains("should-not-import"))
-        assertEquals("old", legacy.getString("should-not-import", null))
-    }
-
     @Test fun rebootInvalidatesPersistedChallengeAndAllowance() {
         prepare(); complete()
         ParentAuthStore.initializeForTests(db, 8)
@@ -306,32 +297,6 @@ class ManagerControlDatabaseInstrumentedTest {
             assertTrue("No lock inversion or starvation", results.none { it.isCancelled })
             assertTrue(results.all { it.get() == "incident" })
         } finally { pool.shutdownNow() }
-    }
-
-    @Test fun initialMigrationImportsBothNamespacesAndDoesNotDoubleWrite() {
-        db.closeForTests()
-        base.deleteDatabase("$prefix.db")
-        val legacyRuntime = context.getSharedPreferences(ControlRuntimeStore.PREFS_NAME, Context.MODE_PRIVATE)
-        assertNotNull(ControlRuntimeStore(legacyRuntime, 7).claim(token, "migrated", now()))
-        val legacyAuth = context.getSharedPreferences("parent_auth_runtime", Context.MODE_PRIVATE)
-        assertTrue(legacyAuth.edit().putString("quota_day", java.time.LocalDate.now().toString())
-            .putInt("quota_count", 1).commit())
-        val original = legacyRuntime.all.toMap()
-        db = ManagerControlDatabase(context, "$prefix.db") { enabled }
-        assertEquals("migrated", runtime.read(token, now())?.incident)
-        ParentAuthStore.initializeForTests(db, 7)
-        assertEquals(1, ParentAuthStore.usedToday(wall()))
-        assertEquals(3, ParentAuthStore.dailyLimit())
-        assertFalse(ParentAuthStore.quotaExhausted(wall(), now()))
-        assertTrue(runtime.transition(token, "migrated", ControlRuntimeState.WAITING_PARENT_AUTH, now()))
-        // A complete migration reclaims the legacy stores: keeping them would let a rebuilt database
-        // "restore" stale values over the migrated ones (A4 §C5). The data itself must still be
-        // reachable through the database — asserted above and re-checked here after the cleanup.
-        assertTrue("legacy runtime prefs must be reclaimed after a complete migration", legacyRuntime.all.isEmpty())
-        assertTrue("legacy parent-auth prefs must be reclaimed after a complete migration", legacyAuth.all.isEmpty())
-        assertEquals("migrated", runtime.read(token, now())?.incident)
-        assertEquals(1, ParentAuthStore.usedToday(wall()))
-        assertTrue("migration kept the imported rows exactly once", original.isNotEmpty())
     }
 
     @Test fun queuedCallerTimestampCannotExpireOrReplaceTheCurrentOwner() {
@@ -356,14 +321,40 @@ class ManagerControlDatabaseInstrumentedTest {
         assertNull("Actual monotonic clock rollback must still fail closed", store.read(token, 150L))
     }
 
-    @Test fun closedMigrationGateDoesNotReadRepositoryOrOpenDatabase() {
+    @Test fun modernDatabaseLeavesRetiredPreferenceFilesUntouched() {
+        val retired = setOf(ControlRuntimeStore.PREFS_NAME, "parent_auth_runtime")
+        retired.forEach { context.getSharedPreferences(it, Context.MODE_PRIVATE).edit().putInt("probe", 17).commit() }
+        val guarded = object : ContextWrapper(context) {
+            override fun getApplicationContext(): Context = this
+            override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+                check(name !in retired) { "Retired file read" }
+                return super.getSharedPreferences(name, mode)
+            }
+            override fun deleteSharedPreferences(name: String): Boolean {
+                check(name !in retired) { "Retired file deleted" }
+                return super.deleteSharedPreferences(name)
+            }
+        }
+        val freshName = "${prefix}_modern.db"
+        try {
+            val modern = ManagerControlDatabase(guarded, freshName, authorityReady = { true }, diagnosticsEnabled = { false })
+            try {
+                retired.forEach {
+                    assertTrue(modern.preferences(it).all.isEmpty())
+                    assertEquals(17, context.getSharedPreferences(it, Context.MODE_PRIVATE).getInt("probe", -1))
+                }
+            } finally { modern.closeForTests() }
+        } finally { base.deleteDatabase(freshName) }
+    }
+
+    @Test fun closedAuthorityGateDoesNotReadRepositoryOrOpenDatabase() {
         val blockedName = "${prefix}_blocked.db"
         var callbackRead = false
         val before = preferenceNames.toSet()
         try {
-            ManagerControlDatabase(context, blockedName, migrationReady = { false },
+            ManagerControlDatabase(context, blockedName, authorityReady = { false },
                 diagnosticsEnabled = { callbackRead = true; true })
-            fail("Migration gate must fail closed")
+            fail("Authority gate must fail closed")
         } catch (_: IllegalStateException) { }
         assertFalse(callbackRead)
         assertEquals(before, preferenceNames)

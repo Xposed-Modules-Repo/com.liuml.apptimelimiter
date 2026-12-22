@@ -23,14 +23,9 @@ object UpdateChecker {
         failure = { UpdateCheckResult.Error(it.message ?: "更新检查失败，请重试") },
     )
     private val requests = runner("github-update-check")
-    private val migrationRequests = runner("github-modern-upgrade-check")
     fun isChecking(): Boolean = requests.isRunning()
     fun check(context: Context, callback: (UpdateCheckResult) -> Unit) {
         requests.check(operation = { requestLatestRelease(isEnglish(context)) }, callback = callback)
-    }
-
-    fun checkModernUpgrade(context: Context, callback: (UpdateCheckResult) -> Unit) {
-        migrationRequests.check(operation = { requestModernMigrationRelease(isEnglish(context)) }, callback = callback)
     }
 
     fun download(context: Context, release: ReleaseInfo): Long {
@@ -110,24 +105,6 @@ object UpdateChecker {
             } else {
                 UpdateCheckResult.UpToDate(info.version)
             }
-        } finally {
-            connection.disconnect()
-        }
-    }
-
-    private fun requestModernMigrationRelease(english: Boolean): UpdateCheckResult {
-        val connection = (URL(RELEASES_API).openConnection() as HttpURLConnection).apply {
-            requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 15_000
-            setRequestProperty("Accept", "application/vnd.github+json")
-            setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-            setRequestProperty("User-Agent", "AppTimeLimiter/${BuildConfig.VERSION_NAME}")
-        }
-        return try {
-            if (connection.responseCode !in 200..299) error("GitHub HTTP ${connection.responseCode}")
-            val releases = JSONArray(readBoundedText(connection, MAX_RELEASE_RESPONSE_BYTES))
-            selectModernMigrationRelease(releases, english)
         } finally {
             connection.disconnect()
         }

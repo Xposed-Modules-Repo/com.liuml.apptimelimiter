@@ -27,7 +27,7 @@ class PreOpenGateDatabaseInstrumentedTest {
             return base.getSharedPreferences(isolated, mode)
         }
     }
-    private fun open() = ManagerControlDatabase(ctx, "$prefix.db", migrationReady = { true }, diagnosticsEnabled = { false })
+    private fun open() = ManagerControlDatabase(ctx, "$prefix.db", authorityReady = { true }, diagnosticsEnabled = { false })
     private var db = open()
     private val day = LocalDate.of(2026, 11, 17)
     private fun ticket(pkg: String = "test.gate", wait: Long = 0L, limit: Int? = null) =

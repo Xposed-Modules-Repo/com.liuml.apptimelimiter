@@ -17,10 +17,7 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface
 
 /**
- * Modern API entry used by LSPosed 2.x/API 100+.
- *
- * The legacy entry remains packaged for frameworks that do not recognize Modern Xposed metadata.
- * Both entries install the same RuntimeLimiter and differ only in their framework adapters.
+ * Modern API entry for LSPosed. It installs the shared RuntimeLimiter and reads the remote rule mirror.
  */
 class ModernAppTimeLimitHook : XposedModule() {
     private var processName = ""

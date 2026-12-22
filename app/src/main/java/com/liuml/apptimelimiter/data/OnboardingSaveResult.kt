@@ -1,0 +1,5 @@
+package com.liuml.apptimelimiter.data
+
+internal enum class OnboardingSaveResult {
+    SAVED, GROUP_CONFLICT, RULE_CONFLICT, MODE_CONFLICT, SETTINGS_CONFLICT, CONTROL_LOCKED, INVALID_RULE, STORAGE_FAILED, READBACK_FAILED,
+}

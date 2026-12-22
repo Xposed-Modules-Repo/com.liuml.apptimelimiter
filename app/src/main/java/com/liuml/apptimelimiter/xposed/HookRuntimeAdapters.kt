@@ -2,7 +2,6 @@ package com.liuml.apptimelimiter.xposed
 
 import android.content.SharedPreferences
 import com.liuml.apptimelimiter.core.SessionReplanPolicy
-import de.robv.android.xposed.XSharedPreferences
 
 internal interface RulePreferences {
     fun reload()
@@ -37,34 +36,6 @@ internal fun RulePreferences.hasPreOpenGate(packageName: String): Boolean {
             getBoolean("${groupPrefix}pre_open_wait_enabled", false)
         )
     return individualEnabled || groupEnabled
-}
-
-internal class LegacyRulePreferences(
-    private val preferences: XSharedPreferences,
-) : RulePreferences {
-    init {
-        preferences.makeWorldReadable()
-        runCatching(preferences::reload)
-    }
-
-    override fun reload() {
-        preferences.reload()
-    }
-
-    override fun getBoolean(key: String, defaultValue: Boolean): Boolean =
-        preferences.getBoolean(key, defaultValue)
-
-    override fun getLong(key: String, defaultValue: Long): Long =
-        preferences.getLong(key, defaultValue)
-
-    override fun getInt(key: String, defaultValue: Int): Int =
-        preferences.getInt(key, defaultValue)
-
-    override fun getString(key: String, defaultValue: String?): String? =
-        preferences.getString(key, defaultValue)
-
-    override fun getStringSet(key: String, defaultValue: Set<String>): Set<String>? =
-        preferences.getStringSet(key, defaultValue)
 }
 
 internal class ModernRulePreferences(

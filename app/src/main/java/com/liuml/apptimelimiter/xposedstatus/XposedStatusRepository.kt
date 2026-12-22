@@ -5,7 +5,6 @@ import android.os.Handler
 import android.os.Looper
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import com.liuml.apptimelimiter.data.RuleRepository
-import com.liuml.apptimelimiter.migration.MigrationStorageGate
 import io.github.libxposed.service.XposedService
 import io.github.libxposed.service.XposedServiceHelper
 import java.util.concurrent.Executors
@@ -179,7 +178,7 @@ class XposedStatusRepository private constructor() {
         serviceExecutor.execute {
             if (!serviceSession.isCurrent(adapter)) return@execute
             runCatching {
-                if (!MigrationStorageGate.maySynchronizeMirror(context)) return@runCatching
+                if (!com.liuml.apptimelimiter.AuthorityStartup.storageReady) return@runCatching
                 val values = RuleRepository(context).hookRuleSnapshot()
                 if (!serviceSession.isCurrent(adapter)) return@runCatching
                 adapter.replaceRemotePreferences(RuleRepository.PREFS_NAME, values)

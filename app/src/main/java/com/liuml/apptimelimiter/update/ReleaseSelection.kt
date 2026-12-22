@@ -1,7 +1,6 @@
 package com.liuml.apptimelimiter.update
 
 import java.net.URI
-import org.json.JSONArray
 
 internal const val OFFICIAL_REPOSITORY_URL = "https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter"
 
@@ -64,28 +63,4 @@ private fun versionParts(value: String): List<Int> {
         .substringBefore('-')
         .split('.')
         .map { part -> part.takeWhile(Char::isDigit).toIntOrNull() ?: 0 }
-}
-
-/** The migration build (52) hands off to a stable Modern APK, never to another migration APK. */
-internal fun selectModernMigrationRelease(releases: JSONArray, english: Boolean): UpdateCheckResult {
-    val candidates = (0 until releases.length()).mapNotNull { releases.optJSONObject(it) }
-        .filter { isStableRelease(it.optBoolean("draft"), it.optBoolean("prerelease")) }
-        .filter { (it.optString("tag_name").substringBefore('-').toIntOrNull() ?: 0) > 52 }
-        .sortedByDescending { it.optString("tag_name").substringBefore('-').toIntOrNull() ?: 0 }
-    for (release in candidates) {
-        val assets = release.optJSONArray("assets") ?: continue
-        val asset = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }.firstOrNull {
-            val name = it.optString("name").lowercase()
-            isPublishableApkAsset(name) && "migration" !in name && "legacy" !in name &&
-                isTrustedReleaseAssetUrl(it.optString("browser_download_url"))
-        } ?: continue
-        return UpdateCheckResult.Available(ReleaseInfo(
-            version = release.getString("tag_name"),
-            pageUrl = release.optString("html_url", OFFICIAL_REPOSITORY_URL),
-            notes = release.optString("body"),
-            apkName = asset.getString("name"),
-            apkDownloadUrl = asset.getString("browser_download_url"),
-        ))
-    }
-    return UpdateCheckResult.Error(if (english) "No compatible stable Modern APK is available" else "暂未找到兼容的 Modern 正式版安装包，请稍后重试")
 }

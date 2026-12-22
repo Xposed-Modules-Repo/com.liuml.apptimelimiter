@@ -198,8 +198,6 @@ import com.liuml.apptimelimiter.core.VersionAnnouncementPolicy
 import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.localization.SupportedLanguage
 import com.liuml.apptimelimiter.localization.UiText
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
-import com.liuml.apptimelimiter.migration.MigrationState
 import com.liuml.apptimelimiter.nonroot.NonRootProtectionStatusRepository
 import com.liuml.apptimelimiter.nonroot.AccessibilityRuntimeState
 import com.liuml.apptimelimiter.nonroot.NonRootHealthSnapshot
@@ -334,61 +332,18 @@ private inline fun <T> withWebDavCredentials(saved: SavedWebDavConfig, block: (W
 }
 
 @Composable
-private fun MigrationGateScreen(
-    state: MigrationState,
-    onRetry: () -> Unit,
-) {
+private fun AuthorityFailureScreen(onRetry: () -> Unit) {
     val english = Locale.getDefault().language.equals("en", ignoreCase = true)
-    val legacy = BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED
-    Surface(modifier = Modifier.fillMaxSize()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 28.dp, vertical = 48.dp),
-            verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            MaterialText(
-                text = if (legacy && english) {
-                    "Upgrade data is not ready"
-                } else if (legacy) {
-                    "需要准备升级数据"
-                } else if (english) {
-                    "Legacy data migration failed"
-                } else {
-                    "无法完成旧版数据迁移"
-                },
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(14.dp))
-            MaterialText(
-                text = if (legacy && english) {
-                    "Enable Time Stop in LSPosed, then force stop and reopen Time Stop. The Modern upgrade will remain unavailable until the migration capsule is ready."
-                } else if (legacy) {
-                    "请确认 LSPosed 中已启用时停，然后强制停止并重新打开时停。迁移完成前不会提供 Modern 版本升级。"
-                } else if (english) {
-                    "This installation was upgraded from an older version, but no valid migration capsule from 0.11.13 was found. Initialization has stopped to prevent empty data from replacing rules, language settings, or Control Lock state."
-                } else {
-                    "当前安装来自旧版本，但没有找到由 0.11.13 生成的迁移数据。为避免规则、语言或管控锁被空数据覆盖，时停已停止初始化。"
-                },
-                style = MaterialTheme.typography.bodyLarge,
-                textAlign = TextAlign.Center,
-            )
-            if (state is MigrationState.Failed) {
-                Spacer(Modifier.height(12.dp))
-                MaterialText(
-                    text = "${if (english) "Details" else "诊断"}：${state.reason.take(180)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    textAlign = TextAlign.Center,
-                )
-            }
-            Spacer(Modifier.height(24.dp))
-            Button(onClick = onRetry) {
-                MaterialText(if (english) "Check again" else "重新检测")
-            }
+    Surface(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().padding(28.dp), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            MaterialText(if (english) "Could not initialize local data" else "无法初始化本地数据",
+                style = MaterialTheme.typography.headlineSmall)
+            Spacer(Modifier.height(12.dp))
+            MaterialText(if (english) "Your configuration is unavailable. Retry to finish opening Time Stop."
+                else "暂时无法打开配置。请重试以完成初始化。")
+            Spacer(Modifier.height(20.dp))
+            Button(onClick = onRetry) { MaterialText(if (english) "Retry" else "重试") }
         }
     }
 }
@@ -419,8 +374,7 @@ class MainActivity : FragmentActivity() {
     private var startupSettingsCache: GlobalSettings? = null
 
     override fun attachBaseContext(newBase: Context) {
-        val languageMode = if (AuthorityStartup.isReady &&
-            MigrationCoordinator.get(newBase).canInitializeRepositories()) {
+        val languageMode = if (AuthorityStartup.isReady) {
             runCatching { RuleRepository(newBase).getGlobalSettings() }
                 .getOrNull()
                 ?.also { startupSettingsCache = it }
@@ -444,14 +398,12 @@ class MainActivity : FragmentActivity() {
                 val ready by AuthorityStartup.state.collectAsState()
                 val scope = rememberCoroutineScope()
                 var retrying by remember { mutableStateOf(false) }
-                var retryError by remember { mutableStateOf<MigrationState.Failed?>(null) }
                 LaunchedEffect(ready, retrying) {
                     if (ready && AuthorityStartup.isReady && !retrying) {
                         val settings = withContext(Dispatchers.IO) {
                             RuleRepository(applicationContext).getGlobalSettings()
                         }
-                        // An explicit locale imported during migration can still require a new
-                        // base context. The usual cold start keeps the existing window.
+                        // Apply the stored locale after the background authority is ready.
                         val activityLanguage = resources.configuration.locales.get(0)?.language
                         val localeMatches = when (settings.languageMode) {
                             AppLanguageMode.SYSTEM -> true
@@ -463,21 +415,13 @@ class MainActivity : FragmentActivity() {
                     }
                 }
                 TimeStopTheme(AppThemeMode.SYSTEM, AppThemeColor.GREEN) {
-                    // The gate is a failure screen only. While the authority initializes we keep the
-                    // plain themed surface, so startup never flashes a migration page.
-                    val gateFailure = if (ready && !retrying) {
-                        retryError ?: (MigrationCoordinator.get(applicationContext).state as? MigrationState.Failed)
-                    } else {
-                        null
-                    }
-                    if (gateFailure == null) {
+                    if (!ready || retrying || AuthorityStartup.isReady) {
                         Surface(
                             modifier = Modifier.fillMaxSize(),
                             color = MaterialTheme.colorScheme.background,
                         ) {}
                     } else {
-                        MigrationGateScreen(
-                            state = gateFailure,
+                        AuthorityFailureScreen(
                             onRetry = {
                                 if (!retrying && ready) {
                                     retrying = true
@@ -486,10 +430,9 @@ class MainActivity : FragmentActivity() {
                                             withContext(Dispatchers.IO) {
                                                 AuthorityStartup.retry(applicationContext)
                                             }
-                                            retryError = null
                                         } catch (error: Exception) {
                                             if (error is kotlinx.coroutines.CancellationException) throw error
-                                            retryError = MigrationState.Failed("initialization_retry_failed")
+                                            android.util.Log.w("TimeStop", "Authority retry failed")
                                         } finally {
                                             retrying = false
                                         }
@@ -638,21 +581,29 @@ class MainActivity : FragmentActivity() {
                     }
                 }
             }
-            LaunchedEffect(appRefreshRevision) {
+            val localAuthorityReady by AuthorityStartup.readiness.collectAsState()
+            LaunchedEffect(localAuthorityReady) {
+                if (!localAuthorityReady) this@MainActivity.recreate()
+            }
+            val loadRevision = appRefreshRevision
+            LaunchedEffect(loadRevision) {
                 appsRefreshing = true
                 try {
-                    appSnapshot = withContext(Dispatchers.IO) {
+                    val refreshed = withContext(Dispatchers.IO) {
                         val loaded = installedAppsRepository.loadLaunchableApps()
                         ManagementAppSnapshot(loaded,
                             loaded.associate { it.packageName to ruleRepository.getRule(it.packageName) },
                             ruleRepository.getGroups(), PortableBackupRepository(applicationContext))
                     }
-                    appsLoadError = false
+                    if (loadRevision == appRefreshRevision) {
+                        appSnapshot = refreshed
+                        appsLoadError = false
+                    }
                 } catch (error: Exception) {
                     if (error is kotlinx.coroutines.CancellationException) throw error
-                    appsLoadError = true
+                    if (loadRevision == appRefreshRevision) appsLoadError = true
                 } finally {
-                    appsRefreshing = false
+                    if (loadRevision == appRefreshRevision) appsRefreshing = false
                 }
             }
             TimeStopTheme(themeMode, themeColor) {
@@ -669,9 +620,25 @@ class MainActivity : FragmentActivity() {
                         xposedStatusRepository = xposedStatusRepository,
                         nonRootStatusRepository = nonRootStatusRepository,
                         onLater = { onboardingDismissed = true },
-                        onCompleted = { _, _ ->
-                            onboardingState = onboardingRepository.load() ?: onboardingState
-                            onboardingDismissed = true
+                        onCompleted = { pkg, _ ->
+                            onboardingScope.launch {
+                                if (pkg.isNotBlank()) {
+                                    try {
+                                        val updated = withContext(Dispatchers.IO) { ruleRepository.readOnboardingRule(pkg).first to ruleRepository.getGroups() }
+                                        appSnapshot = appSnapshot?.let {
+                                            if (it.apps.none { app -> app.packageName == pkg }) null
+                                            else it.copy(rules = it.rules + (pkg to updated.first), groups = updated.second)
+                                        }
+                                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                        throw cancelled
+                                    } catch (_: Exception) {
+                                        appSnapshot = null
+                                    }
+                                }
+                                appsLoadError = false
+                                appRefreshRevision++
+                                onboardingDismissed = true
+                            }
                         },
                     )
                 } else if (loaded == null) {
@@ -952,9 +919,6 @@ private fun TimeLimiterScreen(
     var pendingAutomaticUpdate by remember {
         mutableStateOf<UpdateCheckResult.Available?>(null)
     }
-    var pendingMigrationUpdate by remember {
-        mutableStateOf<UpdateCheckResult.Available?>(null)
-    }
     var selectedSection by remember {
         mutableStateOf(if (openStatisticsFromIntent) MainSection.STATS else MainSection.HOME)
     }
@@ -1080,27 +1044,6 @@ private fun TimeLimiterScreen(
         }
     }
 
-    LaunchedEffect(childLockRevision) {
-        if (childLockRevision > 0 && BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) {
-            withContext(Dispatchers.IO) {
-                MigrationCoordinator.get(context).refreshLegacyExport()
-            }
-        }
-    }
-
-    LaunchedEffect(Unit) {
-        if (
-            BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED &&
-            MigrationCoordinator.get(context).state is MigrationState.Ready
-        ) {
-            UpdateChecker.checkModernUpgrade(context) { result ->
-                if (result is UpdateCheckResult.Available) {
-                    pendingMigrationUpdate = result
-                }
-            }
-        }
-    }
-
     LaunchedEffect(mainEntryRevision) {
         if (mainEntryRevision <= 0L) return@LaunchedEffect
         val uiPreferences = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
@@ -1179,7 +1122,7 @@ private fun TimeLimiterScreen(
             pendingMissingBackupRuleDelete != null
     LaunchedEffect(pendingAutomaticUpdate, anotherDialogVisible) {
         val available = pendingAutomaticUpdate ?: return@LaunchedEffect
-        if (anotherDialogVisible || pendingMigrationUpdate != null) return@LaunchedEffect
+        if (anotherDialogVisible) return@LaunchedEffect
         val promptedAt = System.currentTimeMillis()
         context.getSharedPreferences("ui", Context.MODE_PRIVATE)
             .edit()
@@ -1187,13 +1130,6 @@ private fun TimeLimiterScreen(
             .putLong(AUTOMATIC_UPDATE_LAST_PROMPT_AT_KEY, promptedAt)
             .apply()
         pendingAutomaticUpdate = null
-        updateResult = available
-    }
-
-    LaunchedEffect(pendingMigrationUpdate, anotherDialogVisible) {
-        val available = pendingMigrationUpdate ?: return@LaunchedEffect
-        if (anotherDialogVisible) return@LaunchedEffect
-        pendingMigrationUpdate = null
         updateResult = available
     }
 
@@ -1585,7 +1521,7 @@ private fun TimeLimiterScreen(
     }
     val sensitiveManagerScreenOpen = showSettings || editingApp != null || editingGroup != null
     val canShowSupportPrompt = selectedSection == MainSection.HOME && !anotherDialogVisible &&
-        pendingMigrationUpdate == null && pendingAutomaticUpdate == null
+        pendingAutomaticUpdate == null
     LaunchedEffect(appResumeRevision, canShowSupportPrompt) {
         if (!canShowSupportPrompt) return@LaunchedEffect
         delay(1_500L)

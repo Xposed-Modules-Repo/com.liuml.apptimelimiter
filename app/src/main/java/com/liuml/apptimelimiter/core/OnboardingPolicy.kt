@@ -38,7 +38,7 @@ data class OnboardingGateInput(
 )
 
 data class OnboardingReadiness(
-    val migrationReady: Boolean,
+    val authorityReady: Boolean,
     val ruleSaved: Boolean,
     val providerAccess: Boolean,
     val ruleMirror: Boolean,
@@ -72,7 +72,7 @@ object OnboardingPolicy {
         hadPriorRuleStorage
 
     fun canComplete(readiness: OnboardingReadiness): Boolean {
-        if (!readiness.migrationReady || !readiness.ruleSaved ||
+        if (!readiness.authorityReady || !readiness.ruleSaved ||
             !readiness.ruleMirror
         ) return false
         return when (readiness.protectionMode) {

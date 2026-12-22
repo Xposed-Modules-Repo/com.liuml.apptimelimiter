@@ -40,6 +40,8 @@ class PreOpenProviderWaitTest {
     @Test fun ambiguousReplyAfterTicketIssueNeedsAnExplicitReadinessReason() {
         assertFalse(PreOpenProviderWait.retryableReply("UNAVAILABLE", null, initialTicket = false))
         assertTrue(PreOpenProviderWait.retryableReply("UNAVAILABLE", "migration_not_ready", initialTicket = false))
+        assertTrue(PreOpenProviderWait.retryableReply("UNAVAILABLE", "authority_not_ready", initialTicket = false))
+        assertFalse(PreOpenProviderWait.retryableReply("DENIED", "authority_not_ready", initialTicket = false))
         assertFalse(PreOpenProviderWait.retryableReply("WAIT_PENDING", null, initialTicket = false))
     }
     @Test fun pendingGateStartsBridgeBeforeTheRequestBudgetIsSpent() {

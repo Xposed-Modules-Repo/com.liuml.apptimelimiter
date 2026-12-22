@@ -34,14 +34,11 @@ import com.liuml.apptimelimiter.core.SessionReplanPolicy
 import com.liuml.apptimelimiter.core.PackageNamePolicy
 import com.liuml.apptimelimiter.core.PomodoroConfig
 import com.liuml.apptimelimiter.core.ProtectionModePolicy
-import com.liuml.apptimelimiter.core.RuleStorageBootstrapAction
-import com.liuml.apptimelimiter.core.RuleStorageBootstrapPolicy
 import com.liuml.apptimelimiter.core.TimeQuotePolicy
 import com.liuml.apptimelimiter.core.ThemeColorPolicy
 import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.statistics.UsageStatsRepository
 import com.liuml.apptimelimiter.core.GroupMembershipPolicy
-import com.liuml.apptimelimiter.migration.MigrationStorageGate
 import java.io.File
 import java.util.UUID
 import android.os.SystemClock
@@ -56,135 +53,47 @@ class RuleRepository(context: Context) {
         DEVICE_SETTINGS_PREFS_NAME,
         Context.MODE_PRIVATE,
     )
-    private val lifecyclePrefs = appContext.getSharedPreferences(
-        STORAGE_LIFECYCLE_PREFS_NAME,
-        Context.MODE_PRIVATE,
-    )
-    private val sharedStore = openSharedPreferences()
-    private val sharedPrefs = sharedStore.preferences
+    private val sharedPrefs by lazy(::openSharedPreferences)
     private val primaryPrefs = appContext.getSharedPreferences(
         PRIMARY_PREFS_NAME,
         Context.MODE_PRIVATE,
     )
-    private val prefs = prepareRuleStorage()
+    // Modern writes only to rules_manager. The LSPosed file is a projection.
+    private val prefs = primaryPrefs
 
     @SuppressLint("WorldReadableFiles")
-    private fun openSharedPreferences(): SharedPreferenceStore = try {
+    private fun openSharedPreferences(): SharedPreferences = try {
         // LSPosed API 93+ redirects this to its protected cross-process preference area.
         // Hooked apps can then read rules with XSharedPreferences even if this app is stopped.
-        SharedPreferenceStore(
-            preferences = appContext.getSharedPreferences(
-                PREFS_NAME,
-                Context.MODE_WORLD_READABLE,
-            ),
-            frameworkBacked = true,
-        )
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_WORLD_READABLE)
     } catch (_: SecurityException) {
         // Keeps the UI usable on unsupported frameworks; the ContentProvider remains available.
-        SharedPreferenceStore(
-            preferences = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
-            frameworkBacked = false,
-        )
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    private fun prepareRuleStorage(): SharedPreferences {
-        synchronized(STORAGE_LIFECYCLE_LOCK) {
-            val privateMarkerPresent = lifecyclePrefs.getBoolean(
-                KEY_PRIVATE_STORAGE_INITIALIZED,
-                false,
-            )
-            val sharedMarkerPresent = runCatching {
-                sharedPrefs.getBoolean(
-                    KEY_SHARED_STORAGE_INITIALIZED,
-                    false,
-                )
-            }.getOrDefault(false)
-            val primaryMarkerPresent = primaryPrefs.getBoolean(
-                KEY_PRIMARY_STORAGE_INITIALIZED,
-                false,
-            )
-            if (
-                (BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED || BuildConfig.MODERN_XPOSED_ENABLED) &&
-                sharedStore.frameworkBacked &&
-                sharedMarkerPresent
-            ) {
-                val sharedGeneration = sharedPrefs.getLong(KEY_RULESET_GENERATION, 0L)
-                val primaryGeneration = primaryPrefs.getLong(KEY_RULESET_GENERATION, 0L)
-                val sharedPackages = sharedPrefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty()
-                val primaryPackages = primaryPrefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty()
-                if (
-                    !primaryMarkerPresent ||
-                    sharedGeneration > primaryGeneration ||
-                    (sharedGeneration == primaryGeneration &&
-                        sharedPackages.isNotEmpty() && primaryPackages.isEmpty())
-                ) {
-                    val adopted = primaryPrefs.edit().clear().also { editor ->
-                        copyPreferences(sharedPrefs, editor)
-                    }.putBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, true).commit()
-                    check(adopted) { "Failed to adopt the legacy LSPosed rule store" }
-                }
-            }
-            if (
-                !primaryMarkerPresent &&
-                privateMarkerPresent &&
-                !sharedStore.frameworkBacked
-            ) {
-                // An existing legacy install may have its real rule file in LSPosed's protected
-                // mirror. Disabling the module makes MODE_WORLD_READABLE fall back to a different
-                // private file. Keep that file usable for this process, but do not promote or
-                // mirror it until LSPosed is available again, otherwise an empty fallback could
-                // overwrite the user's real rules.
-                return sharedPrefs
-            }
-            val action = RuleStorageBootstrapPolicy.action(
-                privateMarkerPresent = privateMarkerPresent,
-                sharedMarkerPresent = sharedMarkerPresent,
-                primaryMarkerPresent = primaryMarkerPresent,
-            )
-            if (action != RuleStorageBootstrapAction.KEEP) {
-                val previousGeneration = maxOf(
-                    primaryPrefs.getLong(KEY_RULESET_GENERATION, 0L),
-                    runCatching {
-                        sharedPrefs.getLong(KEY_RULESET_GENERATION, 0L)
-                    }.getOrDefault(0L),
-                )
-                val nextGeneration = MonotonicVersionPolicy.next(
-                    previousVersion = previousGeneration,
-                    wallClockMillis = System.currentTimeMillis(),
-                )
-                val editor = primaryPrefs.edit().clear()
-                if (action == RuleStorageBootstrapAction.ADOPT_EXISTING) {
-                    runCatching { copyPreferences(sharedPrefs, editor) }
-                }
-                check(
-                    editor
-                        .putBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, true)
-                        .putBoolean(KEY_SHARED_STORAGE_INITIALIZED, true)
-                        .putLong(KEY_RULESET_GENERATION, nextGeneration)
-                        .commit(),
-                ) {
-                    "Failed to initialize the private rule store"
-                }
-            }
-            if (!privateMarkerPresent) {
-                check(
-                    lifecyclePrefs.edit()
-                        .putBoolean(KEY_PRIVATE_STORAGE_INITIALIZED, true)
-                        .commit(),
-                ) {
-                    "Failed to persist the private rule lifecycle marker"
-                }
-            }
-            if (MigrationStorageGate.maySynchronizeMirror(appContext)) {
-                syncSharedMirrorLocked(primaryPrefs)
-            }
-            return primaryPrefs
+    /** Background startup only. No legacy preferences are consulted to create a fresh authority. */
+    internal fun initializeModernStorage() = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        if (!primaryPrefs.getBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, false)) {
+            check(primaryPrefs.edit()
+                .putBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, true)
+                .putBoolean(KEY_SHARED_STORAGE_INITIALIZED, true)
+                .putLong(KEY_RULESET_GENERATION, MonotonicVersionPolicy.next(
+                    primaryPrefs.getLong(KEY_RULESET_GENERATION, 0L), System.currentTimeMillis(),
+                ))
+                .commit()) { "authority_storage_initialization_failed" }
         }
     }
 
     fun getRule(packageName: String): AppRule = synchronized(STORAGE_LIFECYCLE_LOCK) { getRuleLocked(packageName) }
 
-    private fun getRuleLocked(packageName: String): AppRule {
+    internal fun readOnboardingRule(packageName: String): Pair<AppRule, AppGroup?> =
+        synchronized(STORAGE_LIFECYCLE_LOCK) {
+            getRuleLocked(packageName, reconcileCalendar = false) to groupForPackage(packageName)
+        }
+
+    private fun getRuleLocked(
+        packageName: String, reconcileCalendar: Boolean = true, today: LocalDate = LocalDate.now(),
+    ): AppRule {
         if (!PackageNamePolicy.isValid(packageName)) return AppRule(packageName = packageName)
         val prefix = prefix(packageName)
         val legacyEnabled = prefs.getBoolean("${prefix}enabled", false)
@@ -254,7 +163,7 @@ class RuleRepository(context: Context) {
                 DEFAULT_COOLDOWN_SECONDS,
             ).coerceIn(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS),
             version = prefs.getLong("${prefix}version", 0L),
-            dailyReductionPlan = reductionPlan(packageName, dailyEnabled, groupForPackage(packageName) != null),
+            dailyReductionPlan = reductionPlan(packageName, dailyEnabled, groupForPackage(packageName) != null, today, reconcileCalendar),
             allowOrdinaryExtension = prefs.getBoolean("${prefix}allow_ordinary_extension", true),
             dailyLaunchLimitEnabled = prefs.getBoolean("${prefix}daily_launch_limit_enabled", false),
             dailyLaunchLimit = prefs.getInt("${prefix}daily_launch_limit", 5).coerceIn(1, 50),
@@ -266,140 +175,127 @@ class RuleRepository(context: Context) {
         )
     }
 
-    /**
-     * Stores the control-semantic fingerprint next to the freshly saved rule so the Hook mirror and
-     * the IPC channel can read it instead of falling back to the monotonic version.
-     */
-    private fun persistRuntimeRevision(prefix: String, packageName: String): Boolean {
-        val stored = getRuleLocked(packageName)
-        val revision = RuleRuntimeIdentity.personalRevision(stored)
-        if (prefs.getLong("${prefix}${RuleContract.KEY_RUNTIME_REVISION}", 0L) == revision) return true
-        val committed = prefs.edit()
-            .putLong("${prefix}${RuleContract.KEY_RUNTIME_REVISION}", revision)
-            .commit()
-        if (!committed) {
-            // Never continue as if the fingerprint were stored: the Hook would keep comparing
-            // against the old revision and skip a required runtime reset.
-            android.util.Log.e(
-                "RuleRepository",
-                "RUNTIME_REVISION_COMMIT_FAILED pkg=$packageName revision=$revision",
-            )
-        }
-        return committed
-    }
-
     fun save(rule: AppRule): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
         saveLocked(rule)
     }
 
+    private fun validPersonalRule(rule: AppRule): Boolean =
+        PackageNamePolicy.isValid(rule.packageName) && rule.packageName != appContext.packageName &&
+            (rule.dailyReductionPlan?.let(DailyReductionPolicy::valid) != false)
+
+    private fun normalizedRule(rule: AppRule, grouped: Boolean, today: LocalDate): AppRule =
+        RuleConfiguration.normalize(rule,
+            DailyReductionPolicy.decode(prefs.getString("${prefix(rule.packageName)}daily_reduction", null)),
+            grouped, today)
+
     private fun saveLocked(rule: AppRule): Boolean {
-        if (rule.dailyReductionPlan != null && !DailyReductionPolicy.valid(rule.dailyReductionPlan)) return false
-        if (
-            !PackageNamePolicy.isValid(rule.packageName) ||
-            rule.packageName == appContext.packageName
-        ) return false
-        val scheduleWindows = rule.scheduleWindows
-            .filter(ScheduleWindow::isValid)
-            .take(ScheduleCodec.MAX_WINDOWS)
-        val scheduleEnabled = rule.scheduleEnabled && scheduleWindows.isNotEmpty()
-        val cooldownEnabled = rule.cooldownEnabled &&
-            CooldownPolicy.canEnable(rule.dailyEnabled, rule.perLaunchEnabled)
-        val hasPersonalConfiguration = rule.preOpenGateEnabled || rule.dailyLaunchLimitEnabled ||
-            rule.dailyEnabled ||
-            rule.perLaunchEnabled ||
-            scheduleEnabled ||
-            cooldownEnabled
-        if (hasPersonalConfiguration && groupForPackage(rule.packageName) != null) return false
-        val packages = prefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty().toMutableSet()
-        packages += rule.packageName
-        val prefix = prefix(rule.packageName)
-        val reductionKey = "${prefix}daily_reduction"
-        val savedReduction = DailyReductionPolicy.decode(prefs.getString(reductionKey, null))
+        if (!validPersonalRule(rule)) return false
         val grouped = groupForPackage(rule.packageName) != null
         val today = LocalDate.now()
-        val updatedReduction = rule.dailyReductionPlan?.let { draft ->
-            DailyReductionPolicy.forSave(draft, savedReduction, rule.dailyEnabled, grouped, today)
-        }
-        val previousVersion = prefs.getLong("${prefix}version", 0L)
-        val nextVersion = MonotonicVersionPolicy.next(
-            previousVersion = previousVersion,
-            wallClockMillis = System.currentTimeMillis(),
-        )
-        val persisted = prefs.edit()
-            .putStringSet(KEY_PACKAGES, packages)
-            .putBoolean(
-                "${prefix}enabled",
-                rule.enabled && RuleActivationPolicy.shouldEnablePersonalRule(
-                    dailyEnabled = rule.dailyEnabled,
-                    perLaunchEnabled = rule.perLaunchEnabled,
-                    scheduleEnabled = scheduleEnabled,
-                    sessionPlanningEnabled = rule.sessionPlanningEnabled,
-                    preOpenWaitEnabled = rule.preOpenWaitEnabled,
-                    dailyLaunchLimitEnabled = rule.dailyLaunchLimitEnabled,
-                ),
-            )
-            .putBoolean(
-                "${prefix}session_planning_enabled",
-                rule.sessionPlanningEnabled,
-            )
-            .putBoolean("${prefix}pre_open_wait_enabled", rule.preOpenWaitEnabled)
-            .putLong("${prefix}pre_open_wait_seconds", rule.preOpenWaitSeconds.coerceIn(0L, 300L))
-            .putBoolean("${prefix}pre_open_wait_escalation_enabled", rule.preOpenWaitEscalationEnabled)
-            .putLong("${prefix}pre_open_wait_step_seconds", rule.preOpenWaitStepSeconds.coerceIn(0L, 300L))
-            .putLong("${prefix}pre_open_wait_max_seconds", rule.preOpenWaitMaxSeconds.coerceIn(0L, 300L))
-            .putBoolean("${prefix}pre_open_skip_allowed", rule.preOpenSkipAllowed)
-            .putBoolean("${prefix}daily_launch_limit_enabled", rule.dailyLaunchLimitEnabled)
-            .putInt("${prefix}daily_launch_limit", rule.dailyLaunchLimit.coerceIn(1, 50))
-            .putBoolean("${prefix}daily_enabled", rule.dailyEnabled)
-            .putString(reductionKey, DailyReductionPolicy.encode(updatedReduction))
-            .putBoolean("${prefix}allow_ordinary_extension", rule.allowOrdinaryExtension)
-            .putLong(
-                "${prefix}daily_limit_seconds",
-                rule.dailyLimitSeconds.coerceIn(MIN_LIMIT_SECONDS, MAX_LIMIT_SECONDS),
-            )
-            .putBoolean("${prefix}per_launch_enabled", rule.perLaunchEnabled)
-            .putLong(
-                "${prefix}per_launch_limit_seconds",
-                rule.perLaunchLimitSeconds.coerceIn(MIN_LIMIT_SECONDS, MAX_LIMIT_SECONDS),
-            )
-            .putBoolean("${prefix}schedule_enabled", scheduleEnabled)
-            .putString("${prefix}schedule_mode", rule.scheduleMode.name)
-            .putString("${prefix}schedule_windows", ScheduleCodec.encode(scheduleWindows))
-            .putBoolean("${prefix}cooldown_enabled", cooldownEnabled)
-            .putLong(
-                "${prefix}cooldown_seconds",
-                rule.cooldownSeconds.coerceIn(MIN_COOLDOWN_SECONDS, MAX_COOLDOWN_SECONDS),
-            )
-            // Keep one legacy representation so downgrading does not leave an unreadable rule.
-            .putLong(
-                "${prefix}limit_seconds",
-                (if (rule.dailyEnabled) rule.dailyLimitSeconds else rule.perLaunchLimitSeconds)
-                    .coerceIn(MIN_LIMIT_SECONDS, MAX_LIMIT_SECONDS),
-            )
-            .putString(
-                "${prefix}mode",
-                if (rule.dailyEnabled) RuleMode.DAILY.name else RuleMode.PER_LAUNCH.name,
-            )
-            .putLong("${prefix}version", nextVersion)
-            .commit()
-        if (persisted) {
-            if (!persistRuntimeRevision(prefix, rule.packageName)) {
-                android.util.Log.e(
-                    "RuleRepository",
-                    "RULE_RUNTIME_REVISION_STALE pkg=${rule.packageName}",
-                )
-            }
-            grantRuleAccess(rule.packageName)
-            if (!makePreferencesReadable()) {
-                android.util.Log.e(
-                    "RuleRepository",
-                    "RULE_MIRROR_STALE pkg=${rule.packageName}; retry=retryMirrorSync()",
-                )
-            }
-            com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
-        }
-        return persisted
+        val prepared = normalizedRule(rule, grouped, today)
+        val hasPersonalConfiguration = prepared.preOpenGateEnabled || prepared.dailyLaunchLimitEnabled ||
+            prepared.dailyEnabled || prepared.perLaunchEnabled || prepared.scheduleEnabled || prepared.cooldownEnabled
+        if (hasPersonalConfiguration && grouped) return false
+        val existing = getRuleLocked(rule.packageName, reconcileCalendar = false, today = today)
+        val packages = prefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty()
+        if (rule.packageName in packages && RuleConfiguration.matches(prepared, existing)) return true
+        val editor = prefs.edit()
+        stagePersonalRule(editor, prepared, existing.version)
+        if (!editor.commit()) return false
+        grantRuleAccess(rule.packageName)
+        retryMirrorSync()
+        com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
+        return true
     }
+
+    private fun stagePersonalRule(editor: SharedPreferences.Editor, prepared: AppRule, previousVersion: Long): Long {
+        val version = MonotonicVersionPolicy.next(previousVersion, System.currentTimeMillis())
+        val packages = prefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty() + prepared.packageName
+        editor.putStringSet(KEY_PACKAGES, packages)
+        writeRule(editor, prepared, version)
+        editor.putLong("${prefix(prepared.packageName)}${RuleContract.KEY_RUNTIME_REVISION}",
+            RuleRuntimeIdentity.personalRevision(prepared))
+        return version
+    }
+
+    /** Commits the rule, wizard-owned global fields and resume receipt to one authority image. */
+    internal fun saveOnboardingRule(
+        draft: AppRule, baselineVersion: Long?, expectedModeGeneration: Long?, mode: ProtectionMode,
+        globalDraft: OnboardingGlobalDraft?, operation: String, baselineGlobal: OnboardingGlobalDraft? = null,
+    ): OnboardingSaveResult = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        if (!validPersonalRule(draft) || operation.isBlank() ||
+            (draft.scheduleEnabled && (draft.scheduleWindows.isEmpty() || draft.scheduleWindows.any { !it.isValid() })))
+            return@synchronized OnboardingSaveResult.INVALID_RULE
+        if (groupForPackage(draft.packageName) != null) return@synchronized OnboardingSaveResult.GROUP_CONFLICT
+        val currentSettings = getGlobalSettings()
+        val today = LocalDate.now()
+        val existing = getRuleLocked(draft.packageName, reconcileCalendar = false, today = today)
+        val prepared = normalizedRule(draft, false, today)
+        if (!prepared.enabled) return@synchronized OnboardingSaveResult.INVALID_RULE
+        val same = RuleConfiguration.matches(prepared, existing)
+        val receipt = prefs.getString(KEY_ONBOARDING_SAVE_RECEIPT, null)
+        val recoverable = receipt == "$operation|${draft.packageName}|${existing.version}"
+        val desired = globalDraft?.applyTo(currentSettings, mode) ?: currentSettings.copy(protectionMode = mode)
+        if (!recoverable && !(same && desired == currentSettings) && (baselineVersion != existing.version ||
+                expectedModeGeneration != currentSettings.protectionModeGeneration)) {
+            return@synchronized if (baselineVersion != existing.version) OnboardingSaveResult.RULE_CONFLICT
+                else OnboardingSaveResult.MODE_CONFLICT
+        }
+        // Existing configured installs change mode through the normal Settings path.
+        if (currentSettings.protectionMode != mode &&
+            (recoverable || prefs.contains(KEY_ONBOARDING_SAVE_RECEIPT) ||
+                knownPackages().any { pkg -> RuleActivationPolicy.hasEffectiveRule(
+                    getRuleLocked(pkg, reconcileCalendar = false, today = today), groupForPackage(pkg)) }))
+            return@synchronized OnboardingSaveResult.MODE_CONFLICT
+        if (!recoverable && globalDraft != null && desired != currentSettings &&
+            OnboardingGlobalDraft.from(currentSettings) != baselineGlobal) return@synchronized OnboardingSaveResult.SETTINGS_CONFLICT
+        if (!recoverable && (currentSettings.childLockEnabled ||
+                com.liuml.apptimelimiter.security.ChildLockRepository(appContext).isEnabled())) {
+            return@synchronized OnboardingSaveResult.CONTROL_LOCKED
+        }
+        if (recoverable) return@synchronized if (same && desired == currentSettings)
+            OnboardingSaveResult.SAVED else OnboardingSaveResult.RULE_CONFLICT
+
+        val previous = prefs.all
+        val editor = prefs.edit()
+        val version = if (same) existing.version else stagePersonalRule(editor, prepared, existing.version)
+        if (desired != currentSettings) stageGlobalSettings(editor, desired)
+        editor.putString(KEY_ONBOARDING_SAVE_RECEIPT, "$operation|${draft.packageName}|$version")
+        if (!editor.commit()) {
+            // A failed SharedPreferences commit can still change the process cache.
+            // Restore the last authority image before returning a write failure.
+            if (prefs.all != previous) prefs.edit().clear().also { copyPreferences(previous, it) }.commit()
+            return@synchronized OnboardingSaveResult.STORAGE_FAILED
+        }
+        val read = getRuleLocked(draft.packageName, reconcileCalendar = false, today = today)
+        val actualGlobal = getGlobalSettings()
+        if (read.version != version || !read.enabled || !RuleConfiguration.matches(prepared, read) ||
+            actualGlobal.protectionMode != mode ||
+            (globalDraft != null && OnboardingGlobalDraft.from(actualGlobal) != OnboardingGlobalDraft.from(desired))) {
+            return@synchronized OnboardingSaveResult.READBACK_FAILED
+        }
+        OnboardingSaveResult.SAVED
+    }
+
+    internal fun recoverOnboardingSave(
+        draft: AppRule, mode: ProtectionMode, globalDraft: OnboardingGlobalDraft?, operation: String?,
+    ): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        if (!onboardingSaveRecorded(operation, draft.packageName) || groupForPackage(draft.packageName) != null)
+            return@synchronized false
+        val today = LocalDate.now()
+        val saved = getRuleLocked(draft.packageName, reconcileCalendar = false, today = today)
+        val settings = getGlobalSettings()
+        prefs.getString(KEY_ONBOARDING_SAVE_RECEIPT, null) == "$operation|${draft.packageName}|${saved.version}" &&
+            saved.enabled && settings.protectionMode == mode &&
+            (globalDraft == null || globalDraft.applyTo(settings, mode) == settings) &&
+            RuleConfiguration.matches(normalizedRule(draft, false, today), saved)
+    }
+
+    internal fun onboardingSaveRecorded(operation: String?, packageName: String): Boolean =
+        synchronized(STORAGE_LIFECYCLE_LOCK) {
+            operation != null && prefs.getString(KEY_ONBOARDING_SAVE_RECEIPT, null)
+                ?.startsWith("$operation|$packageName|") == true && PackageNamePolicy.isValid(packageName)
+        }
 
     /** Packages that currently have an executable personal or group rule. */
     fun configuredPackages(): Set<String> = knownPackages()
@@ -422,11 +318,11 @@ class RuleRepository(context: Context) {
     private fun reconcileReduction(plan: DailyReductionPlan, daily: Boolean, grouped: Boolean): DailyReductionPlan =
         DailyReductionPolicy.forRule(plan, daily, grouped)
 
-    private fun reductionPlan(pkg: String, daily: Boolean, grouped: Boolean): DailyReductionPlan? {
+    private fun reductionPlan(pkg: String, daily: Boolean, grouped: Boolean, today: LocalDate, persist: Boolean): DailyReductionPlan? {
         val key = "${prefix(pkg)}daily_reduction"
         val saved = DailyReductionPolicy.decode(prefs.getString(key, null)) ?: return null
-        val current = reconcileReduction(saved, daily, grouped)
-        if (saved != current) {
+        val current = DailyReductionPolicy.forRule(saved, daily, grouped, today)
+        if (persist && saved != current) {
             // The checkpoint and elapsed days are encoded together. A failed write must not
             // make the unrelated parts of the rule unreadable.
             val committed = prefs.edit().putString(key, DailyReductionPolicy.encode(current)).commit()
@@ -889,20 +785,6 @@ class RuleRepository(context: Context) {
             ).remainingCount
         }
 
-    /** Upgrade-only legacy counter; new quota is manager-private and transactional. */
-    fun legacyParentUnlockCount(dayToken: String): Int = synchronized(STORAGE_LIFECYCLE_LOCK) {
-        val day = dayToken.take(32)
-        if (day.isBlank()) return@synchronized 0
-        val prefix = "runtime.parent_auth.daily."
-        val used = if (prefs.getString(prefix + "day", "") == day) {
-            prefs.getInt(prefix + "count", 0).coerceAtLeast(0)
-        } else {
-            0
-        }
-        used
-    }
-
-
     fun exportPortableBackup(
         sourceVersionName: String,
         sourceVersionCode: Int,
@@ -918,7 +800,7 @@ class RuleRepository(context: Context) {
         createdAtMillis: Long,
         includeInactiveRules: Boolean,
     ): PortableBackupV1 {
-        val portableRules = knownPackages()
+        val portableRules = (knownPackages() + prefs.getStringSet(KEY_RETAINED_PORTABLE_PACKAGES, emptySet()).orEmpty())
             .asSequence()
             .filter(PackageNamePolicy::isValid)
             .filterNot { it == appContext.packageName }
@@ -982,8 +864,12 @@ class RuleRepository(context: Context) {
         // Dropping the package from the configured set is what actually unmanages it: the set is
         // the hook's target list, so leaving the tombstone in it kept deleted apps in scope.
         val packages = prefs.getStringSet(KEY_PACKAGES, emptySet()).orEmpty().toMutableSet()
-        if (!packages.remove(packageName)) return true
-        return prefs.edit().putStringSet(KEY_PACKAGES, packages).commit()
+        val retained = prefs.getStringSet(KEY_RETAINED_PORTABLE_PACKAGES, emptySet()).orEmpty()
+        packages.remove(packageName)
+        return prefs.edit()
+            .putStringSet(KEY_PACKAGES, packages)
+            .putStringSet(KEY_RETAINED_PORTABLE_PACKAGES, retained - packageName)
+            .commit()
     }
 
     /**
@@ -991,8 +877,7 @@ class RuleRepository(context: Context) {
      *
      * [installedPackages] is the launchable set the interactive import resolved. A rule for a
      * package outside it keeps its body (so a later install finds it) but stays out of
-     * [KEY_PACKAGES] and gets no provider grant; `null` disables the filter for the bootstrap and
-     * migration writers that replace a whole configuration on purpose.
+     * [KEY_PACKAGES] and gets no provider grant; `null` disables the filter for whole-configuration writers.
      */
     fun replacePortableConfiguration(
         backup: PortableBackupV1,
@@ -1030,6 +915,9 @@ class RuleRepository(context: Context) {
                 .putBoolean(KEY_SHARED_STORAGE_INITIALIZED, true)
                 .putLong(KEY_RULESET_GENERATION, nextGeneration)
                 .putStringSet(KEY_PACKAGES, packages)
+                // This index belongs to portable export/readback only. It must not alter scope or grants.
+                .putStringSet(KEY_RETAINED_PORTABLE_PACKAGES,
+                    plan.rules.mapTo(mutableSetOf(), AppRule::packageName) - packages)
                 .putStringSet(KEY_GROUP_IDS, plan.groups.mapTo(mutableSetOf(), AppGroup::id))
             reminderReceipts.forEach { (pkg, receipt) -> editor.putString("runtime.reduction.reminder.$pkg", receipt) }
 
@@ -1048,9 +936,6 @@ class RuleRepository(context: Context) {
                 protectionModeGeneration = nextModeGeneration,
             )
             if (!editor.commit()) return false
-            if (!lifecyclePrefs.edit().putBoolean(KEY_PRIVATE_STORAGE_INITIALIZED, true).commit()) {
-                return false
-            }
             makePreferencesReadable()
             packages.forEach(::grantRuleAccess)
             return true
@@ -1058,7 +943,7 @@ class RuleRepository(context: Context) {
     }
 
     /**
-     * All portable writers (including bootstrap, migration and deletes) use the same process-wide
+     * All portable writers (including initial storage setup, restore and deletes) use the same process-wide
      * lock. The manifest keeps the authority and its writers in the manager process. Never move
      * the rollback callback outside this lock: it must persist exactly the compared snapshot.
      * A stale preview or a failed rollback write must leave the configuration untouched.
@@ -1080,23 +965,6 @@ class RuleRepository(context: Context) {
         persistRollback(current)
         replacePortableConfiguration(normalized)
     }
-
-    fun isLegacyMigrationAuthorityConfirmed(): Boolean {
-        val primaryReady = primaryPrefs.getBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, false)
-        val sharedReady = runCatching {
-            sharedPrefs.getBoolean(KEY_SHARED_STORAGE_INITIALIZED, false)
-        }.getOrDefault(false)
-        val mode = getGlobalSettings().protectionMode
-        return primaryReady && (
-            mode != ProtectionMode.XPOSED ||
-                (sharedStore.frameworkBacked && sharedReady) ||
-                configuredPackages().isEmpty()
-            )
-    }
-
-    internal fun exportMigrationSnapshot(): Map<String, *> = prefs.all
-        .filterKeys { key -> !key.contains(".runtime_") }
-        .toMap()
 
     internal fun rawAuthoritativeSnapshot(): Map<String, *> = prefs.all.toMap()
 
@@ -1121,7 +989,6 @@ class RuleRepository(context: Context) {
                 .putLong(KEY_RULESET_GENERATION, nextGeneration)
                 .commit()
             if (committed) {
-                lifecyclePrefs.edit().putBoolean(KEY_PRIVATE_STORAGE_INITIALIZED, true).commit()
                 makePreferencesReadable()
                 com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
             }
@@ -1686,6 +1553,22 @@ class RuleRepository(context: Context) {
 
     private fun saveGlobalSettingsLocked(settings: GlobalSettings): Boolean {
         if (!settings.pomodoroConfig.isValid()) return false
+        val persisted = stageGlobalSettings(prefs.edit(), settings).commit()
+        if (persisted) {
+            devicePreferences.edit()
+                .putBoolean(KEY_XPOSED_ROOT_ENHANCEMENT_ENABLED, settings.xposedRootEnhancementEnabled)
+                .putString(KEY_ACCESSIBILITY_FORCE_STOP_ENHANCEMENT, settings.accessibilityForceStopEnhancement.name)
+                .putBoolean(KEY_ROOT_ENHANCEMENT_ENABLED, if (settings.protectionMode == ProtectionMode.XPOSED) {
+                    settings.xposedRootEnhancementEnabled
+                } else settings.accessibilityForceStopEnhancement == ForceStopEnhancement.ROOT)
+                .commit()
+            makePreferencesReadable()
+            com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
+        }
+        return persisted
+    }
+
+    private fun stageGlobalSettings(editor: SharedPreferences.Editor, settings: GlobalSettings): SharedPreferences.Editor {
         val previousMode = readProtectionMode()
         val previousGeneration = prefs.getLong(
             KEY_PROTECTION_MODE_GENERATION,
@@ -1697,7 +1580,7 @@ class RuleRepository(context: Context) {
             previousGeneration = maxOf(previousGeneration, settings.protectionModeGeneration),
             wallClockMillis = System.currentTimeMillis(),
         )
-        val persisted = prefs.edit()
+        return editor
             .putBoolean(KEY_CHILD_LOCK_ENABLED, settings.childLockEnabled)
             .putBoolean(KEY_EXIT_WARNING_ENABLED, settings.exitWarningEnabled)
             .putSessionReplan(settings.sessionReplan.enabled)
@@ -1763,31 +1646,6 @@ class RuleRepository(context: Context) {
             .putBoolean(KEY_USAGE_STATS_ENABLED, settings.usageStatsEnabled)
             .putString(KEY_LIMIT_ENFORCEMENT_MODE, settings.limitEnforcementMode.name)
             .putString("global.pomodoro_config", encodePomodoroConfig(settings.pomodoroConfig))
-            .commit()
-        if (persisted) {
-            devicePreferences.edit()
-                .putBoolean(
-                    KEY_XPOSED_ROOT_ENHANCEMENT_ENABLED,
-                    settings.xposedRootEnhancementEnabled,
-                )
-                .putString(
-                    KEY_ACCESSIBILITY_FORCE_STOP_ENHANCEMENT,
-                    settings.accessibilityForceStopEnhancement.name,
-                )
-                // Keep the legacy value truthful for a downgrade without making it authoritative.
-                .putBoolean(
-                    KEY_ROOT_ENHANCEMENT_ENABLED,
-                    if (settings.protectionMode == ProtectionMode.XPOSED) {
-                        settings.xposedRootEnhancementEnabled
-                    } else {
-                        settings.accessibilityForceStopEnhancement == ForceStopEnhancement.ROOT
-                    },
-                )
-                .commit()
-            makePreferencesReadable()
-            com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
-        }
-        return persisted
     }
 
     private fun readProtectionMode(): ProtectionMode = ProtectionModePolicy.parse(
@@ -1970,15 +1828,15 @@ class RuleRepository(context: Context) {
 
     /** Reconciles and verifies the legacy/Xposed mirror before an onboarding flow reports ready. */
     fun synchronizeAndVerifyRuleMirror(): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
-        if (prefs !== primaryPrefs) {
-            return@synchronized prefs === sharedPrefs && isLegacyMigrationAuthorityConfirmed()
-        }
-        if (!MigrationStorageGate.maySynchronizeMirror(appContext)) return@synchronized false
         if (!syncSharedMirrorLocked(primaryPrefs)) return@synchronized false
         // A4 P1-2：镜像只写白名单投影，比较也必须按投影比，否则每次保存都会走全量重写。
         val authoritative = mirrorProjection(primaryPrefs.all)
         val mirrored = runCatching { sharedPrefs.all }.getOrNull() ?: return@synchronized false
         authoritative == mirrored
+    }
+
+    internal fun isRuleMirrorCurrent(): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        runCatching { mirrorProjection(primaryPrefs.all) == sharedPrefs.all }.getOrDefault(false)
     }
 
     fun verifyRuleProviderGrant(packageName: String): Boolean {
@@ -2029,14 +1887,7 @@ class RuleRepository(context: Context) {
     /** @return true when the XSharedPreferences mirror reflects the authoritative store. */
     private fun makePreferencesReadable(): Boolean {
         val synced = synchronized(STORAGE_LIFECYCLE_LOCK) {
-            if (prefs === primaryPrefs) {
-                if (MigrationStorageGate.maySynchronizeMirror(appContext)) {
-                    syncSharedMirrorLocked(primaryPrefs)
-                } else true
-            } else {
-                makeLegacyPreferencesReadable()
-                true
-            }
+            syncSharedMirrorLocked(primaryPrefs)
         }
         if (!synced) {
             mirrorSyncFailures += 1
@@ -2096,7 +1947,7 @@ class RuleRepository(context: Context) {
         }
     }
 
-    internal fun synchronizeAuthoritativeMirrorForMigration(): Boolean =
+    internal fun synchronizeAuthoritativeMirrorForRecovery(): Boolean =
         synchronized(STORAGE_LIFECYCLE_LOCK) {
             syncSharedMirrorLocked(primaryPrefs)
         }
@@ -2207,18 +2058,12 @@ class RuleRepository(context: Context) {
     }
 
     private fun syncSharedMirrorLocked(source: SharedPreferences): Boolean {
-        if (prefs === sharedPrefs) {
-            // 模块停用降级：镜像文件就是权威库（prepareRuleStorage 直接返回它），
-            // 此时裁剪等于删用户规则，只修权限、不写。
-            makeLegacyPreferencesReadable()
-            return true
-        }
         refreshUsageMirrorLocked(source)
         val projection = mirrorProjection(source.all)
         val prunedCount = MirrorFieldPolicy.unregisteredDeniedKeys(source.all).size
         val sharedSnapshot = runCatching { sharedPrefs.all }.getOrNull()
         if (sharedSnapshot == projection) {
-            makeLegacyPreferencesReadable()
+            makeHookMirrorReadable()
             return true
         }
         val synchronized = runCatching {
@@ -2227,13 +2072,13 @@ class RuleRepository(context: Context) {
             editor.commit()
         }.getOrDefault(false)
         if (!synchronized) return false
-        makeLegacyPreferencesReadable()
+        makeHookMirrorReadable()
         if (prunedCount > 0) publishMirrorPrune(prunedCount)
         return true
     }
 
-    private fun makeLegacyPreferencesReadable() {
-        // Legacy Xposed's XSharedPreferences reads this file from hooked processes.
+    private fun makeHookMirrorReadable() {
+        // XSharedPreferences reads the maintained rule mirror from hooked processes.
         // Re-apply permissions after every commit because Android may replace the XML file.
         val dataDir = File(appContext.applicationInfo.dataDir)
         val sharedPrefsDir = File(dataDir, "shared_prefs")
@@ -2243,11 +2088,6 @@ class RuleRepository(context: Context) {
         sharedPrefsDir.setExecutable(true, false)
         prefsFile.setReadable(true, false)
     }
-
-    private fun copyPreferences(
-        source: SharedPreferences,
-        editor: SharedPreferences.Editor,
-    ) = copyPreferences(source.all, editor)
 
     private fun copyPreferences(
         values: Map<String, *>,
@@ -2315,34 +2155,24 @@ class RuleRepository(context: Context) {
         fun observeMirrorPruneListener(listener: ((Int) -> Unit)?) {
             mirrorPruneListener = listener
         }
-        private const val STORAGE_LIFECYCLE_PREFS_NAME = "storage_lifecycle"
-        private const val KEY_PRIVATE_STORAGE_INITIALIZED = "initialized"
+        private const val KEY_ONBOARDING_SAVE_RECEIPT = "onboarding.authority_receipt"
         private const val PRIMARY_PREFS_NAME = "rules_manager"
         private const val KEY_PRIMARY_STORAGE_INITIALIZED = "storage.primary_initialized"
         const val KEY_SHARED_STORAGE_INITIALIZED = "storage.initialized"
         const val KEY_RULESET_GENERATION = "storage.ruleset_generation"
         const val PREFS_NAME = "rules"
         const val KEY_PACKAGES = "configured_packages"
+        private const val KEY_RETAINED_PORTABLE_PACKAGES = MirrorFieldPolicy.KEY_RETAINED_PORTABLE_PACKAGES
 
         /** True when this package already had a rule store before the current APK was installed. */
         internal fun hadPriorRuleStorage(context: Context): Boolean = runCatching {
             val app = context.applicationContext
-            val lifecycle = app.getSharedPreferences(
-                STORAGE_LIFECYCLE_PREFS_NAME,
-                Context.MODE_PRIVATE,
-            )
             val primary = app.getSharedPreferences(
                 PRIMARY_PREFS_NAME,
                 Context.MODE_PRIVATE,
             )
-            lifecycle.getBoolean(KEY_PRIVATE_STORAGE_INITIALIZED, false) ||
-                primary.getBoolean(KEY_PRIMARY_STORAGE_INITIALIZED, false) ||
-                runCatching {
-                    app.getSharedPreferences(
-                        PREFS_NAME,
-                        Context.MODE_WORLD_READABLE,
-                    ).getBoolean(KEY_SHARED_STORAGE_INITIALIZED, false)
-                }.getOrDefault(false)
+            primary.getStringSet(KEY_PACKAGES, emptySet()).orEmpty().isNotEmpty() ||
+                primary.getStringSet(KEY_GROUP_IDS, emptySet()).orEmpty().isNotEmpty()
         }.getOrDefault(false)
         const val KEY_GROUP_IDS = "group_ids"
         const val KEY_PACKAGE_GROUP_PREFIX = "package_group."
@@ -2413,10 +2243,6 @@ class RuleRepository(context: Context) {
         const val DEFAULT_PROTECTION_MODE_GENERATION = 1L
     }
 
-    private data class SharedPreferenceStore(
-        val preferences: SharedPreferences,
-        val frameworkBacked: Boolean,
-    )
 }
 
 data class RuleAccessReconciliation(

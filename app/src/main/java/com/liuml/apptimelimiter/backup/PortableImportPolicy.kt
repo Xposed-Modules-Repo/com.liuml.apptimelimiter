@@ -17,8 +17,7 @@ internal object PortableImportPolicy {
      * What a portable import will actually write.
      *
      * `null` installed set means "filtering is off" and every rule is treated as installed — the
-     * bootstrap and migration paths replace a whole configuration and must stay byte-for-byte what
-     * they used to be. The interactive import passes the real launchable set, so a rule for a
+     * whole-configuration writers replace every supplied rule. The interactive import passes the real launchable set, so a rule for a
      * package that is not installed keeps its body but never joins [appliedPackages] (that set is
      * exactly what becomes `KEY_PACKAGES` and what gets the provider grant).
      */
@@ -125,8 +124,11 @@ internal object PortableImportPolicy {
                     enabled = group.enabled && group.packageNames.isNotEmpty() &&
                         (group.dailyEnabled || group.perLaunchEnabled || schedule || group.preOpenGateEnabled))
             },
-            // Legacy ad-related free counts are no longer an active configuration field.
-            settings = normalized.settings.copy(extensionFreeDailyLimit = ExtensionQuotaPolicy.DEFAULT_FREE_DAILY_LIMIT),
+            // The authority derives the free count from the active daily limit; old backup
+            // values are accepted for compatibility but never become device configuration.
+            settings = normalized.settings.copy(extensionFreeDailyLimit = ExtensionQuotaPolicy.normalizeFreeDailyLimit(
+                normalized.settings.extensionFreeDailyLimit, normalized.settings.extensionDailyLimit,
+            )),
         )
     }
 

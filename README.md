@@ -1,8 +1,13 @@
 # 时停（Time Stop）
 
-[English](README.en.md) · [下载 0.11.27](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/66-0.11.27) · [LSPosed 模块页](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [支持开发](#支持开发)
+[English](README.en.md) · [下载 0.11.28](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/67-0.11.28) · [LSPosed 模块页](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [支持开发](#支持开发)
 
 时停是 Android 应用使用管控工具。可以为应用设置每天能用多久、每次打开能用多久、一天能打开几次，也能让多个应用共享同一份额度。比如给短视频应用共用 30 分钟，每次最多 10 分钟，工作日晚上到点就退出。
+
+## 0.11.28 更新
+
+- 首次引导区分规则已保存与保护已就绪。补齐权限后可直接复查，不用重新保存规则。
+- Modern 版移除旧迁移流程。现有 Modern 用户可覆盖更新，规则、分组和设置保留，配置仍可导入导出。
 
 ## 0.11.27 更新
 
@@ -31,7 +36,7 @@
 2. 在时停设置中选择 LSPosed 或普通保护，再按应用内引导完成对应设置。
 3. 使用 LSPosed 时，在框架中启用模块并勾选受控应用。安装或更新后，强停并重新打开受控应用。
 
-旧版传统入口用户请按对应版本的迁移说明完成两阶段迁移。Obtainium 可添加 GitHub 来源 `https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter`。
+本版不再处理传统入口的迁移数据。仍在使用传统版的用户，请先通过[上一版 Modern](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/66-0.11.27)和原迁移步骤完成过渡。Obtainium 可添加 GitHub 来源 `https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter`。
 
 ## 收藏与反馈
 

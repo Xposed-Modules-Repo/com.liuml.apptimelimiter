@@ -6,7 +6,7 @@ import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.data.InstalledAppsRepository
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
+import com.liuml.apptimelimiter.AuthorityStartup
 import com.liuml.apptimelimiter.migration.PreferenceMapCodec
 import com.liuml.apptimelimiter.migration.PrivateRecoveryJournal
 import com.liuml.apptimelimiter.migration.RecoveryTransaction
@@ -125,7 +125,7 @@ class PortableBackupRepository(context: Context) {
                 }
                 check(PortableImportPolicy.recoveryFingerprint(currentConfiguration()) ==
                     PortableImportPolicy.recoveryFingerprint(expected)) { "backup_configuration_verify_failed" }
-                check(rules.synchronizeAuthoritativeMirrorForMigration()) { "backup_mirror_failed" }
+                check(rules.synchronizeAuthoritativeMirrorForRecovery()) { "backup_mirror_failed" }
                 rules.reconcileRuleAccess()
             }
         }
@@ -140,7 +140,7 @@ class PortableBackupRepository(context: Context) {
         )
         PortableBackupOperationResult.Success("imported")
     }.getOrElse { error ->
-        if (journal.exists()) MigrationCoordinator.get(appContext).requireRecovery()
+        if (journal.exists()) AuthorityStartup.requireRecovery()
         diagnostics.append(
             "ERROR",
             appContext.packageName,
@@ -184,7 +184,6 @@ class PortableBackupRepository(context: Context) {
     }
 
     private fun recoverLocked() {
-        check(!PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION).exists()) { "recovery_required" }
         RecoveryTransaction(journal).recover { snapshot ->
             val record = JSONObject(snapshot)
             val configuration = currentConfiguration()
@@ -209,7 +208,7 @@ class PortableBackupRepository(context: Context) {
         check(rules.replaceRawAuthoritativeSnapshot(restored)) {
             "backup_restore_failed"
         }
-        check(rules.synchronizeAuthoritativeMirrorForMigration()) { "backup_restore_mirror_failed" }
+        check(rules.synchronizeAuthoritativeMirrorForRecovery()) { "backup_restore_mirror_failed" }
         rules.reconcileRuleAccess()
     }
 
@@ -222,7 +221,7 @@ class PortableBackupRepository(context: Context) {
     } ?: "backup_operation_failed"
 
     companion object {
-        /** Called by the existing startup migration gate, before it allows normal repository use. */
+        /** Called by the background authority initialization, before it allows normal repository use. */
         internal fun recoverPendingImport(context: Context) {
             if (PrivateRecoveryJournal(context, PrivateRecoveryJournal.PORTABLE).exists()) {
                 PortableBackupRepository(context).recoverPending()

@@ -12,8 +12,7 @@ package com.liuml.apptimelimiter.core
  * - `runtime.extension.*` 与 `group.<gid>.runtime_cooldown*` 暂时保留，等旧 Hook 被覆盖
  *   后的 R2 再裁（见 `docs/audit-20261119/A4-数据与状态-方案.md` §2.3/§2.4）。
  *
- * 注意：`RuleRepository` 在 `prefs === sharedPrefs`（模块停用时的降级权威）时**完全不裁剪**，
- * 那种情况下镜像文件就是权威库，裁剪等于删用户数据。这条判断在调用方，不在本策略里。
+ * Modern 的权威规则在私有规则库中，镜像始终由白名单投影生成。
  */
 object MirrorFieldPolicy {
 
@@ -22,6 +21,7 @@ object MirrorFieldPolicy {
 
     /** 写进镜像的 schema 标记键；它只存在于镜像，不写 `rules_manager`。 */
     const val KEY_MIRROR_SCHEMA: String = "mirror_schema"
+    const val KEY_RETAINED_PORTABLE_PACKAGES = "storage.portable_retained_packages"
 
     const val PREFIX_RULE: String = "rule."
     const val PREFIX_GROUP: String = "group."
@@ -242,7 +242,7 @@ object MirrorFieldPolicy {
      * 数据层会把数量发布出去（`MIRROR_FIELDS_PRUNED`），由界面层异步落诊断。
      */
     fun unregisteredDeniedKeys(values: Map<String, *>): List<String> =
-        values.keys.filterNot { isAllowed(it) || it in NOT_MIRRORED_GLOBAL_KEYS || it == KEY_MIRROR_SCHEMA }.sorted()
+        values.keys.filterNot { isAllowed(it) || it in NOT_MIRRORED_GLOBAL_KEYS || it == KEY_RETAINED_PORTABLE_PACKAGES }.sorted()
 
     /** 按当前键集推导镜像 schema；为空时仍返回 [SCHEMA]（空镜像也是 R1 写的）。 */
     fun schemaFor(keys: Collection<String>): Int = SCHEMA

@@ -1,7 +1,7 @@
 package com.liuml.apptimelimiter
 
 import android.content.Context
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
+import com.liuml.apptimelimiter.backup.PortableBackupRepository
 import com.liuml.apptimelimiter.security.ParentAuthStore
 import com.liuml.apptimelimiter.xposedstatus.ScopeSyncCoordinator
 import com.liuml.apptimelimiter.xposedstatus.XposedStatusRepository
@@ -11,12 +11,18 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
-/** No storage migration, Keystore or fsync runs on Application/Provider's startup main thread. */
+/** No storage recovery, Keystore or fsync runs on Application/Provider's startup main thread. */
 object AuthorityStartup {
     private val ready = MutableStateFlow(false)
     val readiness: StateFlow<Boolean> = ready.asStateFlow()
     val isReady: Boolean get() = ready.value
+    @Volatile internal var storageReady: Boolean = false
+        private set
     private val started = AtomicBoolean(false)
+    internal fun requireRecovery() {
+        storageReady = false
+        ready.value = false
+    }
     private val finished = MutableStateFlow(false)
     @Volatile private var authorityFinished = java.util.concurrent.CountDownLatch(1)
     val state: StateFlow<Boolean> = finished.asStateFlow()
@@ -25,6 +31,7 @@ object AuthorityStartup {
     @Synchronized fun retry(context: Context) {
         if (!finished.value) return
         ready.value = false
+        storageReady = false
         finished.value = false
         authorityFinished = java.util.concurrent.CountDownLatch(1)
         started.set(false)
@@ -37,11 +44,14 @@ object AuthorityStartup {
         val completion = authorityFinished
         worker.execute {
             try {
-                val migration = MigrationCoordinator.get(app)
-                migration.initialize()
-                if (migration.canInitializeRepositories()) {
-                    com.liuml.apptimelimiter.data.RuleRepository(app).getGlobalSettings()
+                PortableBackupRepository.recoverPendingImport(app)
+                val rules = com.liuml.apptimelimiter.data.RuleRepository(app)
+                rules.initializeModernStorage()
+                rules.getGlobalSettings()
+                storageReady = true
+                run {
                     ParentAuthStore.initialize(app)
+                    rules.retryMirrorSync()
                     ready.value = true
                     completion.countDown()
                     runCatching {
@@ -56,6 +66,7 @@ object AuthorityStartup {
                     }
                 }
             } catch (error: Exception) {
+                if (!ready.value) storageReady = false
                 android.util.Log.e("TimeStop", "Authority initialization failed: ${error.javaClass.simpleName}")
             } finally {
                 completion.countDown()

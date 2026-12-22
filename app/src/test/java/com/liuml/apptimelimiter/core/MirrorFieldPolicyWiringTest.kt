@@ -1,6 +1,7 @@
 package com.liuml.apptimelimiter.core
 
 import java.io.File
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -66,10 +67,26 @@ class MirrorFieldPolicyWiringTest {
         assertTrue("找不到 syncSharedMirrorLocked", syncStart >= 0)
         val body = source.substring(syncStart, minOf(source.length, syncStart + 2_000))
 
-        assertTrue("镜像写入必须经过 mirrorProjection(...)", body.contains("mirrorProjection("))
-        // 降级权威（prefs === sharedPrefs）时不裁剪：那面镜像就是用户数据本体。
-        assertTrue("缺少降级权威的短路分支", body.contains("prefs === sharedPrefs"))
+        assertTrue("镜像必须使用权威配置的投影", body.contains("val projection = mirrorProjection(source.all)"))
+        assertTrue("镜像只能写入已过滤的数据", body.contains("copyPreferences(projection, editor)"))
         assertTrue("缺少 MirrorFieldPolicy 投影函数", source.contains("MirrorFieldPolicy.project("))
+        assertTrue("管理端必须始终使用私有权威库", source.contains("private val prefs = primaryPrefs"))
+        assertFalse("镜像不能回退为管理端权威库", body.contains("prefs === sharedPrefs"))
+    }
+
+    @Test
+    fun modernRecoveryRequiresSuccessfulAuthoritativeMirrorSync() {
+        val repository = repositorySource()
+        val recoverySync = repository.substringAfter("internal fun synchronizeAuthoritativeMirrorForRecovery")
+            .substringBefore("private fun mirrorProjection")
+        assertTrue(recoverySync.contains("syncSharedMirrorLocked(primaryPrefs)"))
+        val backup = File(sourceRoot(), "com/liuml/apptimelimiter/backup/PortableBackupRepository.kt").readText()
+        val apply = backup.substringAfter("RecoveryTransaction(journal).execute(snapshot, ::restoreRules)")
+            .substringBefore("PORTABLE_BACKUP_IMPORTED")
+        val restore = backup.substringAfter("private fun restoreRules(").substringBefore("private fun errorSummary(")
+        val requireMirror = "check(rules.synchronizeAuthoritativeMirrorForRecovery())"
+        assertTrue("导入事务必须检查镜像同步结果", apply.contains(requireMirror))
+        assertTrue("回滚事务必须检查镜像同步结果", restore.contains(requireMirror))
     }
 
     @Test

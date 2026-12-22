@@ -21,6 +21,19 @@ data class OnboardingGlobalDraft(
     val usageMilestoneReminderEnabled: Boolean,
     val limitEnforcementMode: LimitEnforcementMode,
 ) {
+    internal fun applyTo(settings: GlobalSettings, mode: ProtectionMode) = settings.copy(
+        protectionMode = mode,
+        extensionEnabled = extensionEnabled,
+        extensionSeconds = extensionSeconds.coerceIn(RuleRepository.MIN_EXTENSION_SECONDS, RuleRepository.MAX_EXTENSION_SECONDS),
+        extensionDailyLimit = ExtensionQuotaPolicy.normalizeDailyLimit(extensionDailyLimit),
+        extensionSessionLimit = ExtensionQuotaPolicy.DEFAULT_SESSION_LIMIT,
+        exitWarningEnabled = exitWarningEnabled,
+        fullScreenExitWarningEnabled = fullScreenExitWarningEnabled,
+        exitWarningVibrationEnabled = exitWarningVibrationEnabled,
+        usageMilestoneReminderEnabled = usageMilestoneReminderEnabled,
+        limitEnforcementMode = limitEnforcementMode,
+    )
+
     companion object {
         fun from(settings: GlobalSettings) = OnboardingGlobalDraft(
             extensionEnabled = settings.extensionEnabled,
@@ -50,6 +63,10 @@ data class OnboardingState(
     val globalDraftConfirmed: Boolean = false,
     val entryMode: OnboardingEntryMode? = null,
     val sessionGeneration: Long = 0L,
+    val baselineRuleVersion: Long? = null,
+    val baselineModeGeneration: Long? = null,
+    val baselineGlobal: OnboardingGlobalDraft? = null,
+    val saveOperation: String? = null,
 )
 
 internal const val ONBOARDING_SCHEMA_VERSION = 2
@@ -73,6 +90,10 @@ internal class OnboardingStateStore(
         val current = readState()
         if (current?.sessionGeneration == INVALID_SESSION || state.sessionGeneration == INVALID_SESSION) return@synchronized false
         if (current != null && current.sessionGeneration != state.sessionGeneration) return@synchronized false
+        // A late autosave cannot erase the operation prepared on step seven.
+        if (current?.step == OnboardingStep.VERIFY && current.saveOperation != null &&
+            state.step != OnboardingStep.MODE && current.targetPackageName == state.targetPackageName &&
+            state.saveOperation == null) return@synchronized false
         if (current?.status == OnboardingStatus.COMPLETED && state.status != OnboardingStatus.COMPLETED) return@synchronized true
         write(state.copy(schemaVersion = SCHEMA_VERSION, recentErrorSummary = state.recentErrorSummary?.take(MAX_ERROR_LENGTH)))
     }
@@ -89,6 +110,7 @@ internal class OnboardingStateStore(
             recentErrorSummary = null, targetPackageName = null, ruleDraft = null, globalDraft = null,
             globalDraftConfirmed = false, completedPhases = emptySet(), entryMode = null, selectedMode = null,
             sessionGeneration = current.sessionGeneration + 1L,
+            baselineRuleVersion = null, baselineModeGeneration = null, baselineGlobal = null, saveOperation = null,
         )
         reopened.takeIf(::write)
     }
@@ -134,6 +156,10 @@ internal class OnboardingStateStore(
         put("compatibilityBranch", state.compatibilityBranch)
         put("globalDraftConfirmed", state.globalDraftConfirmed)
         put("entryMode", state.entryMode?.name)
+        put("baselineRuleVersion", state.baselineRuleVersion)
+        put("baselineModeGeneration", state.baselineModeGeneration)
+        put("baselineGlobal", state.baselineGlobal?.let(::encodeGlobal))
+        put("saveOperation", state.saveOperation)
     }
 
     private fun decode(json: JSONObject): OnboardingState {
@@ -142,6 +168,10 @@ internal class OnboardingStateStore(
         return OnboardingState(
             schemaVersion = SCHEMA_VERSION,
             sessionGeneration = json.optLong("sessionGeneration", 0L).also { require(it >= 0L) },
+            baselineRuleVersion = json.optLong("baselineRuleVersion", -1L).takeIf { it >= 0L },
+            baselineModeGeneration = json.optLong("baselineModeGeneration", -1L).takeIf { it >= 0L },
+            baselineGlobal = json.optJSONObject("baselineGlobal")?.let(::decodeGlobal),
+            saveOperation = json.optString("saveOperation").takeIf { it.matches(Regex("[a-f0-9-]{36}")) },
             status = enumValue(json.optString("status"), OnboardingStatus.IN_PROGRESS),
             step = enumValue(json.optString("step"), OnboardingStep.WELCOME),
             selectedMode = json.optString("selectedMode").takeIf(String::isNotBlank)

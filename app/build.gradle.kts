@@ -13,8 +13,8 @@ android {
         applicationId = "com.liuml.apptimelimiter"
         minSdk = 27
         targetSdk = 35
-        versionCode = 66
-        versionName = "0.11.27"
+        versionCode = 67
+        versionName = "0.11.28"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val localBuildId = providers.gradleProperty("timeStopBuildId").orElse("workspace-unidentified").get()
@@ -24,19 +24,11 @@ android {
 
     flavorDimensions += "distribution"
     productFlavors {
-        create("legacyMigration") {
-            dimension = "distribution"
-            versionCode = 52
-            versionName = "0.11.13"
-            buildConfigField("boolean", "MODERN_XPOSED_ENABLED", "false")
-            buildConfigField("boolean", "LEGACY_MIGRATION_EXPORT_ENABLED", "true")
-        }
         create("modern") {
             dimension = "distribution"
-            versionCode = 66
-            versionName = "0.11.27"
+            versionCode = 67
+            versionName = "0.11.28"
             buildConfigField("boolean", "MODERN_XPOSED_ENABLED", "true")
-            buildConfigField("boolean", "LEGACY_MIGRATION_EXPORT_ENABLED", "false")
         }
     }
 
@@ -109,15 +101,4 @@ dependencies {
     androidTestImplementation("androidx.test:rules:1.6.1")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.uiautomator:uiautomator:2.3.0")
-}
-
-tasks.register<Copy>("stageTransitionDebugApks") {
-    dependsOn("assembleLegacyMigrationDebug", "assembleModernDebug")
-    into(layout.buildDirectory.dir("outputs/apk/transition"))
-    from(layout.buildDirectory.file("outputs/apk/legacyMigration/debug/app-legacyMigration-debug.apk")) {
-        rename { "app-time-limiter-v0.11.13-migration.apk" }
-    }
-    from(layout.buildDirectory.file("outputs/apk/modern/debug/app-modern-debug.apk")) {
-        rename { "app-time-limiter-v0.11.25-modern.apk" }
-    }
 }

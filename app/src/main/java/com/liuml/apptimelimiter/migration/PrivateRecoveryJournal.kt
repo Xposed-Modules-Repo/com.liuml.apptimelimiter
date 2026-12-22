@@ -6,7 +6,7 @@ import java.io.File
 
 /** Fixed, private, encrypted journals; never included in portable backups or diagnostic output. */
 internal class PrivateRecoveryJournal(context: Context, private val purpose: String) : RecoveryTransaction.Journal {
-    init { require(purpose in setOf(PORTABLE, MIGRATION)) }
+    init { require(purpose == PORTABLE) }
     private val file = AtomicFile(File(context.applicationContext.noBackupFilesDir, "recovery/$purpose.bin"))
 
     fun exists(): Boolean = file.baseFile.exists() || File(file.baseFile.path + ".bak").exists()
@@ -24,13 +24,13 @@ internal class PrivateRecoveryJournal(context: Context, private val purpose: Str
             }
             output.toByteArray()
         }
-        return MigrationCrypto.decryptRecovery(bytes, purpose).toString(Charsets.UTF_8)
+        return PrivateRecoveryCrypto.decryptRecovery(bytes, purpose).toString(Charsets.UTF_8)
     }
 
     override fun write(snapshot: String) {
         val plaintext = snapshot.toByteArray(Charsets.UTF_8)
         check(plaintext.size <= MAX_PLAINTEXT_BYTES) { "recovery_too_large" }
-        val bytes = MigrationCrypto.encryptRecovery(plaintext, purpose)
+        val bytes = PrivateRecoveryCrypto.encryptRecovery(plaintext, purpose)
         check(file.baseFile.parentFile?.let { it.isDirectory || it.mkdirs() } == true) { "recovery_directory_failed" }
         val stream = file.startWrite()
         try {
@@ -51,7 +51,6 @@ internal class PrivateRecoveryJournal(context: Context, private val purpose: Str
 
     companion object {
         const val PORTABLE = "portable-import-v1"
-        const val MIGRATION = "legacy-import-v1"
         const val MAX_PLAINTEXT_BYTES = 16 * 1024 * 1024
         const val MAX_ENVELOPE_BYTES = 24 * 1024 * 1024
     }

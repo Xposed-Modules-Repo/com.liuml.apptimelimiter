@@ -13,7 +13,6 @@ import com.liuml.apptimelimiter.data.ProtectionMode
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.data.InstalledAppsRepository
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
-import com.liuml.apptimelimiter.migration.MigrationCoordinator
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
@@ -89,7 +88,6 @@ class ScopeSyncCoordinator private constructor(context: Context) {
             runCatching {
                 scheduler.invalidate("scope_configuration_changed")
                 if (!BuildConfig.MODERN_XPOSED_ENABLED) {
-                    if (BuildConfig.LEGACY_MIGRATION_EXPORT_ENABLED) MigrationCoordinator.get(appContext).refreshLegacyExport()
                 } else {
                     val desired = desiredPackages()
                     targetGeneration(desired, ruleRepository.getGlobalSettings().protectionModeGeneration)

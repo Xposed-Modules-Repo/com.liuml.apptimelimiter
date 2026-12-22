@@ -378,7 +378,11 @@ internal class ExtensionChoiceFlow(
                 })
         }.getOrNull() ?: return Reply.Unavailable
         if (!reply.getBoolean(RuleContract.KEY_OK)) {
-            return if (reply.getString(RuleContract.KEY_MESSAGE) in TRANSIENT_FAILURES) Reply.Unavailable
+            val reason = reply.getString("reason")
+            return if (reply.getString(RuleContract.KEY_MESSAGE) in TRANSIENT_FAILURES ||
+                reply.getString(RuleContract.KEY_GATE_RESULT_CODE) == "UNAVAILABLE" &&
+                (reason == "migration_not_ready" || reason == "authority_not_ready")
+            ) Reply.Unavailable
             else Reply.Denied
         }
         val phase = runCatching { Phase.valueOf(reply.getString(RuleContract.KEY_EXTENSION_PHASE).orEmpty()) }
@@ -398,7 +402,9 @@ internal class ExtensionChoiceFlow(
     }
 
     private companion object {
-        val TRANSIENT_FAILURES = setOf("provider_exception", "extension_opportunity_unavailable", "migration_not_ready")
+        val TRANSIENT_FAILURES = setOf(
+            "provider_exception", "extension_opportunity_unavailable", "migration_not_ready", "authority_not_ready",
+        )
         val workers = ThreadPoolExecutor(0, 4, 30L, TimeUnit.SECONDS, SynchronousQueue()) { task ->
             Thread(task, "TimeStop-ExtensionOpportunity").apply { isDaemon = true }
         }

@@ -8,8 +8,23 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import org.junit.Assert.*
 import org.junit.Test
+import com.liuml.apptimelimiter.core.OnboardingStep
 
 class OnboardingPersistenceRecoveryTest {
+    @Test fun lateDraftAutosaveCannotErasePreparedOperation() {
+        var raw: String? = null
+        val prefs = OnboardingStateStore({ raw }, { raw = it; true }, { false }, Any())
+        val previous = OnboardingState(step = OnboardingStep.REVIEW, targetPackageName = "dev.timestop.fixture",
+            baselineRuleVersion = 10L, baselineModeGeneration = 20L)
+        val prepared = previous.copy(step = OnboardingStep.VERIFY,
+            saveOperation = "c0822070-e890-4688-a6e0-488667bcc46a")
+        assertTrue(prefs.save(previous))
+        assertTrue(prefs.save(prepared))
+        assertFalse(prefs.save(previous))
+        assertEquals(prepared, prefs.load())
+    }
+
+
     private class Storage {
         @Volatile var raw: String? = null
         var write: (String) -> Boolean = { raw = it; true }

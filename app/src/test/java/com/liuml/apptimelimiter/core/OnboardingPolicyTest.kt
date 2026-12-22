@@ -20,7 +20,7 @@ class OnboardingPolicyTest {
     @Test
     fun migrationFailureAndEveryMissingRequirementFailClosed() {
         val ready = OnboardingReadiness(
-            migrationReady = true,
+            authorityReady = true,
             ruleSaved = true,
             providerAccess = true,
             ruleMirror = true,
@@ -29,7 +29,7 @@ class OnboardingPolicyTest {
             usageAccess = true,
         )
         assertTrue(OnboardingPolicy.canComplete(ready))
-        assertFalse(OnboardingPolicy.canComplete(ready.copy(migrationReady = false)))
+        assertFalse(OnboardingPolicy.canComplete(ready.copy(authorityReady = false)))
         assertFalse(OnboardingPolicy.canComplete(ready.copy(ruleSaved = false)))
         assertTrue(OnboardingPolicy.canComplete(ready.copy(providerAccess = false)))
         assertFalse(OnboardingPolicy.canComplete(ready.copy(ruleMirror = false)))
@@ -40,7 +40,7 @@ class OnboardingPolicyTest {
     @Test
     fun xposedNeedsReadableApiAndTargetScope() {
         val ready = OnboardingReadiness(
-            migrationReady = true,
+            authorityReady = true,
             ruleSaved = true,
             providerAccess = true,
             ruleMirror = true,
@@ -69,7 +69,7 @@ class OnboardingPolicyTest {
     @Test
     fun completedPhasesReflectOnlyObservedPrerequisites() {
         val partial = OnboardingReadiness(
-            migrationReady = true,
+            authorityReady = true,
             ruleSaved = true,
             providerAccess = true,
             ruleMirror = false,

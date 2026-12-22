@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Base64
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.data.RuleRepository
-import com.liuml.apptimelimiter.migration.PrivateRecoveryJournal
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
@@ -36,7 +35,6 @@ class WebDavRepository(context: Context) {
     fun upload(config: WebDavConfig): WebDavResult = synchronized(UPLOAD_LOCK) {
         runCatching {
             val backup = rules.withAuthoritativeWriteLock {
-                check(!PrivateRecoveryJournal(appContext, PrivateRecoveryJournal.MIGRATION).exists()) { "recovery_required" }
                 PortableBackupRepository.recoverPendingImport(appContext)
                 rules.exportPortableBackup(BuildConfig.VERSION_NAME, BuildConfig.VERSION_CODE)
             }

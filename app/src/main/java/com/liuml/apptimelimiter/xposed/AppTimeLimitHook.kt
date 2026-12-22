@@ -102,12 +102,7 @@ import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ipc.RuleAccessBridgeService
 import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.localization.SupportedLanguage
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XSharedPreferences
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
 import java.lang.ref.WeakReference
 import java.time.Duration
 import java.time.LocalDate
@@ -116,172 +111,6 @@ import java.time.format.DateTimeFormatter
 import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
-
-class AppTimeLimitHook : IXposedHookLoadPackage {
-    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName == MODULE_PACKAGE) return
-        if (!HookProcessOwnershipPolicy.ownsProcess(lpparam.packageName, lpparam.processName)) {
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_FOREIGN_PACKAGE_SKIPPED package=${lpparam.packageName} " +
-                    "process=${lpparam.processName}",
-            )
-            return
-        }
-        if (!ProcessHookInstallationRegistry.claim()) {
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_DUPLICATE_INSTALL_SKIPPED package=${lpparam.packageName} " +
-                    "process=${lpparam.processName}",
-            )
-            return
-        }
-
-        // Install lifecycle hooks for every package in the LSPosed scope. Rules are read when
-        // an Activity resumes, so enabling a rule no longer depends on cross-process prefs at load time.
-        val preferences = LegacyRulePreferences(
-            XSharedPreferences(MODULE_PACKAGE, RuleRepository.PREFS_NAME),
-        )
-        val initialProtectionMode = ProtectionModePolicy.parse(
-            storedValue = preferences.getString(RuleRepository.KEY_PROTECTION_MODE, null),
-            legacyNonRootEnabled = preferences.getBoolean(
-                RuleRepository.KEY_NON_ROOT_PROTECTION_ENABLED,
-                false,
-            ),
-            legacyShizukuEnabled = preferences.getBoolean(
-                RuleRepository.KEY_SHIZUKU_ENHANCEMENT_ENABLED,
-                false,
-            ),
-        )
-        val installMediaHooks = initialProtectionMode == ProtectionMode.XPOSED &&
-            LimitEnforcementPolicy.shouldInstallMediaHooks(
-            LimitEnforcementPolicy.parseMode(
-                preferences.getString(RuleRepository.KEY_LIMIT_ENFORCEMENT_MODE, null),
-            ),
-            preferences.hasPreOpenGate(lpparam.packageName),
-        )
-        val logger = HookLogger { message, error ->
-            XposedBridge.log(message)
-            if (error != null) XposedBridge.log(error)
-        }
-        val mediaPauseController = MediaPauseController(
-            classLoader = lpparam.classLoader,
-            constructorHookInstaller = ConstructorHookInstaller { targetClass, onCreated ->
-                runCatching {
-                    XposedBridge.hookAllConstructors(
-                        targetClass,
-                        object : XC_MethodHook() {
-                            override fun afterHookedMethod(param: MethodHookParam) {
-                                onCreated(param.thisObject)
-                            }
-                        },
-                    )
-                    true
-                }.getOrDefault(false)
-            },
-        )
-        val limiter = RuntimeLimiter(
-            lpparam.packageName,
-            lpparam.processName,
-            preferences,
-            mediaPauseController,
-            logger,
-        )
-        val installedEntries = mutableListOf<String>()
-        val installErrors = mutableListOf<String>()
-        runCatching {
-            XposedHelpers.findAndHookMethod(
-                "android.app.Instrumentation",
-                null,
-                "callActivityOnResume",
-                Activity::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        (param.args.firstOrNull() as? Activity)?.let(limiter::onActivityResumed)
-                    }
-                },
-            )
-            XposedHelpers.findAndHookMethod(
-                "android.app.Instrumentation",
-                null,
-                "callActivityOnPause",
-                Activity::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        (param.args.firstOrNull() as? Activity)?.let(limiter::onActivityPaused)
-                    }
-                },
-            )
-            installedEntries += "Instrumentation"
-        }.onFailure { error ->
-            installErrors += "Instrumentation:${error.javaClass.simpleName}"
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_ENTRY_FAILED package=${lpparam.packageName} process=${lpparam.processName} entry=Instrumentation",
-            )
-            XposedBridge.log(error)
-        }
-        if (installMediaHooks) {
-            runCatching {
-                val mediaEntries = mediaPauseController.installHooks()
-                if (mediaEntries.isNotEmpty()) {
-                    installedEntries += "MediaPause(${mediaEntries.distinct().joinToString("+")})"
-                }
-            }.onFailure { error ->
-                installErrors += "MediaPause:${error.javaClass.simpleName}"
-                XposedBridge.log(
-                    "AppTimeLimiter: MEDIA_HOOK_FAILED package=${lpparam.packageName} process=${lpparam.processName}",
-                )
-                XposedBridge.log(error)
-            }
-        }
-        runCatching {
-            // Some protected or legacy apps replace Instrumentation and do not dispatch through
-            // the base callActivityOnResume/Pause methods. Activity methods are a stable fallback;
-            // callbacks are posted so the Instrumentation path wins normally and RuntimeLimiter
-            // can deduplicate the second delivery without changing foreground accounting.
-            XposedHelpers.findAndHookMethod(
-                "android.app.Activity",
-                null,
-                "onResume",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        (param.thisObject as? Activity)?.let(limiter::onActivityResumedFallback)
-                    }
-                },
-            )
-            XposedHelpers.findAndHookMethod(
-                "android.app.Activity",
-                null,
-                "onPause",
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        (param.thisObject as? Activity)?.let(limiter::onActivityPausedFallback)
-                    }
-                },
-            )
-            installedEntries += "ActivityFallback"
-        }.onFailure { error ->
-            installErrors += "ActivityFallback:${error.javaClass.simpleName}"
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_ENTRY_FAILED package=${lpparam.packageName} process=${lpparam.processName} entry=ActivityFallback",
-            )
-            XposedBridge.log(error)
-        }
-        val processBits = if (Process.is64Bit()) 64 else 32
-        if (installedEntries.isNotEmpty()) {
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_INSTALLED package=${lpparam.packageName} process=${lpparam.processName} bits=$processBits abi=${Build.SUPPORTED_ABIS.firstOrNull().orEmpty()} version=${BuildConfig.VERSION_NAME}(${BuildConfig.VERSION_CODE}) entries=${installedEntries.joinToString("+")} errors=${installErrors.joinToString(",").ifBlank { "none" }}",
-            )
-        } else {
-            XposedBridge.log(
-                "AppTimeLimiter: HOOK_FAILED package=${lpparam.packageName} process=${lpparam.processName} bits=$processBits errors=${installErrors.joinToString(",")}",
-            )
-        }
-    }
-
-    private companion object {
-        const val MODULE_PACKAGE = "com.liuml.apptimelimiter"
-
-    }
-}
 
 internal class RuntimeLimiter(
     private val packageName: String,
@@ -11125,7 +10954,7 @@ internal class RuntimeLimiter(
 
     private companion object {
         /** Module package holding the world-readable mirror; duplicated here because the hook's
-         *  own companion is private to [AppTimeLimitHook]. */
+         *  framework entry keeps its own package checks. */
         const val MODULE_PACKAGE_NAME = "com.liuml.apptimelimiter"
         const val NOT_RUNNING = -1L
         const val ACTIVITY_HANDOFF_GRACE_MS = 350L
