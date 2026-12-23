@@ -67,7 +67,7 @@
     <string name="group_name_label">Group name</string>
     <string name="group_name_required">Enter a group name</string>
     <string name="group_name_max_length">Up to %1$d characters</string>
-    <string name="group_daily_total_title">Daily total</string>
+    <string name="group_daily_total_title">Group shared daily duration</string>
     <string name="group_daily_total_description">Group members share one daily allowance</string>
     <string name="group_allow_skip_once">Allow skipping the plan once</string>
     <string name="group_delete_action">Delete group</string>

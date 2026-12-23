@@ -43,6 +43,9 @@ import com.liuml.apptimelimiter.ui.UsageLineText
 import com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy
 import com.liuml.apptimelimiter.core.TemporaryOverrideIdentity
 import com.liuml.apptimelimiter.core.GroupUsagePolicy
+import com.liuml.apptimelimiter.statistics.SharedGroupUsageReader
+import com.liuml.apptimelimiter.data.AppGroup
+import com.liuml.apptimelimiter.data.GlobalSettings
 import com.liuml.apptimelimiter.core.SharedCooldownClaimStatus
 import com.liuml.apptimelimiter.core.SharedGroupSessionAction
 import com.liuml.apptimelimiter.core.SharedGroupSessionPolicy
@@ -93,6 +96,7 @@ class RuleProvider : ContentProvider() {
     private var usageRefreshInFlight = false
     private var lastUsageRefreshAttemptElapsedMillis = Long.MIN_VALUE
     private var usageSnapshot: SystemUsageSnapshot? = null
+    private var lastCompleteUsageSnapshot: SystemUsageSnapshot? = null
     private var usageCacheGeneration = 0L
     private val warningVibrationLock = Any()
     private val lastWarningVibrationByPackage = mutableMapOf<String, Long>()
@@ -143,32 +147,19 @@ class RuleProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle? =
         com.liuml.apptimelimiter.HeadlessRootExit.beginWork().use {
-            val fault = preOpenEmulatorFault(method, arg)
-            if (fault == "transient" || fault == "persistent") return@use null
-            val response = dispatchCall(method, arg, extras)
-            if (fault == "late" && response?.getBoolean(RuleContract.KEY_OK) == true) {
-                SystemClock.sleep(9_500L)
-            }
-            response
+            if (BuildConfig.DEBUG && method == RuleContract.METHOD_RECORD_DAILY_LAUNCH &&
+                arg == "dev.timestop.scheduleqa"
+            ) {
+                val ctx = requireNotNull(context)
+                DailyLaunchTransportQa.dispatch(ctx,
+                    scope = { dailyLaunchTransportScope(ctx, arg, extras) },
+                    hasCommittedReceipt = { request ->
+                        ManagerControlDatabase.get(ctx).hasDailyLaunchAdmission(arg, request.day, request.requestId)
+                    },
+                    normalCall = { dispatchCall(method, arg, extras) },
+                )
+            } else dispatchCall(method, arg, extras)
         }
-
-    /** Optional fault injection for the isolated debug fixture. The Provider stays published. */
-    private fun preOpenEmulatorFault(method: String, arg: String?): String? {
-        if (!BuildConfig.DEBUG || Build.HARDWARE !in setOf("ranchu", "goldfish") ||
-            arg != "dev.timestop.scheduleqa" || method !in preOpenProtocolMethods || !isCallerAllowed(arg)
-        ) return null
-        val marker = java.io.File(requireNotNull(context).filesDir, "qa-pre-open-ipc-fault")
-        return synchronized(preOpenFaultLock) {
-            when (val fault = runCatching { marker.readText().trim() }.getOrNull()) {
-                "transient" -> fault.takeIf { method == RuleContract.METHOD_CREATE_PRE_OPEN_GATE && marker.delete() }
-                "persistent" -> fault
-                "late" -> fault.takeIf { method == RuleContract.METHOD_SUBMIT_PRE_OPEN_GATE && marker.delete() }
-                else -> null
-            }
-        }
-    }
-
-    private val preOpenFaultLock = Any()
 
     private fun dispatchCall(method: String, arg: String?, extras: Bundle?): Bundle? {
         return runCatching {
@@ -255,6 +246,7 @@ class RuleProvider : ContentProvider() {
                 synchronized(usageCacheLock) {
                     usageCacheGeneration++
                     usageSnapshot = null
+                    lastCompleteUsageSnapshot = null
                     deviceUsageStatsRepository = null
                     lastUsageRefreshAttemptElapsedMillis = Long.MIN_VALUE
                 }
@@ -335,11 +327,13 @@ class RuleProvider : ContentProvider() {
                     if (group?.dailyEnabled == true) addAll(group.packageNames)
                 }
                 val hasUsageAccess = trackedPackages.isNotEmpty() && systemUsageRepository.hasUsageAccess()
-                val usageLookup = if (hasUsageAccess) {
+                val freshGroupUsageRequested = group?.dailyEnabled == true &&
+                    extras?.getBoolean(RuleContract.KEY_REQUEST_FRESH_GROUP_USAGE) == true
+                val usageLookup = if (hasUsageAccess && !freshGroupUsageRequested) {
                     lookupSystemUsage(
                         repository = ruleRepository,
-                        usageRepository = systemUsageRepository,
                         requiredPackages = trackedPackages,
+                        group = group,
                     )
                 } else {
                     SystemUsageLookup.EMPTY
@@ -364,19 +358,35 @@ class RuleProvider : ContentProvider() {
                 } else {
                     -1L
                 }
-                val groupTodayUsedMillis = group?.takeIf { it.dailyEnabled }?.let { activeGroup ->
-                    val moduleDurations = UsageStatsRepository(appContext)
-                        .summariesToday(activeGroup.packageNames)
-                        .associate { it.packageName to it.durationMillis }
-                    GroupUsagePolicy.authoritativeTotalMillis(
-                        packageNames = activeGroup.packageNames,
-                        systemDurations = usageLookup.durations,
-                        moduleDurations = moduleDurations,
-                    )
-                } ?: -1L
-                val groupMeasuredAtElapsedMillis = usageLookup.measuredAtElapsedMillis
-                    .takeIf { usageLookup.available }
-                    ?: SystemClock.elapsedRealtime()
+                val usageDay = LocalDate.now()
+                val moduleGroupDurations = if (group?.dailyEnabled == true && settings.usageStatsEnabled && !freshGroupUsageRequested) runCatching {
+                    UsageStatsRepository(appContext).recordedDurationsForDay(group.packageNames, usageDay)
+                }.getOrDefault(emptyMap()) else emptyMap()
+                val freshGroupMeasuredAt = SystemClock.elapsedRealtime()
+                val groupUsage = group?.takeIf { it.dailyEnabled }?.let { activeGroup ->
+                    if (freshGroupUsageRequested) {
+                        val caller = Binder.clearCallingIdentity()
+                        try {
+                            return@let SharedGroupUsageReader.read(appContext, activeGroup.packageNames, usageDay, settings.usageStatsEnabled)
+                        } finally {
+                            Binder.restoreCallingIdentity(caller)
+                        }
+                    }
+                    val sameDay = usageLookup.day == usageDay && usageLookup.zone == java.time.ZoneId.systemDefault().id
+                    GroupUsagePolicy.coverage(activeGroup.packageNames,
+                        usageLookup.durations.takeIf { sameDay && !usageLookup.refreshPending }.orEmpty(),
+                        moduleGroupDurations.takeIf { LocalDate.now() == usageDay }.orEmpty(),
+                        (usageLookup.olderDurations + usageLookup.durations.takeIf { usageLookup.refreshPending }.orEmpty())
+                            .takeIf { sameDay }.orEmpty())
+                }
+                val groupTodayUsedMillis = groupUsage?.lowerBoundMillis ?: -1L
+                val groupMeasuredAtElapsedMillis = when {
+                    freshGroupUsageRequested -> freshGroupMeasuredAt
+                    moduleGroupDurations.isNotEmpty() -> SystemClock.elapsedRealtime()
+                    usageLookup.durations.isEmpty() ->
+                        usageLookup.olderMeasuredAtElapsedMillis ?: usageLookup.measuredAtElapsedMillis
+                    else -> usageLookup.measuredAtElapsedMillis
+                }
                 val groupCooldownRecord = group
                     ?.takeIf { it.cooldownEnabled }
                     ?.let { ruleRepository.getGroupCooldownRecord(it.id) }
@@ -560,8 +570,9 @@ class RuleProvider : ContentProvider() {
                         group?.dailyLimitSeconds ?: RuleRepository.DEFAULT_GROUP_LIMIT_SECONDS,
                     )
                     putLong(RuleContract.KEY_GROUP_TODAY_USED_MS, groupTodayUsedMillis)
-                    putBoolean(RuleContract.KEY_GROUP_USAGE_VERIFIED, group != null && usageLookup.available &&
-                        usageLookup.durations.keys.containsAll(group.packageNames))
+                    putBoolean(RuleContract.KEY_GROUP_USAGE_VERIFIED, groupUsage?.complete == true)
+                    putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, groupUsage?.complete == false)
+                    putBoolean(RuleContract.KEY_GROUP_USAGE_FRESH_READ, freshGroupUsageRequested && groupUsage?.complete == true)
                     putBoolean(
                         RuleContract.KEY_GROUP_PER_LAUNCH_ENABLED,
                         ruleSnapshotMayExecute && group?.perLaunchEnabled == true,
@@ -599,7 +610,7 @@ class RuleProvider : ContentProvider() {
                         RuleContract.KEY_GROUP_MEMBERSHIP_REVISION,
                         group?.let(RuleRuntimeIdentity::groupMembershipRevision) ?: 0L,
                     )
-                    putString(RuleContract.KEY_GROUP_DAY_TOKEN, LocalDate.now().toString())
+                    putString(RuleContract.KEY_GROUP_DAY_TOKEN, usageDay.toString())
                     putLong(
                         RuleContract.KEY_GROUP_MEASURED_AT_ELAPSED_MS,
                         groupMeasuredAtElapsedMillis,
@@ -662,10 +673,11 @@ class RuleProvider : ContentProvider() {
                     nowMillis,
                 ) ?: nowMillis
                 val claim = runCatching {
-                    ruleRepository.claimGroupCooldown(
+                    ruleRepository.claimHookGroupCooldown(
                         groupId = group.id,
                         incidentId = incidentId,
                         sourcePackage = packageName,
+                        processSession = extras?.getString(RuleContract.KEY_PROCESS_SESSION_ID).orEmpty(),
                         occurredAtMillis = occurredAtMillis,
                         durationMillis = if (group.cooldownEnabled) {
                             group.cooldownSeconds.coerceIn(
@@ -676,8 +688,12 @@ class RuleProvider : ContentProvider() {
                             0L
                         },
                         nowMillis = nowMillis,
+                        nowElapsedMillis = nowElapsedMillis,
                     )
-                }.getOrNull() ?: return denied()
+                }.getOrElse { return denied() } ?: return Bundle().apply {
+                    putBoolean(RuleContract.KEY_OK, true)
+                    putString(RuleContract.KEY_EVENT, "GROUP_COOLDOWN_DEFERRED")
+                }
                 Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, true)
                     putBoolean(RuleContract.KEY_INCIDENT_NEW, claim.isNewIncident)
@@ -783,7 +799,8 @@ class RuleProvider : ContentProvider() {
                         val usageDecision = RuleDecisionSnapshot(
                             grouped = grouped,
                             appDailyRemainingMillis = authority.maxPlanMillis.takeUnless { grouped },
-                            groupDailyRemainingMillis = authority.maxPlanMillis.takeIf { grouped },
+                            groupDailyRemainingMillis = authority.groupDailyRemainingMillis,
+                            groupDailyUsagePending = authority.groupUsagePending,
                             dailyLaunchUsed = authority.launches,
                             dailyLaunchLimit = authority.launchLimit,
                         )
@@ -814,7 +831,7 @@ class RuleProvider : ContentProvider() {
                 val session = extras?.getString(RuleContract.KEY_EXTENSION_SESSION_ID).orEmpty()
                 if (!validExtensionIdentifier(session, 160)) return denied("invalid_session")
                 val operation = extras?.getString(RuleContract.KEY_EXTENSION_ACTION).orEmpty()
-                if (operation !in setOf("read", "visible", "open", "opened_visible", "select", "close", "forfeit", "reserve_local"))
+                if (operation !in setOf("read", "visible", "open", "opened_visible", "select", "close", "forfeit", "reserve", "start_entry", "reserve_local", "prepare_local", "start_local"))
                     return denied("invalid_extension_action")
                 if (operation == "forfeit" && !own && !ruleRepository.groupExtensionSessionMatches(
                         ruleRepository.groupForPackage(pkg) ?: return denied("extension_session_changed"),
@@ -825,7 +842,12 @@ class RuleProvider : ContentProvider() {
                 val untimed = extras?.getInt(RuleContract.KEY_EXTENSION_FLOW_VERSION) == RuleContract.EXTENSION_FLOW_VERSION_UNTIMED
                 if (untimed && (!validExtensionIdentifier(managerSession, 160) || !validExtensionIdentifier(incident, 240)))
                     return denied("missing_control_identity")
-                val reserveLocal = operation == "reserve_local"
+                val sharedHandoff = untimed && extras?.getBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF) == true &&
+                    ruleRepository.getGlobalSettings().protectionMode == ProtectionMode.XPOSED &&
+                    ruleRepository.groupForPackage(pkg)?.perLaunchEnabled == true
+                if (sharedHandoff && !own && !hasForegroundEvidence(appContext, pkg, false, extras))
+                    return denied("stale_session")
+                val reserveLocal = operation in setOf("reserve_local", "prepare_local", "start_local")
                 val owner = if (untimed || reserveLocal ||
                     (operation == "forfeit" && validExtensionIdentifier(managerSession, 160) &&
                         validExtensionIdentifier(incident, 240))
@@ -842,6 +864,8 @@ class RuleProvider : ContentProvider() {
                         ?.let { it.state == ControlRuntimeState.RESTRICTION_VISIBLE && it.incident == incident } == true)
                 if (!managerOwnsVisible && !(untimed && operation == "close")) return denied("stale_session")
                 val authority = extensionOpportunityAuthority(appContext, ruleRepository, pkg, session, incident)
+                if (authority.usageUnavailable && operation in setOf("read", "reserve", "start_entry", "prepare_local", "start_local"))
+                    return denied(if (authority.groupUsagePending) "group_usage_pending" else "extension_opportunity_unavailable")
                 if ((reserveLocal || (operation == "forfeit" && extras?.containsKey(RuleContract.KEY_EXTENSION_BOOT) == true)) &&
                     (extras?.getInt(RuleContract.KEY_EXTENSION_BOOT, -1) != authority.boot ||
                         extras?.getString(RuleContract.KEY_EXTENSION_AUTHORITY_IDENTITY) != authority.identity ||
@@ -855,8 +879,13 @@ class RuleProvider : ContentProvider() {
                         allowOwnerTransfer = untimed && own && managerOwnsVisible,
                         entryDeadline = extras?.getLong(RuleContract.KEY_EXTENSION_DEADLINE) ?: 0L,
                         expectedDay = extras?.getString(RuleContract.KEY_DAY_TOKEN).orEmpty(),
+                        presentedAt = extras?.getLong(RuleContract.KEY_EXTENSION_PRESENTED_ELAPSED) ?: 0L,
+                        sharedHandoff = sharedHandoff,
                     )
-                }.getOrNull() ?: return denied("extension_opportunity_unavailable")
+                }.getOrElse { failure ->
+                    return denied(if (failure.message == "extension_owner_changed") "stale_session"
+                        else "extension_opportunity_unavailable")
+                }
                 Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, true)
                     putString(RuleContract.KEY_EXTENSION_PHASE, state.phase.name)
@@ -883,7 +912,10 @@ class RuleProvider : ContentProvider() {
                 if (extras?.containsKey(RuleContract.KEY_EXTENSION_MINUTES) == true &&
                     !extras.getBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY)
                 ) {
-                    return claimExtensionOpportunity(appContext, ruleRepository, packageName, extras)
+                    return claimExtensionOpportunity(appContext, ruleRepository, packageName, extras) {
+                        !extras.getBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF) ||
+                            hasForegroundEvidence(appContext, packageName, false, extras)
+                    }
                 }
                 if (extras?.getBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY) == true) {
                     val day = extras.getString(RuleContract.KEY_DAY_TOKEN).orEmpty()
@@ -1014,6 +1046,10 @@ class RuleProvider : ContentProvider() {
                 val requestId = extras?.getString("extension_request_id").orEmpty()
                     .takeIf { it.length <= 96 && it.none { ch -> ch == '\n' || ch == '\r' } }
                     .orEmpty()
+                if (claimGroup?.dailyEnabled == true &&
+                    ruleRepository.extensionReceipt(packageName, sessionId, dayToken, requestId) == null) {
+                    groupExtensionDenial(appContext, claimGroup, claimSettings)?.let { return denied(it) }
+                }
                 val decision = runCatching {
                     ruleRepository.claimExtension(packageName, dayToken, sessionId, requestId)
                 }.getOrNull() ?: return denied("extension_quota_persist_failed")
@@ -1158,7 +1194,11 @@ class RuleProvider : ContentProvider() {
                             else -> denied("extension_limit_reached")
                         }
                     }
-                    val claim = ruleRepository.claimExtension(pkg, LocalDate.now().toString(), session, request)
+                    val day = LocalDate.now().toString()
+                    if (group?.dailyEnabled == true && ruleRepository.extensionReceipt(pkg, session, day, request) == null) {
+                        groupExtensionDenial(appContext, group, settings)?.let { return denied(it) }
+                    }
+                    val claim = ruleRepository.claimExtension(pkg, day, session, request)
                     if (!claim.allowed) return denied("extension_limit_reached")
                 }
                 Bundle().apply {
@@ -1169,20 +1209,10 @@ class RuleProvider : ContentProvider() {
 
             RuleContract.METHOD_RECORD_DAILY_LAUNCH -> {
                 val pkg = arg.orEmpty()
-                val requestId = extras?.getString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_ID).orEmpty()
-                if (!PackageNamePolicy.isValid(pkg) || !isCallerAllowed(pkg) ||
-                    !isConfiguredPackage(ruleRepository, pkg) || requestId.length !in 8..128 ||
-                    requestId.any { !(it.isLetterOrDigit() || it in "-_:") }) return denied("caller_mismatch")
-                val rule = ruleRepository.getRule(pkg)
-                val settings = ruleRepository.getGlobalSettings()
-                if (ruleRepository.groupForPackage(pkg) != null || !rule.enabled || !rule.dailyLaunchLimitEnabled ||
-                    !com.liuml.apptimelimiter.core.ProtectionExecutionPolicy.ruleSnapshotMayExecute(
-                        settings.protectionMode,
-                        trustedNonRootRequest = Binder.getCallingUid() == Process.myUid() &&
-                            extras?.getBoolean(RuleContract.KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT, false) == true,
-                    )) return denied("launch_limit_inactive")
+                val request = validateDailyLaunch(ruleRepository, pkg, extras)
+                request.denial?.let { return denied(it) }
                 val result = ManagerControlDatabase.get(appContext).recordDailyLaunch(
-                    pkg, LocalDate.now(), SystemClock.elapsedRealtime(), requestId, rule.dailyLaunchLimit.coerceIn(1, 50))
+                    pkg, request.day, request.nowElapsed, request.id, request.limit)
                 Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, result.accepted)
                     putInt(RuleContract.KEY_DAILY_LAUNCH_USED, result.used)
@@ -2036,6 +2066,8 @@ class RuleProvider : ContentProvider() {
         val targetUid: Int,
         val boot: Int,
         val failure: ControlActionResult?,
+        val groupUsagePending: Boolean = false,
+        val groupDailyRemainingMillis: Long? = null,
     )
 
     private fun gateResponse(code: ControlActionResult, ticket: Bundle? = null): Bundle = (ticket ?: Bundle()).apply {
@@ -2139,6 +2171,9 @@ class RuleProvider : ContentProvider() {
             if (record.protocolVersion >= 2) return gateResponse(ControlActionResult.STATE_CHANGED)
             val action = extras?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).orEmpty()
             if (action != "CANCEL") authority.failure?.let { return gateResponse(it) }
+            if (authority.groupUsagePending && action in setOf("CONFIRM", "USE_REMAINDER")) {
+                return gateResponse(ControlActionResult.UNAVAILABLE).apply { putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, true) }
+            }
             val i = authority.identity
             val completed = db.completePreOpenGate(token, action,
                 extras?.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, 0L) ?: 0L,
@@ -2184,7 +2219,8 @@ class RuleProvider : ContentProvider() {
                 extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty(),
                 extras?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).orEmpty(),
                 extras?.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, 0L) ?: 0L,
-                resultAuthority.maxPlanMillis, resultAuthority.failure, transactionNow, resultAuthority.boot)
+                resultAuthority.maxPlanMillis, resultAuthority.failure, transactionNow, resultAuthority.boot,
+                groupUsagePending = resultAuthority.groupUsagePending)
             RuleContract.METHOD_QUERY_PRE_OPEN_GATE_RESULT -> db.queryPreOpenGateResult(token, callerUid, manager,
                 requested, resultAuthority.identity, extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty(), transactionNow, resultAuthority.boot)
             RuleContract.METHOD_CONSUME_PRE_OPEN_GATE -> {
@@ -2197,6 +2233,7 @@ class RuleProvider : ContentProvider() {
         }
         return gateResponse(result.code, result.record?.let { gateTicket(it, resultAuthority, db, ctx) }).apply {
             putString(RuleContract.KEY_GATE_REQUEST_ID, extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty())
+            putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, resultAuthority.groupUsagePending)
         }
     }
 
@@ -2233,8 +2270,9 @@ class RuleProvider : ContentProvider() {
         putLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, record.planMillis)
         putString(RuleContract.KEY_GATE_APP_LABEL, authority.appLabel)
         putString(RuleContract.KEY_GROUP_NAME, authority.groupName)
+        putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, authority.groupUsagePending)
         putLong(RuleContract.KEY_GATE_USED_MILLIS, authority.usedMillis ?: -1L)
-        putLong(RuleContract.KEY_GATE_REMAINING_MILLIS, authority.maxPlanMillis ?: -1L)
+        putLong(RuleContract.KEY_GATE_REMAINING_MILLIS, authority.maxPlanMillis.takeUnless { authority.groupUsagePending } ?: -1L)
         val dailyLaunches = authority.launchLimit?.let {
             db.dailyLaunchCount(record.packageName, LocalDate.now())
         } ?: authority.launches
@@ -2259,11 +2297,12 @@ class RuleProvider : ContentProvider() {
         successCount: Long,
     ): List<UsageLine> {
         val grouped = record.groupId.isNotBlank()
-        val remaining = authority.maxPlanMillis
+        val remaining = authority.maxPlanMillis.takeUnless { authority.groupUsagePending }
         val decision = RuleDecisionSnapshot(
             grouped = grouped,
             appDailyRemainingMillis = if (grouped) null else remaining,
-            groupDailyRemainingMillis = if (grouped) remaining else null,
+            groupDailyRemainingMillis = authority.groupDailyRemainingMillis,
+            groupDailyUsagePending = authority.groupUsagePending,
             dailyLaunchUsed = dailyLaunchUsed,
             dailyLaunchLimit = authority.launchLimit,
         )
@@ -2341,6 +2380,7 @@ class RuleProvider : ContentProvider() {
 
     private data class ExtensionOpportunityAuthority(
         val maxMinutes: Int, val identity: String, val boot: Int,
+        val usageUnavailable: Boolean = false, val groupUsagePending: Boolean = false,
     )
 
     private fun validExtensionIdentifier(value: String, maxLength: Int): Boolean =
@@ -2395,8 +2435,14 @@ class RuleProvider : ContentProvider() {
                     )
                 } == true
             ) return snapshot(0)
-            if (group?.dailyEnabled ?: rule.dailyEnabled) {
-                val packages = group?.packageNames ?: setOf(pkg)
+            if (group?.dailyEnabled == true) {
+                val usage = SharedGroupUsageReader.read(ctx, group.packageNames, day, settings.usageStatsEnabled)
+                val minutes = usage.extensionMinutes((group.dailyLimitSeconds.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L),
+                    maximumSeconds, ordinaryRemainingMillis)
+                return if (minutes == null) snapshot(0).copy(usageUnavailable = true, groupUsagePending = true) else snapshot(minutes)
+            }
+            if (group == null && rule.dailyEnabled) {
+                val packages = setOf(pkg)
                 val system = runCatching {
                     DeviceUsageStatsRepository(ctx).let {
                         if (it.hasUsageAccess()) it.todayUsageSummaries(packages).takeIf { usage -> usage.keys.containsAll(packages) }
@@ -2406,7 +2452,7 @@ class RuleProvider : ContentProvider() {
                 val module = if (settings.usageStatsEnabled) runCatching {
                     UsageStatsRepository(ctx).summariesToday(packages).associateBy { it.packageName }
                 }.getOrNull() else null
-                if (system == null && module == null) return snapshot(0)
+                if (system == null && module == null) return snapshot(0).copy(usageUnavailable = true).copy(usageUnavailable = true)
                 val used = GroupUsagePolicy.authoritativeTotalMillis(
                     packages, system.orEmpty().mapValues { it.value.durationMillis },
                     module.orEmpty().mapValues { it.value.durationMillis },
@@ -2418,6 +2464,21 @@ class RuleProvider : ContentProvider() {
             return snapshot((maximumSeconds / 60L).coerceIn(0L, 1_440L).toInt())
         } finally {
             Binder.restoreCallingIdentity(callingIdentity)
+        }
+    }
+
+    private fun groupExtensionDenial(ctx: Context, group: AppGroup, settings: GlobalSettings): String? {
+        val caller = Binder.clearCallingIdentity()
+        return try {
+            val usage = SharedGroupUsageReader.read(ctx, group.packageNames, LocalDate.now(), settings.usageStatsEnabled)
+            val remaining = usage.remainingMillis((group.dailyLimitSeconds.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L))
+            when {
+                remaining == null -> "group_usage_pending"
+                remaining < (settings.extensionSeconds.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L) -> "extension_opportunity_unavailable"
+                else -> null
+            }
+        } finally {
+            Binder.restoreCallingIdentity(caller)
         }
     }
 
@@ -2486,6 +2547,7 @@ class RuleProvider : ContentProvider() {
                 if (!admitted) return denied("daily_launch_admission_unavailable")
             }
         }
+        if (authority.groupUsagePending) return denied("group_usage_pending")
         if (early && minutes > authority.maxMinutes && authority.maxMinutes > 0) {
             return denied("extension_cap_changed").apply {
                 putInt(RuleContract.KEY_EXTENSION_MAX_MINUTES, authority.maxMinutes)
@@ -2530,12 +2592,19 @@ class RuleProvider : ContentProvider() {
             // A grant must not reuse the display/GET_RULE cache. Missing entries mean that the
             // system query was unavailable; a successful query includes zero-use packages too.
             val system = DeviceUsageStatsRepository(ctx)
-            val systemUsage = runCatching { if (system.hasUsageAccess()) system.todayUsageSummaries(tracked)
-                .takeIf { it.keys.containsAll(tracked) } else null }.getOrNull()
-            val moduleUsage = if (settings.usageStatsEnabled) runCatching {
+            val groupedDaily = group?.takeIf { it.dailyEnabled }
+            val groupUsage = groupedDaily?.let {
+                SharedGroupUsageReader.read(ctx, it.packageNames, LocalDate.now(), settings.usageStatsEnabled)
+            }
+            val systemUsage = if (groupedDaily == null) runCatching {
+                if (system.hasUsageAccess()) system.todayUsageSummaries(tracked)
+                    .takeIf { it.keys.containsAll(tracked) } else null
+            }.getOrNull() else null
+            val moduleUsage = if (groupedDaily == null && settings.usageStatsEnabled) runCatching {
                 UsageStatsRepository(ctx).summariesToday(tracked).associateBy { it.packageName }
             }.getOrNull() else null
-            val used = if (systemUsage == null && moduleUsage == null) null else GroupUsagePolicy.authoritativeTotalMillis(
+            val used = if (groupUsage != null) groupUsage.lowerBoundMillis.takeIf { groupUsage.complete }
+            else if (systemUsage == null && moduleUsage == null) null else GroupUsagePolicy.authoritativeTotalMillis(
                 tracked, systemUsage.orEmpty().mapValues { it.value.durationMillis }, moduleUsage.orEmpty().mapValues { it.value.durationMillis })
             val launches = listOfNotNull(systemUsage?.get(pkg)?.launchCount, moduleUsage?.get(pkg)?.launchCount).maxOrNull()
             var failure: ControlActionResult? = when {
@@ -2545,9 +2614,15 @@ class RuleProvider : ContentProvider() {
             }
             val caps = mutableListOf<Long>()
             val dailyEnabled = group?.dailyEnabled ?: (personal && rule.dailyEnabled)
-            if (dailyEnabled) {
+            val groupRemaining = groupedDaily?.let {
+                groupUsage?.remainingMillis((it.dailyLimitSeconds.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L))
+            }
+            val groupUsagePending = groupedDaily != null && groupRemaining == null
+            if (groupedDaily != null) {
+                groupRemaining?.let(caps::add)
+            } else if (dailyEnabled) {
                 if (used == null) failure = ControlActionResult.UNAVAILABLE else caps +=
-                    ((group?.dailyLimitSeconds ?: rule.effectiveDailyLimitSeconds).coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L - used).coerceAtLeast(0L)
+                    ((rule.effectiveDailyLimitSeconds.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L) - used).coerceAtLeast(0L)
             }
             if (group?.perLaunchEnabled ?: (personal && rule.perLaunchEnabled)) {
                 val shared = group?.let { repository.getGroupPerLaunchSession(it.id) }
@@ -2584,7 +2659,7 @@ class RuleProvider : ContentProvider() {
             val cap = caps.minOrNull()
             if (cap != null && cap <= 0L && failure == null) failure = ControlActionResult.QUOTA_EXHAUSTED
             return GateAuthority(identity, config, rule.dailyLaunchLimit.takeIf { personal && rule.dailyLaunchLimitEnabled },
-                cap, used, launches, app?.loadLabel(ctx.packageManager)?.toString() ?: pkg, group?.name, app?.uid ?: -1, boot, failure)
+                cap, used, launches, app?.loadLabel(ctx.packageManager)?.toString() ?: pkg, group?.name, app?.uid ?: -1, boot, failure, groupUsagePending, groupRemaining)
         } finally { Binder.restoreCallingIdentity(cleared) }
     }
 
@@ -2593,6 +2668,67 @@ class RuleProvider : ContentProvider() {
     } catch (_: Exception) {
         // Keep existing rules authoritative while Pomodoro storage cannot be confirmed.
         null
+    }
+
+    private data class ValidatedDailyLaunch(
+        val denial: String? = null,
+        val id: String = "",
+        val day: LocalDate = LocalDate.MIN,
+        val nowElapsed: Long = 0L,
+        val limit: Int = 0,
+        val scope: DailyLaunchTransportScope? = null,
+    )
+
+    private fun validateDailyLaunch(
+        repository: RuleRepository, pkg: String, extras: Bundle?,
+    ): ValidatedDailyLaunch {
+        val id = extras?.getString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_ID).orEmpty()
+        if (!PackageNamePolicy.isValid(pkg) || !isCallerAllowed(pkg) ||
+            !isConfiguredPackage(repository, pkg) || id.length !in 8..128 ||
+            id.any { !(it.isLetterOrDigit() || it in "-_:") }
+        ) return ValidatedDailyLaunch(denial = "caller_mismatch")
+        val rule = repository.getRule(pkg)
+        val settings = repository.getGlobalSettings()
+        if (repository.groupForPackage(pkg) != null || !rule.enabled || !rule.dailyLaunchLimitEnabled ||
+            !com.liuml.apptimelimiter.core.ProtectionExecutionPolicy.ruleSnapshotMayExecute(
+                settings.protectionMode,
+                trustedNonRootRequest = Binder.getCallingUid() == Process.myUid() &&
+                    extras?.getBoolean(RuleContract.KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT, false) == true,
+            )
+        ) return ValidatedDailyLaunch(denial = "launch_limit_inactive")
+        val day = LocalDate.now()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        var scope: DailyLaunchTransportScope? = null
+        if (extras?.containsKey(RuleContract.KEY_DAILY_LAUNCH_REQUEST_DAY) == true) {
+            val rulesetGeneration = repository.rulesetGeneration()
+            if (extras.getString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_DAY) != day.toString() ||
+                extras.getLong(RuleContract.KEY_VERSION, -1L) != rule.version ||
+                extras.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, -1L) != settings.protectionModeGeneration ||
+                extras.getLong(RuleContract.KEY_RULESET_GENERATION, -1L) != rulesetGeneration
+            ) return ValidatedDailyLaunch(denial = com.liuml.apptimelimiter.core.DailyLaunchAdmissionPolicy.CONTEXT_CHANGED)
+            val deadline = extras.getLong(RuleContract.KEY_DAILY_LAUNCH_DEADLINE_ELAPSED, -1L)
+            if (nowElapsed >= deadline) return ValidatedDailyLaunch(denial = "launch_request_expired")
+            if (BuildConfig.DEBUG && pkg == "dev.timestop.scheduleqa") {
+                scope = DailyLaunchTransportScope(pkg, settings.protectionMode, day, rule.version,
+                    settings.protectionModeGeneration, rulesetGeneration, id, deadline)
+            }
+        }
+        return ValidatedDailyLaunch(id = id, day = day, nowElapsed = nowElapsed,
+            limit = rule.dailyLaunchLimit.coerceIn(1, 50), scope = scope)
+    }
+
+    private fun dailyLaunchTransportScope(ctx: Context, pkg: String, extras: Bundle?): DailyLaunchTransportScope? {
+        if (!com.liuml.apptimelimiter.AuthorityStartup.isReady) return null
+        val request = validateDailyLaunch(RuleRepository(ctx), pkg, extras)
+        val scope = request.scope ?: return null
+        val managerCaller = Binder.getCallingUid() == Process.myUid()
+        val requestsOrdinaryMode = extras?.getBoolean(RuleContract.KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT) == true
+        return scope.takeIf {
+            when (it.mode) {
+                ProtectionMode.XPOSED -> !managerCaller && !requestsOrdinaryMode
+                ProtectionMode.ACCESSIBILITY -> managerCaller && requestsOrdinaryMode
+            }
+        }
     }
 
     private fun isCallerAllowed(requestedPackage: String): Boolean {
@@ -2771,24 +2907,28 @@ class RuleProvider : ContentProvider() {
 
     private fun lookupSystemUsage(
         repository: RuleRepository,
-        usageRepository: DeviceUsageStatsRepository,
         requiredPackages: Set<String>,
+        group: AppGroup?,
     ): SystemUsageLookup {
         val today = LocalDate.now()
+        val zone = java.time.ZoneId.systemDefault().id
         val nowElapsed = SystemClock.elapsedRealtime()
-        val snapshot = synchronized(usageCacheLock) { usageSnapshot }
-        val availableSnapshot = snapshot?.takeIf {
-            it.day == today &&
-                it.packageNames.containsAll(requiredPackages)
-        }
-        val fresh = availableSnapshot != null &&
-            nowElapsed - availableSnapshot.measuredAtElapsedMillis <=
-            SYSTEM_USAGE_REFRESH_INTERVAL_MS
+        val (snapshot, lastComplete) = synchronized(usageCacheLock) { usageSnapshot to lastCompleteUsageSnapshot }
+        fun matches(sample: SystemUsageSnapshot): Boolean =
+            sample.day == today && sample.zone == zone && sample.packageNames.containsAll(requiredPackages) &&
+                (group == null || sample.membership[group.id] == RuleRuntimeIdentity.groupMembershipRevision(group))
+        val current = snapshot?.takeIf(::matches)
+        val older = lastComplete?.takeIf(::matches)
+        val usableCurrent = current?.takeIf { group != null || it.durations.keys.containsAll(requiredPackages) }
+        val fresh = usableCurrent != null &&
+            nowElapsed - usableCurrent.measuredAtElapsedMillis in 0L..SYSTEM_USAGE_REFRESH_INTERVAL_MS
+        val availableSnapshot = usableCurrent ?: older
         if (!fresh) {
             val packagesToRefresh = repository.configuredPackages()
                 .ifEmpty { requiredPackages }
                 .toSet()
-            requestSystemUsageRefresh(packagesToRefresh)
+            val membership = repository.getGroups().associate { it.id to RuleRuntimeIdentity.groupMembershipRevision(it) }
+            requestSystemUsageRefresh(packagesToRefresh, membership)
         }
         return if (availableSnapshot != null) {
             SystemUsageLookup(
@@ -2796,6 +2936,10 @@ class RuleProvider : ContentProvider() {
                 measuredAtElapsedMillis = availableSnapshot.measuredAtElapsedMillis,
                 available = true,
                 refreshPending = !fresh,
+                day = today,
+                zone = zone,
+                olderDurations = older?.durations.orEmpty(),
+                olderMeasuredAtElapsedMillis = older?.measuredAtElapsedMillis,
             )
         } else {
             SystemUsageLookup(
@@ -2809,6 +2953,7 @@ class RuleProvider : ContentProvider() {
 
     private fun requestSystemUsageRefresh(
         packageNames: Set<String>,
+        membership: Map<String, Long>,
     ) {
         if (packageNames.isEmpty()) return
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -2827,17 +2972,21 @@ class RuleProvider : ContentProvider() {
         usageRefreshExecutor.execute {
             try {
                 val queryDay = LocalDate.now()
+                val queryZone = java.time.ZoneId.systemDefault().id
                 val queryElapsed = SystemClock.elapsedRealtime()
-                // A report may invalidate the repository instance supplied by an older GET_RULE.
-                val durations = DeviceUsageStatsRepository(requireNotNull(context)).todayDurations(packageNames)
-                if (durations.keys.containsAll(packageNames) && LocalDate.now() == queryDay) {
+                val durations = runCatching {
+                    DeviceUsageStatsRepository(requireNotNull(context)).usageSnapshot(packageNames, queryDay, reuseCached = false)
+                        .summaries.mapValues { it.value.durationMillis }
+                }.getOrDefault(emptyMap())
+                if (LocalDate.now() == queryDay && java.time.ZoneId.systemDefault().id == queryZone) {
                     synchronized(usageCacheLock) {
-                        if (refreshGeneration == usageCacheGeneration) usageSnapshot = SystemUsageSnapshot(
-                            day = queryDay,
-                            packageNames = packageNames,
-                            durations = durations.toMap(),
-                            measuredAtElapsedMillis = queryElapsed,
-                        )
+                        if (refreshGeneration == usageCacheGeneration) {
+                            // Keep partial coverage in the current sample. An earlier complete
+                            // sample can only contribute a same-day, same-membership lower bound.
+                            val sample = SystemUsageSnapshot(queryDay, packageNames, durations, queryElapsed, queryZone, membership)
+                            if (durations.keys.containsAll(packageNames)) lastCompleteUsageSnapshot = sample
+                            usageSnapshot = sample
+                        }
                     }
                 }
             } finally {
@@ -2914,6 +3063,8 @@ class RuleProvider : ContentProvider() {
         val packageNames: Set<String>,
         val durations: Map<String, Long>,
         val measuredAtElapsedMillis: Long,
+        val zone: String,
+        val membership: Map<String, Long>,
     )
 
     private data class SystemUsageLookup(
@@ -2921,6 +3072,10 @@ class RuleProvider : ContentProvider() {
         val measuredAtElapsedMillis: Long,
         val available: Boolean,
         val refreshPending: Boolean,
+        val day: LocalDate? = null,
+        val zone: String? = null,
+        val olderDurations: Map<String, Long> = emptyMap(),
+        val olderMeasuredAtElapsedMillis: Long? = null,
     ) {
         companion object {
             val EMPTY = SystemUsageLookup(emptyMap(), 0L, false, false)

@@ -4,6 +4,40 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ExtensionOpportunityTest {
+    @Test fun reservedEntryDoesNotAgeBeforeTheButtonIsActionable() {
+        val reserved = ExtensionOpportunity(untimedChoice = true).advance("reserve", 100, 5)
+        assertEquals(ExtensionOpportunity.Phase.RESERVED, reserved.phase)
+        assertEquals(0L, reserved.deadline)
+        assertEquals(reserved, reserved.advance("read", 20_000, 5))
+        assertEquals(reserved, reserved.advance("start_entry", 20_000, 5, presentedAt = 20_001))
+        val entry = reserved.advance("start_entry", 21_000, 5, presentedAt = 20_000)
+        assertEquals(25_000L, entry.deadline)
+        assertEquals(entry, entry.advance("start_entry", 23_000, 5, presentedAt = 23_000))
+        assertEquals(ExtensionOpportunity.Phase.CLOSED, entry.advance("open", 25_000, 5).phase)
+    }
+
+    @Test fun anActionableTapIsKeptWhenActivationReplyArrivesAfterDeadline() {
+        val entry = ExtensionOpportunity(untimedChoice = true).advance("reserve", 100, 5)
+            .advance("start_entry", 200, 5, presentedAt = 100)
+        val choice = entry.advance("open", 5_500, 5, presentedAt = 5_099)
+        assertEquals(ExtensionOpportunity.Phase.CHOOSING, choice.phase)
+        assertTrue(choice.accepts(60_000, 60_100, 1, 5))
+        assertEquals(ExtensionOpportunity.Phase.CLOSED,
+            entry.advance("open", 5_500, 5, presentedAt = 5_100).phase)
+    }
+
+    @Test fun departureAndAuthorityDenialCloseAReservationWithoutStartingIt() {
+        val reserved = ExtensionOpportunity().advance("prepare_local", 100, 5)
+        for (closed in listOf(
+            reserved.advance("forfeit", 20_000, 5),
+            reserved.advance("start_local", 20_000, 0, presentedAt = 19_000),
+        )) {
+            assertEquals(ExtensionOpportunity.Phase.CLOSED, closed.phase)
+            assertEquals(closed, closed.advance("prepare_local", 25_000, 5))
+            assertEquals(closed, closed.advance("start_local", 25_000, 5, presentedAt = 25_000))
+        }
+    }
+
     @Test fun untimedChoiceHasNoDeadlineButEntryAndSubmissionKeepTheirBoundaries() {
         val entry = ExtensionOpportunity(untimedChoice = true).advance("visible", 100, 6)
         assertEquals(5100L, entry.deadline)

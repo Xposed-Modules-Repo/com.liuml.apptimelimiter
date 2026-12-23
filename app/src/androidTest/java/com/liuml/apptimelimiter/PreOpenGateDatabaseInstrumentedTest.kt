@@ -56,6 +56,33 @@ class PreOpenGateDatabaseInstrumentedTest {
         preferenceNames.forEach { base.deleteSharedPreferences(it) }
     }
 
+    @Test fun pendingGroupPlanCanRetryUsingTheSameRequestAndDoesNotRecordEarlySuccess() {
+        val t = issue(ticket("test.group.pending"))
+        fun confirm(pending: Boolean) = db.submitPreOpenGate(
+            t.token, t.targetUid, false, t.identity, t.identity, t.ownerGeneration,
+            "group-plan-request", "CONFIRM", 60_000L, 100_000L, null, 2_000L, 9, day,
+            groupUsagePending = pending,
+        )
+        assertEquals(ControlActionResult.UNAVAILABLE, confirm(true).code)
+        assertNull(query(t, "group-plan-request").record?.completedAction)
+        assertEquals(0L, db.completedPreOpenGateCount(t.packageName, day))
+        assertEquals(ControlActionResult.SUCCESS, confirm(false).code)
+        assertEquals(ControlActionResult.SUCCESS, confirm(true).code)
+        assertEquals(1L, db.completedPreOpenGateCount(t.packageName, day))
+    }
+
+    @Test fun pendingGroupDoesNotBypassWaitOrBlockPermittedSkip() {
+        val t = issue(ticket("test.group.skip", wait = 3L))
+        fun skip(at: Long, request: String) = db.submitPreOpenGate(
+            t.token, t.targetUid, false, t.identity, t.identity, t.ownerGeneration,
+            request, "SKIP", 0L, null, null, at, 9, day, groupUsagePending = true,
+        )
+        assertEquals(ControlActionResult.WAIT_PENDING, skip(2_000L, "group-skip-early").code)
+        assertEquals(0L, db.completedPreOpenGateCount(t.packageName, day))
+        assertEquals(ControlActionResult.SUCCESS, skip(4_000L, "group-skip-ready").code)
+        assertEquals("SKIP", db.preOpenGateRecord(t.token)?.completedAction)
+    }
+
     @Test fun successfulResultSurvivesReopenAndLostResponsesWithoutDoubleCounting() {
         val t = issue(ticket(limit = 2))
         assertEquals(ControlActionResult.SUCCESS, submit(t).code)
@@ -81,6 +108,26 @@ class PreOpenGateDatabaseInstrumentedTest {
         assertNotNull(db.consumePreOpenGateResult(t.token, t.packageName, 2_000L, currentBoot = 9))
         assertTrue(db.recordDailyLaunch(t.packageName, day, 2_000L, t.token, 1).accepted)
         assertEquals(1, db.dailyLaunchCount(t.packageName, day))
+    }
+
+    @Test fun directLaunchDistinguishesReservationFullDuplicateAndRealExhaustion() {
+        val pkg = "test.direct.launch"
+        assertTrue(db.reserveDailyLaunch(pkg, day, 1_000L, "reserved-001", 1).accepted)
+        val temporary = db.recordDailyLaunch(pkg, day, 2_000L, "opening-0001", 1)
+        assertFalse(temporary.accepted)
+        assertEquals("daily_launch_reservations_full", temporary.reason)
+        assertEquals(0, db.dailyLaunchCount(pkg, day))
+        assertTrue(db.releaseDailyLaunch(pkg, day, 2_100L, "reserved-001"))
+        assertTrue(db.recordDailyLaunch(pkg, day, 2_200L, "opening-0001", 1).accepted)
+        db.closeForTests()
+        db = open()
+        val replay = db.recordDailyLaunch(pkg, day, 2_300L, "opening-0001", 1)
+        assertTrue(replay.accepted)
+        assertEquals("duplicate", replay.reason)
+        val exhausted = db.recordDailyLaunch(pkg, day, 2_400L, "opening-0002", 1)
+        assertFalse(exhausted.accepted)
+        assertEquals("daily_launch_limit", exhausted.reason)
+        assertEquals(1, db.dailyLaunchCount(pkg, day))
     }
 
     @Test fun aRequestIdCannotBeReusedWithADifferentActionOrDuration() {

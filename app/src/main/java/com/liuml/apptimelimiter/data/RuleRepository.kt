@@ -439,10 +439,15 @@ class RuleRepository(context: Context) {
                     prefs.getInt(sessionPrefix + "count", 0) > 0
                 ) return previewExtension(packageName, safeSession).copy(allowed = false)
                 val groupedHook = group != null && settings.protectionMode == ProtectionMode.XPOSED
+                val sharedHandoff = roundRow?.optBoolean("shared_handoff") == true
+                if (sharedHandoff && (group == null || request.owner == null ||
+                    !groupOpportunityOwnerIsCurrent(group.id, packageName, request.owner.processSession))
+                ) return previewExtension(packageName, safeSession).copy(allowed = false)
+                val groupIdentity = group?.let { "${it.id}|${it.version}|${settings.protectionModeGeneration}" }
                 val stored = roundRow?.takeIf {
                     it.optInt("boot", -1) == request.bootCount &&
                         (!groupedHook || (it.optString("entry_day") == dayToken &&
-                            it.optString("entry_identity") == request.authorityIdentity)) &&
+                            it.optString("entry_identity") == (if (sharedHandoff) groupIdentity else request.authorityIdentity))) &&
                         it.optBoolean("untimed") == (request.owner != null) &&
                         (request.owner == null || it.hasOwner(request.owner))
                 }?.let(::decodeOpportunity)
@@ -530,7 +535,14 @@ class RuleRepository(context: Context) {
                         .put("package", packageName).put("request", requestId)
                         .put("boot", opportunityClaim?.bootCount).put("day", dayToken)
                         .put("touched", SystemClock.elapsedRealtime())
-                        .put("receipt_millis", duration).put("receipt_deadline", deadline),
+                        .put("receipt_millis", duration).put("receipt_deadline", deadline)
+                        .apply {
+                            if (roundRow?.optBoolean("shared_handoff") == true) {
+                                put("shared_handoff", true)
+                                put("entry_identity", roundRow.optString("entry_identity"))
+                                put("entry_day", roundRow.optString("entry_day"))
+                            }
+                        },
                 )
                 editor.putString(opportunity.key, opportunity.payload.toString())
             }
@@ -609,6 +621,9 @@ class RuleRepository(context: Context) {
             boot >= 0 && it.bootCount == boot && it.groupVersion == group.version && it.sessionId == sessionId
         }
 
+    private fun groupOpportunityOwnerIsCurrent(groupId: String, pkg: String, processSession: String): Boolean =
+        getGroupPerLaunchSession(groupId).activeOwnerId.startsWith("$pkg|$processSession:")
+
     fun extensionOpportunity(
         pkg: String, sessionId: String, operation: String, selected: Int, now: Long,
         maxMinutes: Int, boot: Int, authorityIdentity: String,
@@ -617,6 +632,8 @@ class RuleRepository(context: Context) {
         allowOwnerTransfer: Boolean = false,
         entryDeadline: Long = 0L,
         expectedDay: String = "",
+        presentedAt: Long = 0L,
+        sharedHandoff: Boolean = false,
     ): ExtensionOpportunity = synchronized(STORAGE_LIFECYCLE_LOCK) {
         check(prefs !in FAILED_EXTENSION_STORES) { "Extension storage unavailable" }
         check(boot >= 0 && authorityIdentity == extensionAuthorityIdentity(pkg)) { "extension_authority_changed" }
@@ -625,6 +642,7 @@ class RuleRepository(context: Context) {
         val ledger = readOpportunityLedger(pkg)
         val row = ledger.sessions.optJSONObject(sessionId)
         val reserveLocal = operation == "reserve_local"
+        val twoStepLocal = operation == "prepare_local" || operation == "start_local"
         // Pre-limit banners keep the quota deadline; a visible at-limit page starts here.
         val cutoff = if (entryDeadline == 0L) now + ExtensionOpportunity.ENTRY_MILLIS else entryDeadline
         val day = LocalDate.now().toString()
@@ -634,8 +652,14 @@ class RuleRepository(context: Context) {
                 !getGroupPerLaunchSession(group.id).activeOwnerId.startsWith("$pkg|${owner.processSession}:") ||
                 row != null || maxMinutes < 1 || expectedDay != day ||
                 cutoff !in (now + 1)..(now + ExtensionOpportunity.ENTRY_MILLIS))) return@synchronized closed()
-        if (row?.optBoolean("local_entry") == true && operation != "forfeit") return@synchronized closed()
-        if (operation == "forfeit" && row != null &&
+        if (twoStepLocal && (group?.enabled != true || !group.perLaunchEnabled || owner == null ||
+                owner.packageName != pkg || expectedDay != day ||
+                !getGroupPerLaunchSession(group.id).activeOwnerId.startsWith("$pkg|${owner.processSession}:") ||
+                (row != null && (!row.optBoolean("local_entry") || !row.hasOwner(owner)))
+            )) return@synchronized closed()
+        if (row?.optBoolean("local_entry") == true && operation != "forfeit" && !twoStepLocal)
+            return@synchronized closed()
+        if (operation == "forfeit" && !sharedHandoff && row != null &&
             row.optString("owner_package").let { it.isNotEmpty() && it != pkg }) return@synchronized closed()
         if (operation == "forfeit" && row?.optBoolean("local_entry") == true &&
             (owner == null || !row.hasOwner(owner))) return@synchronized closed()
@@ -646,12 +670,24 @@ class RuleRepository(context: Context) {
             return@synchronized ExtensionOpportunity(phase = ExtensionOpportunity.Phase.CLOSED)
         }
         val ownerChanged = row != null && owner != null && !row.hasOwner(owner)
+        val groupClockIdentity = group?.let { "${it.id}|${it.version}|${getGlobalSettings().protectionModeGeneration}" }
+        if (sharedHandoff) {
+            check(group?.enabled == true && group.perLaunchEnabled && owner != null &&
+                groupOpportunityOwnerIsCurrent(group.id, pkg, owner.processSession)) { "extension_owner_changed" }
+            if (row != null && (!row.optBoolean("shared_handoff") ||
+                row.optString("entry_identity") != groupClockIdentity || row.optString("entry_day") != day)) {
+                return@synchronized closed()
+            }
+        } else if (row?.optBoolean("shared_handoff") == true) {
+            return@synchronized closed()
+        }
         val groupedHook = group != null && getGlobalSettings().protectionMode == ProtectionMode.XPOSED
-        if (groupedHook && row != null && operation != "forfeit" &&
+        if (groupedHook && !sharedHandoff && row != null && operation != "forfeit" &&
             (row.optString("entry_day") != day || row.optString("entry_identity") != authorityIdentity)
         ) return@synchronized closed()
-        val compatibleTakeover = !groupedHook && ownerChanged && allowOwnerTransfer && operation in setOf("read", "visible") &&
-            row?.optString("owner_package") == owner?.packageName
+        val compatibleTakeover = (sharedHandoff && ownerChanged && operation in setOf("read", "reserve")) ||
+            (!groupedHook && ownerChanged && allowOwnerTransfer && operation in setOf("read", "visible", "reserve", "start_entry") &&
+            row?.optString("owner_package") == owner?.packageName)
         val forfeiting = operation == "forfeit"
         if (!forfeiting && row != null &&
             (row.optBoolean("untimed") != (owner != null) || (ownerChanged && !compatibleTakeover))) {
@@ -659,7 +695,8 @@ class RuleRepository(context: Context) {
         }
         val previous = row?.let(::decodeOpportunity) ?: ExtensionOpportunity(untimedChoice = owner != null)
         val current = if (reserveLocal) previous.copy(phase = ExtensionOpportunity.Phase.ENTRY, deadline = cutoff)
-            else previous.advance(operation, now, maxMinutes, selected)
+            else previous.advance(operation, now, maxMinutes, selected,
+                presentedAt.takeIf { operation != "open" || row?.optBoolean("presentation_clock") == true } ?: 0L)
         // Rendering a closed state after the deadline does not erase a confirmed in-flight tap.
         if ((forfeiting || compatibleTakeover || (operation != "read" && current != previous)) &&
             !(!previous.untimedChoice && previous.phase == ExtensionOpportunity.Phase.CHOOSING &&
@@ -675,9 +712,16 @@ class RuleRepository(context: Context) {
                 ledger.sessions.remove(stale)
             }
             val next = encodeOpportunity(current).writeOwner(owner).put("boot", boot).put("touched", now)
-            if (groupedHook) next.put("entry_day", day).put("entry_identity", authorityIdentity)
-            if (reserveLocal) next.put("local_entry", true)
-            if (forfeiting && row != null) {
+            if (groupedHook) next.put("entry_day", day)
+                .put("entry_identity", if (sharedHandoff) groupClockIdentity else authorityIdentity)
+            if (sharedHandoff) next.put("shared_handoff", true)
+            if (reserveLocal || twoStepLocal || row?.optBoolean("local_entry") == true) next.put("local_entry", true)
+            if (operation == "start_entry" || row?.optBoolean("presentation_clock") == true)
+                next.put("presentation_clock", true)
+            if (twoStepLocal && current.phase == ExtensionOpportunity.Phase.ENTRY) {
+                next.put("touched", current.deadline - ExtensionOpportunity.ENTRY_MILLIS)
+            }
+            if (forfeiting && row != null && !sharedHandoff) {
                 for (key in listOf("owner_package", "owner_process", "owner_incident")) {
                     if (row.has(key)) next.put(key, row.get(key))
                 }
@@ -1251,6 +1295,29 @@ class RuleRepository(context: Context) {
         CooldownClock.commit(prefs, editor)
         makePreferencesReadable()
         record
+    }
+
+    fun claimHookGroupCooldown(
+        groupId: String,
+        incidentId: String,
+        sourcePackage: String,
+        processSession: String,
+        occurredAtMillis: Long,
+        durationMillis: Long,
+        nowMillis: Long,
+        nowElapsedMillis: Long,
+    ): SharedCooldownClaim? = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        val prefix = "group-launch|$groupId|"
+        if (incidentId.startsWith(prefix)) {
+            val round = incidentId.removePrefix(prefix)
+            val group = groupForPackage(sourcePackage) ?: return@synchronized null
+            val boot = CooldownClock.bootCount(appContext)
+            if (group.id != groupId || !groupExtensionSessionMatches(group, round, boot) ||
+                (processSession.isNotBlank() && !groupOpportunityOwnerIsCurrent(groupId, sourcePackage, processSession)) ||
+                activeExtensionForRound(sourcePackage, round, boot, nowElapsedMillis) != null
+            ) return@synchronized null
+        }
+        claimGroupCooldown(groupId, incidentId, sourcePackage, occurredAtMillis, durationMillis, nowMillis, nowElapsedMillis)
     }
 
     fun claimGroupCooldown(

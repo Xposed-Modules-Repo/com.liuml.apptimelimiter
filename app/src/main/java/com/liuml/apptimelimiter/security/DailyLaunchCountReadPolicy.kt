@@ -30,7 +30,8 @@ object DailyLaunchCountReadPolicy {
         parse: (String) -> DailyLaunchQuotaPolicy.State?,
     ): DailyLaunchCountRead {
         if (raw == null) return DailyLaunchCountRead.Measured(0)
-        val state = parse(raw) ?: return DailyLaunchCountRead.Unknown(CORRUPT_REASON_DECODE)
+        val state = parse(raw)?.takeIf { it.used in 0..DailyLaunchQuotaPolicy.MAX_LIMIT }
+            ?: return DailyLaunchCountRead.Unknown(CORRUPT_REASON_DECODE)
         // A row written for a later day (clock moved backwards) still belongs to the newest
         // known counter; a row from an earlier day has no launches left for the queried day.
         val count = when {

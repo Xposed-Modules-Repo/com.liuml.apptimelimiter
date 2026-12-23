@@ -158,6 +158,11 @@ class WindowRestrictionPanel(
     }
 
     // A touchable accessibility overlay with FLAG_NOT_FOCUSABLE still accepts pointer input.
+    internal val extensionEntryButton: android.widget.Button? get() = extensionChoice?.entry
+
+    internal fun isExtensionEntryLaidOut(requireWindowFocus: Boolean): Boolean =
+        extensionChoice?.isEntryLaidOut(requireWindowFocus) == true
+
     internal fun isExtensionEntryReady(requireWindowFocus: Boolean = true): Boolean =
         extensionChoice?.isEntryReady(requireWindowFocus) == true
 

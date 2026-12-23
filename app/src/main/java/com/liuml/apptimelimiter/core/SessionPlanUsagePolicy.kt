@@ -114,10 +114,11 @@ object SessionPlanUsagePolicy {
             appDailyRemainingMillis = snapshot.appDailyRemainingMillis
                 ?: measuredRemaining(snapshot.appDailyMeasurement),
             groupDailyRemainingMillis = snapshot.groupDailyRemainingMillis
-                ?: measuredRemaining(snapshot.groupDailyMeasurement),
+                ?: measuredRemaining(snapshot.groupDailyMeasurement).takeUnless { snapshot.groupDailyUsagePending },
         )
         val rows = lines(displaySnapshot, SessionPlanUsageInput(nextAvailable = nextAvailable))
-            .filterNot { it.isMissing || it.labelKey == KEY_NO_ALLOWANCE }
+            .filterNot { (it.isMissing && !(snapshot.groupDailyUsagePending && it.labelKey == KEY_GROUP_DAILY)) ||
+                it.labelKey == KEY_NO_ALLOWANCE }
         val sessionRemaining = if (snapshot.grouped) {
             snapshot.groupPerLaunchRemainingMillis
         } else {
@@ -146,7 +147,9 @@ object SessionPlanUsagePolicy {
                 snapshot.appDailyMeasurement,
             )?.let(lines::add)
         }
-        quotaRow(
+        if (snapshot.grouped && snapshot.groupDailyUsagePending && snapshot.groupDailyRemainingMillis != 0L) {
+            lines += UsageLine.missing(KEY_GROUP_DAILY)
+        } else quotaRow(
             KEY_GROUP_DAILY,
             snapshot.groupDailyRemainingMillis,
             input.groupDailyUsedMillis,

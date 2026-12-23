@@ -38,6 +38,54 @@ class RuleSimulationPolicyTest {
         assertEquals(RuleSimulationReason.COOLDOWN, cooldown.reason)
     }
 
+    @Test fun `saved personal and group previews update at both boundaries without changing measured use`() {
+        val window = listOf(ScheduleWindow(setOf(6), 12 * 60, 13 * 60))
+        val personal = AppRule(
+            packageName = "demo",
+            dailyEnabled = true,
+            dailyLimitSeconds = 600,
+            scheduleEnabled = true,
+            scheduleMode = ScheduleMode.BLOCK_DURING,
+            scheduleWindows = window,
+        )
+        val group = AppGroup(
+            id = "g",
+            name = "Group",
+            enabled = true,
+            dailyEnabled = true,
+            dailyLimitSeconds = 600,
+            packageNames = setOf("demo"),
+            scheduleEnabled = true,
+            scheduleMode = ScheduleMode.BLOCK_DURING,
+            scheduleWindows = window,
+        )
+        val before = now.minusNanos(1)
+        val samples = listOf(
+            RuleSimulationInput(personal, dailyUsedMillis = 120_000, now = before),
+            RuleSimulationInput(
+                AppRule(packageName = "demo"),
+                group,
+                groupDailyUsedMillis = 120_000,
+                now = before,
+            ),
+        )
+
+        for (sample in samples) {
+            val allowed = RuleSimulationPolicy.evaluate(sample)
+            assertEquals(RuleSimulationReason.ALLOWED, allowed.reason)
+            assertEquals(480_000L, allowed.remainingMillis)
+            assertEquals(now, allowed.nextScheduleTransition)
+
+            val blocked = RuleSimulationPolicy.evaluate(sample.copy(now = now))
+            assertEquals(RuleSimulationReason.SCHEDULE, blocked.reason)
+            assertEquals(now.plusHours(1), blocked.nextScheduleTransition)
+
+            val restored = RuleSimulationPolicy.evaluate(sample.copy(now = now.plusHours(1)))
+            assertEquals(RuleSimulationReason.ALLOWED, restored.reason)
+            assertEquals(allowed.remainingMillis, restored.remainingMillis)
+        }
+    }
+
     @Test fun `daily launch quota is reflected in the settings preview`() {
         val rule = AppRule(packageName = "demo")
         val result = RuleSimulationPolicy.evaluate(

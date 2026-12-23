@@ -13,8 +13,8 @@ android {
         applicationId = "com.liuml.apptimelimiter"
         minSdk = 27
         targetSdk = 35
-        versionCode = 67
-        versionName = "0.11.28"
+        versionCode = 68
+        versionName = "0.11.29-beta.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val localBuildId = providers.gradleProperty("timeStopBuildId").orElse("workspace-unidentified").get()
@@ -26,8 +26,8 @@ android {
     productFlavors {
         create("modern") {
             dimension = "distribution"
-            versionCode = 67
-            versionName = "0.11.28"
+            versionCode = 68
+            versionName = "0.11.29-beta.1"
             buildConfigField("boolean", "MODERN_XPOSED_ENABLED", "true")
         }
     }

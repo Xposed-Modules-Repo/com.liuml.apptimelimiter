@@ -1,5 +1,9 @@
 # 项目状态
 
+## 0.11.29 Beta 1（68）
+
+仅在 GitHub 源码仓库作为预发布版分发。包含启动次数、分组用量、延时、冷却、规则预估和 LSPosed 镜像同步的边界修订。正式 Latest 和 LSPosed 模块仓库仍为 0.11.28。具体变更以 [Beta 发布说明](https://github.com/TACPR/com.liuml.apptimelimiter/releases/tag/68-0.11.29-beta.1)为准。
+
 Modern 0.11.28（67）修复首次引导保存反馈，移除旧迁移流程及构建变体。现有 Modern 规则、分组、设置和配置备份保留。安装与分发入口见[项目首页](../README.md)。
 
 便携备份支持对应的规则配置。每日实际启动次数和运行中的番茄钟会话保留在本机。

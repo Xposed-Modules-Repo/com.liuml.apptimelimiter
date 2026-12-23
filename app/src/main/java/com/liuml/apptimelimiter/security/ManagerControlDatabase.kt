@@ -161,8 +161,12 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         val key = "app:$packageName"
         val prefs = preferences(DAILY_LAUNCH_NAMESPACE)
         val old = readDailyLaunchState(prefs.getString(key, null)) ?: run {
-            if (prefs.contains(key)) return@transaction DailyLaunchResult(false, 0, limit, "state_corrupt")
+            if (prefs.contains(key)) return@transaction DailyLaunchResult(false,
+                DailyLaunchCountReadPolicy.UNKNOWN_COUNT, limit, "state_corrupt")
             null
+        }
+        if (old != null && old.used !in 0..DailyLaunchQuotaPolicy.MAX_LIMIT) {
+            return@transaction DailyLaunchResult(false, DailyLaunchCountReadPolicy.UNKNOWN_COUNT, limit, "state_corrupt")
         }
         // Older Hook processes report the fullscreen token when they consume the v1 result.
         // The gate has already committed that launch inside its completion transaction.
@@ -176,14 +180,17 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
             return@transaction DailyLaunchResult(alreadyCounted, old?.used ?: 0, limit,
                 if (alreadyCounted) "duplicate" else "gate_result_expired")
         }
-        val reserved = when (val decision = DailyLaunchQuotaPolicy.reserve(old, day, nowElapsed, requestId, limit)) {
+        val reserved = when (val decision = DailyLaunchQuotaPolicy.reserve(
+            old, day, nowElapsed, requestId, limit, distinguishReservations = true,
+        )) {
             is DailyLaunchQuotaPolicy.Decision.Reserved -> decision.state
-            is DailyLaunchQuotaPolicy.Decision.Denied -> return@transaction DailyLaunchResult(false, old?.used ?: 0, limit, decision.reason)
-            else -> return@transaction DailyLaunchResult(false, old?.used ?: 0, limit, "invalid_transition")
+            is DailyLaunchQuotaPolicy.Decision.Denied -> return@transaction DailyLaunchResult(
+                false, decision.used ?: DailyLaunchCountReadPolicy.UNKNOWN_COUNT, limit, decision.reason)
+            else -> return@transaction DailyLaunchResult(false, DailyLaunchCountReadPolicy.UNKNOWN_COUNT, limit, "invalid_transition")
         }
         when (val decision = DailyLaunchQuotaPolicy.commit(reserved, day, nowElapsed, requestId, limit)) {
             is DailyLaunchQuotaPolicy.Decision.Committed -> {
-                writeDailyLaunchState(prefs, key, decision.state)
+                if (!decision.duplicate) writeDailyLaunchState(prefs, key, decision.state)
                 DailyLaunchResult(true, decision.state.used, limit, if (decision.duplicate) "duplicate" else "")
             }
             is DailyLaunchQuotaPolicy.Decision.Denied -> DailyLaunchResult(false, reserved.used, limit, decision.reason)
@@ -371,7 +378,7 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         requestedIdentity: GatePolicy.Identity, currentIdentity: GatePolicy.Identity,
         ownerGeneration: Long, requestId: String, action: String, durationMillis: Long,
         authoritativeMaxPlanMillis: Long?, authorityFailure: ControlActionResult?, now: Long, boot: Int,
-        day: LocalDate = LocalDate.now()): PreOpenGateResult = transaction {
+        day: LocalDate = LocalDate.now(), groupUsagePending: Boolean = false): PreOpenGateResult = transaction {
         val record = preOpenGateRecord(token) ?: return@transaction PreOpenGateResult(ControlActionResult.EXPIRED)
         gateAccess(record, callerUid, manager, requestedIdentity, currentIdentity, now, boot)?.let {
             return@transaction PreOpenGateResult(it)
@@ -389,6 +396,10 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         if (record.requests.size >= GatePolicy.MAX_REQUESTS_PER_TICKET)
             return@transaction PreOpenGateResult(ControlActionResult.UNAVAILABLE, record)
         val initial = if (action == "CANCEL") null else authorityFailure
+        // The authority has not decided this request. Do not store a permanent receipt or
+        // spend a launch/plan count; a retry of this same request may have complete evidence.
+        if (initial == null && groupUsagePending && action in setOf("CONFIRM", "USE_REMAINDER"))
+            return@transaction PreOpenGateResult(ControlActionResult.UNAVAILABLE, record)
         val validation = initial ?: GatePolicy.actionResult(action, durationMillis, record.planningEnabled,
             record.allowSkip, now - record.createdElapsed >= record.waitSeconds * 1000L,
             authoritativeMaxPlanMillis, record.maxPlanMillis)

@@ -26,6 +26,63 @@ class NonRootRuleEvaluatorTest {
         planRemainingMillis = 0L,
     )
 
+    @Test fun partialGroupDoesNotPublishAFalseRemainderAndKeepsCurrentPlan() {
+        val usage = com.liuml.apptimelimiter.core.GroupUsagePolicy.coverage(
+            setOf("A", "B", "C"), mapOf("A" to 20_000L, "C" to 0L), mapOf("B" to 0L))
+        val live = snapshot().copy(grouped = true, appDailyEnabled = false, appPerSessionEnabled = false,
+            groupDailyEnabled = true, groupDailyLimitMillis = 120_000L,
+            groupDailyUsageComplete = usage.complete, groupDailyUsedMillis = usage.lowerBoundMillis,
+            planActive = true, planRemainingMillis = 30_000L)
+        val result = NonRootRuleEvaluator.evaluate(live)
+        assertNull(result.restrictionSnapshot.groupDailyRemainingMillis)
+        assertTrue(result.restrictionSnapshot.groupDailyUsagePending)
+        assertFalse(result.restrictionSnapshot.availabilityKnown)
+        assertNull(result.blockingReason)
+        assertEquals(30_000L, result.nextThresholdMillis)
+        val groupRow = com.liuml.apptimelimiter.core.SessionPlanUsagePolicy.restrictionLines(
+            result.restrictionSnapshot, null,
+        ).single { it.labelKey == com.liuml.apptimelimiter.core.SessionPlanUsagePolicy.KEY_GROUP_DAILY }
+        assertTrue(groupRow.isMissing)
+
+        val complete = NonRootRuleEvaluator.evaluate(live.copy(groupDailyUsageComplete = true))
+        assertEquals(100_000L, complete.restrictionSnapshot.groupDailyRemainingMillis)
+        assertFalse(complete.restrictionSnapshot.groupDailyUsagePending)
+    }
+
+    @Test fun incompleteGroupStillBlocksWhenTheLowerBoundReachesItsLimit() {
+        val result = NonRootRuleEvaluator.evaluate(snapshot().copy(grouped = true,
+            appDailyEnabled = false, appPerSessionEnabled = false, groupDailyEnabled = true,
+            groupDailyLimitMillis = 120_000L, groupDailyUsedMillis = 120_000L, groupDailyUsageComplete = false))
+        assertEquals(0L, result.restrictionSnapshot.groupDailyRemainingMillis)
+        assertEquals(setOf(QuotaKind.GROUP_DAILY), result.reachedKinds)
+        assertFalse(result.restrictionSnapshot.groupDailyUsagePending)
+    }
+
+    @Test fun directAdmissionCanRecoverAReceiptWhenTheReadSnapshotIsFull() {
+        val full = snapshot().copy(dailyLaunchLimitReached = true, dailyLaunchUsed = 1, dailyLaunchLimit = 1)
+        assertEquals(NonRootBlockReason.DAILY_LAUNCH_LIMIT, NonRootRuleEvaluator.evaluate(full).blockingReason)
+        val waitingForReceipt = NonRootRuleEvaluator.evaluate(full, checkDailyLaunch = false)
+        assertNull(waitingForReceipt.blockingReason)
+        assertFalse(waitingForReceipt.restrictionSnapshot.dailyLaunchLimitReached)
+    }
+
+    @Test fun lastAdmittedOpenCanDisplayAFullCounterWithoutBlockingAgain() {
+        val admitted = snapshot().copy(dailyLaunchLimitReached = false, dailyLaunchUsed = 1, dailyLaunchLimit = 1)
+        val decision = NonRootRuleEvaluator.evaluate(admitted, checkDailyLaunch = false)
+        assertNull(decision.blockingReason)
+        assertEquals(1, decision.restrictionSnapshot.dailyLaunchUsed)
+        assertEquals(5_000L, decision.nextThresholdMillis)
+    }
+
+    @Test fun independentHardBlockKeepsFullLaunchEvidenceForExtensionEligibility() {
+        val hardBlock = snapshot().copy(sessionUsedMillis = 6_000L,
+            dailyLaunchLimitReached = true, dailyLaunchUsed = 1, dailyLaunchLimit = 1)
+        val decision = NonRootRuleEvaluator.evaluate(hardBlock, checkDailyLaunch = false)
+        assertEquals(NonRootBlockReason.QUOTA, decision.blockingReason)
+        assertTrue(decision.restrictionSnapshot.dailyLaunchLimitReached)
+        assertTrue(QuotaKind.APP_DAILY_LAUNCH in decision.reachedKinds)
+    }
+
     @Test
     fun earliestThresholdWins() {
         val decision = NonRootRuleEvaluator.evaluate(snapshot())

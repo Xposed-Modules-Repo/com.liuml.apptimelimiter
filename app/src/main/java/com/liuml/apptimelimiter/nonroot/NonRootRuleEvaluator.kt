@@ -38,6 +38,7 @@ data class NonRootRuleSnapshot(
     val dailyLaunchUsed: Int? = null,
     val dailyLaunchLimit: Int? = null,
     val activeExtensionRemainingMillis: Long = 0L,
+    val groupDailyUsageComplete: Boolean = true,
 )
 
 data class NonRootRuleDecision(
@@ -59,7 +60,7 @@ data class NonRootRuleDecision(
 }
 
 object NonRootRuleEvaluator {
-    fun evaluate(snapshot: NonRootRuleSnapshot): NonRootRuleDecision {
+    fun evaluate(snapshot: NonRootRuleSnapshot, checkDailyLaunch: Boolean = true): NonRootRuleDecision {
         val unified = RuleDecisionSnapshot(
             scheduleBlocked = snapshot.scheduleBlocked,
             cooldownRemainingMillis = snapshot.cooldownRemainingMillis,
@@ -69,7 +70,11 @@ object NonRootRuleEvaluator {
                 .let { maxOf(it, snapshot.activeExtensionRemainingMillis.takeUnless { snapshot.grouped } ?: 0L) }
                 .takeIf { snapshot.appPerSessionEnabled },
             groupDailyRemainingMillis = remaining(snapshot.groupDailyLimitMillis, snapshot.groupDailyUsedMillis)
-                .takeIf { snapshot.groupDailyEnabled },
+                .takeIf { snapshot.groupDailyEnabled && (snapshot.groupDailyUsageComplete || it == 0L) },
+            groupDailyUsagePending = snapshot.groupDailyEnabled && !snapshot.groupDailyUsageComplete &&
+                snapshot.groupDailyUsedMillis < snapshot.groupDailyLimitMillis,
+            availabilityKnown = !snapshot.groupDailyEnabled || snapshot.groupDailyUsageComplete ||
+                snapshot.groupDailyUsedMillis >= snapshot.groupDailyLimitMillis,
             groupPerLaunchRemainingMillis = remaining(snapshot.groupPerSessionLimitMillis, snapshot.groupSessionUsedMillis)
                 .let { maxOf(it, snapshot.activeExtensionRemainingMillis.takeIf { snapshot.grouped } ?: 0L) }
                 .takeIf { snapshot.groupPerSessionEnabled },
@@ -85,11 +90,11 @@ object NonRootRuleEvaluator {
                 ruleLoaded = true,
                 scheduleBlocked = unified.scheduleBlocked,
                 cooldownRemainingMillis = unified.cooldownRemainingMillis,
-                reachedKinds = unified.reachedKinds,
+                reachedKinds = if (checkDailyLaunch) unified.reachedKinds else unified.reachedKinds - QuotaKind.APP_DAILY_LAUNCH,
                 grouped = unified.grouped,
-                dailyLaunchLimitReached = unified.dailyLaunchLimitReached,
-                dailyLaunchUsed = unified.dailyLaunchUsed,
-                dailyLaunchLimit = unified.dailyLaunchLimit,
+                dailyLaunchLimitReached = checkDailyLaunch && unified.dailyLaunchLimitReached,
+                dailyLaunchUsed = unified.dailyLaunchUsed.takeIf { checkDailyLaunch },
+                dailyLaunchLimit = unified.dailyLaunchLimit.takeIf { checkDailyLaunch },
                 planRemainingMillis = unified.planRemainingMillis ?: 0L,
             )
         )
@@ -98,15 +103,20 @@ object NonRootRuleEvaluator {
             LimitBlockReason.COOLDOWN -> NonRootBlockReason.COOLDOWN
             LimitBlockReason.QUOTA -> NonRootBlockReason.QUOTA
             LimitBlockReason.DAILY_LAUNCH_LIMIT -> NonRootBlockReason.DAILY_LAUNCH_LIMIT
-            null -> if (unified.primaryReason != null) NonRootBlockReason.SESSION_PLAN else null
+            null -> if (snapshot.planActive && snapshot.planRemainingMillis <= 0L) NonRootBlockReason.SESSION_PLAN else null
         }
+        // Keep full launch-count evidence for an independent hard block. It still informs
+        // extension eligibility and display when a schedule, cooldown or quota already blocks.
+        val visible = if (!checkDailyLaunch && unified.dailyLaunchLimitReached &&
+            (blockingReason == null || blockingReason == NonRootBlockReason.SESSION_PLAN)
+        ) unified.copy(dailyLaunchLimitReached = false) else unified
         return NonRootRuleDecision(
             blockingReason = blockingReason,
-            reachedKinds = unified.reachedKinds,
-            nextThresholdMillis = unified.nextThresholdMillis,
+            reachedKinds = visible.reachedKinds,
+            nextThresholdMillis = visible.nextThresholdMillis,
             sessionPlanAllowed = blockingReason == null,
-            sessionPlanIsNextThreshold = unified.planIsNextThreshold,
-            restrictionSnapshot = unified,
+            sessionPlanIsNextThreshold = visible.planIsNextThreshold,
+            restrictionSnapshot = visible,
         )
     }
 

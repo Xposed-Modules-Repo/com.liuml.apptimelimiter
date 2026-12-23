@@ -57,6 +57,8 @@ class SessionPlanPanel(
     private val fullPage: Boolean = false,
     waitDeadlineElapsed: Long? = null,
     limitSliderToAllowance: Boolean = false,
+    private val groupUsagePending: Boolean = false,
+    private val onRetryGroupUsage: (() -> Unit)? = null,
 ) : ControlPanelView(context, colors, english, fullPage) {
     private val waitHandler = Handler(Looper.getMainLooper())
     private val createdAtElapsed = SystemClock.elapsedRealtime()
@@ -70,6 +72,7 @@ class SessionPlanPanel(
         SessionPlanDurationPolicy.maxSelectableMinutes(maxAllowedMillis)
     } else SessionPlanDurationPolicy.MAX_TOTAL_MINUTES
     private var selectedMillis = defaultDraft()
+    private var pendingDraft: Long? = null
     private var busy = false
     private var renderedWaitReady = false
     private var waitLabel: TextView? = null
@@ -124,12 +127,16 @@ class SessionPlanPanel(
                 background = ui.background(colors.surfaceContainer)
             }, ui.matchWrap(bottomMargin = 12))
         }
-        if (planningEnabled) buildPlanChoices()
-        else body.addView(ui.textView(
+        if (planningEnabled && !groupUsagePending) buildPlanChoices()
+        else if (!planningEnabled) body.addView(ui.textView(
             ui.text("等待结束后点击“继续打开”", "Tap Continue after the wait ends"),
             ControlPanelStyle.TextRole.HELPER,
         ), ui.matchWrap(bottomMargin = 8))
-        if (planningEnabled) {
+        if (groupUsagePending && onRetryGroupUsage != null) {
+            startButton = addAction(ui.text("重试核对用量", "Retry checking usage"), primary = true) {
+                requestAction(onRetryGroupUsage)
+            }
+        } else if (planningEnabled && !groupUsagePending) {
             startButton = addAction(
                 if (remainingOnly != null) ui.text("使用剩余时间", "Use remaining time")
                 else ui.text("开始计划", "Start plan"),
@@ -145,14 +152,20 @@ class SessionPlanPanel(
     /** The owner clears busy on failure, or removes the panel after a confirmed success. */
     fun setActionState(busy: Boolean, feedback: String? = null) {
         this.busy = busy
-        setFeedback(feedback)
+        setFeedback(feedback ?: if (groupUsagePending) {
+            PreOpenPanelFactory.feedback("UNAVAILABLE", english, groupUsagePending = true)
+        } else null)
         updateActions()
     }
 
     /** Includes an exact sub-minute remainder; no minute rounding occurs at submission. */
-    fun draftMillis(): Long? = selectedMillis.takeIf { planningEnabled }
+    fun draftMillis(): Long? = if (groupUsagePending) pendingDraft else selectedMillis.takeIf { planningEnabled }
 
     fun restoreDraft(durationMillis: Long?) {
+        if (groupUsagePending) {
+            pendingDraft = durationMillis?.takeIf { it > 0L && planningEnabled }
+            return
+        }
         selectedMillis = SessionPlanDraftPolicy.restore(durationMillis, maxAllowedMillis)
         slider?.progress = SessionPlanDurationPolicy.normalizeSliderMinutes((selectedMillis / 60_000L).toInt())
         updateActions()
@@ -214,7 +227,7 @@ class SessionPlanPanel(
     }
 
     private fun select(durationMillis: Long) {
-        if (busy || remainingWaitMillis() > 0L || !planningEnabled ||
+        if (busy || groupUsagePending || remainingWaitMillis() > 0L || !planningEnabled ||
             !SessionPlanDurationPolicy.durationAllowed(durationMillis, maxAllowedMillis)) return
         selectedMillis = durationMillis
         slider?.progress = SessionPlanDurationPolicy.normalizeSliderMinutes((selectedMillis / 60_000L).toInt())
@@ -276,6 +289,7 @@ class SessionPlanPanel(
         val seconds = remaining / 1000L + if (remaining % 1000L > 0L) 1L else 0L
         val label = when {
             remaining > 0L -> ui.text("打开前等待 $seconds 秒", "Wait $seconds seconds before opening")
+            planningEnabled && groupUsagePending -> ui.text("等待结束，分组用量待确认", "Wait complete; group usage is unverified")
             planningEnabled -> ui.text("等待结束，请选择计划", "Ready; choose a plan")
             else -> ui.text("等待结束，可以继续打开", "Ready to continue")
         }
@@ -288,9 +302,13 @@ class SessionPlanPanel(
         renderedWaitReady = remainingWaitMillis() == 0L
         val ready = renderedWaitReady && !busy
         startButton?.let {
-            it.text = if (selectedMillis == remainingOnly) ui.text("使用剩余时间", "Use remaining time")
-                else ui.text("开始计划", "Start plan")
-            ui.setActionEnabled(it, ready && SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis))
+            if (groupUsagePending) {
+                ui.setActionEnabled(it, !busy)
+            } else {
+                it.text = if (selectedMillis == remainingOnly) ui.text("使用剩余时间", "Use remaining time")
+                    else ui.text("开始计划", "Start plan")
+                ui.setActionEnabled(it, ready && SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis))
+            }
         }
         skipButton?.let { ui.setActionEnabled(it, ready) }
         if (::exitButton.isInitialized) ui.setActionEnabled(exitButton, !busy)

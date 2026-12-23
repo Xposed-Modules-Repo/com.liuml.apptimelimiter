@@ -46,6 +46,7 @@ data class RuleDecisionSnapshot(
     val dailyLaunchLimitReached: Boolean = false,
     val dailyLaunchUsed: Int? = null,
     val dailyLaunchLimit: Int? = null,
+    val groupDailyUsagePending: Boolean = false,
 ) {
     private fun quotaRemaining(reason: RestrictionReason): Long? = when (reason) {
         RestrictionReason.APP_DAILY -> appDailyRemainingMillis.takeUnless { grouped }

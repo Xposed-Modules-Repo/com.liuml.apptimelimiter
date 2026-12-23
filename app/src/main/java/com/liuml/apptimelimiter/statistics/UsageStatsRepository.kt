@@ -324,6 +324,15 @@ class UsageStatsRepository(context: Context) {
     fun summariesToday(packageNames: Collection<String>): List<AppUsageSummary> =
         packageNames.map(::summaryToday)
 
+    /** Reports persisted positive evidence only. No row (or a counters-only row) is not measured zero. */
+    fun recordedDurationsForDay(packageNames: Collection<String>, date: LocalDate): Map<String, Long> = synchronized(LOCK) {
+        check(recoverPendingWrite()) { "Statistics storage is unavailable" }
+        packageNames.mapNotNull { pkg ->
+            val key = "$date.$pkg.duration_ms"
+            runCatching { prefs.getLong(key, -1L) }.getOrNull()?.takeIf { it > 0L }?.let { pkg to it }
+        }.toMap()
+    }
+
     fun summariesForDay(packageNames: Collection<String>, date: LocalDate): List<AppUsageSummary> =
         packageNames.map { summaryForDay(it, date) }
 

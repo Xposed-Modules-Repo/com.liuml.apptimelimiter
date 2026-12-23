@@ -8,6 +8,7 @@ import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.ipc.RuleContract
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -263,8 +264,78 @@ class ExtensionGrantInstrumentedTest {
             val nextRound = transition(com.liuml.apptimelimiter.core.SharedGroupSessionAction.ENTER,
                 bOwnerId, now + 40_000L)
             assertTrue(round != nextRound)
-            assertEquals(phase, reserve(repoB, ownerB.copy(incident = "group-launch|$groupId|$nextRound"),
-                now + 40_000L, nextRound))
+            val nextOwner = ownerB.copy(incident = "group-launch|$groupId|$nextRound")
+            fun change(operation: String, at: Long, shownAt: Long = 0L,
+                who: RuleRepository.OpportunityOwner = nextOwner,
+            ) = repoB.extensionOpportunity(who.packageName, nextRound, operation, 1, at,
+                5, boot, repoB.extensionAuthorityIdentity(who.packageName), who,
+                expectedDay = day, presentedAt = shownAt)
+            val reserved = change("prepare_local", now + 40_000L)
+            assertEquals(com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.RESERVED, reserved.phase)
+            assertEquals(0L, reserved.deadline)
+            assertEquals(reserved, change("prepare_local", now + 46_000L))
+            assertEquals(closed, change("start_local", now + 46_000L, now + 46_000L,
+                owner.copy(incident = nextOwner.incident)).phase)
+            val started = change("start_local", now + 46_050L, now + 46_000L)
+            assertEquals(phase, started.phase)
+            assertEquals(now + 51_000L, started.deadline)
+            assertEquals(started, change("start_local", now + 47_000L, now + 47_000L))
+        } finally {
+            repository.deleteGroup(groupId)
+        }
+    }
+
+    @Test
+    fun sharedEntryHandoffKeepsDeadlineAndReceiptAndFencesOldMember() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val boot = com.liuml.apptimelimiter.core.CooldownClock.bootCount(context)
+        val groupId = "qa-handoff-${java.util.UUID.randomUUID()}"
+        val peer = "com.example.extensiongrant.peer"
+        val day = LocalDate.now().toString()
+        val now = android.os.SystemClock.elapsedRealtime() - 100L
+        val wall = System.currentTimeMillis()
+        assertTrue(repository.saveGroup(com.liuml.apptimelimiter.data.AppGroup(
+            groupId, "QA shared entry", dailyEnabled = false, perLaunchEnabled = true,
+            packageNames = setOf(packageName, peer),
+        )))
+        try {
+            val repoB = RuleRepository(context)
+            val version = requireNotNull(repository.getGroup(groupId)).version
+            fun enter(pkg: String, process: String, at: Long, expected: String = "") =
+                repository.updateGroupPerLaunchSession(groupId,
+                    com.liuml.apptimelimiter.core.SharedGroupSessionAction.ENTER, version, boot,
+                    "$pkg|$process:1", expected, "", 0L, at, 30_000L).record.sessionId
+            val round = enter(packageName, "a", now)
+            val incident = "group-launch|$groupId|$round"
+            val a = RuleRepository.OpportunityOwner(packageName, "a", incident)
+            val b = RuleRepository.OpportunityOwner(peer, "b", incident)
+            fun action(repo: RuleRepository, owner: RuleRepository.OpportunityOwner, op: String, at: Long,
+                presentedAt: Long = 0L) = repo.extensionOpportunity(owner.packageName, round, op, 1, at, 5,
+                boot, repo.extensionAuthorityIdentity(owner.packageName), owner,
+                presentedAt = presentedAt, sharedHandoff = true)
+            fun cooldown(owner: RuleRepository.OpportunityOwner, elapsed: Long) =
+                repository.claimHookGroupCooldown(groupId, incident, owner.packageName, owner.processSession,
+                    wall, 5_000L, wall, elapsed)
+
+            action(repository, a, "reserve", now)
+            val opened = action(repository, a, "start_entry", now + 1, now + 1)
+            assertEquals(now + 5_001L, opened.deadline)
+            assertEquals(round, enter(peer, "b", now + 2, round))
+            assertTrue(runCatching { action(repository, a, "close", now + 3) }.isFailure)
+            assertNull(cooldown(a, now + 3))
+            assertEquals(opened, action(repoB, b, "read", now + 3))
+            val selected = action(repoB, b, "open", now + 4, now + 4)
+            assertEquals(com.liuml.apptimelimiter.core.ExtensionOpportunity.Phase.CHOOSING, selected.phase)
+            val claim = RuleRepository.OpportunityClaim(1, now + 5, 5, boot,
+                repoB.extensionAuthorityIdentity(peer), owner = b)
+            assertTrue(repoB.claimExtension(peer, day, round, "handoff-claim", claim).allowed)
+            val receipt = requireNotNull(repoB.opportunityReceipt(peer, round, day, "handoff-claim", boot))
+
+            assertEquals(round, enter(packageName, "a", now + 6, round))
+            assertEquals(receipt, repository.activeExtensionForRound(packageName, round, boot, now + 7))
+            assertNull(cooldown(a, now + 7))
+            assertEquals(4, repository.extensionRemainingCount(packageName, day))
+            assertTrue(requireNotNull(cooldown(a, receipt.deadlineElapsedMillis)).cooldownStarted)
         } finally {
             repository.deleteGroup(groupId)
         }

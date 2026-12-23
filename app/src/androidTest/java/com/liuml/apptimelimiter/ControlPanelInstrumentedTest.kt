@@ -7,6 +7,7 @@ import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Rect
 import android.os.Looper
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import android.view.KeyEvent
@@ -19,6 +20,8 @@ import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
+import com.liuml.apptimelimiter.ui.PreOpenPanelFactory
+import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ui.SessionPlanPanelCopy
 import com.liuml.apptimelimiter.ui.TargetUiPalette
 import com.liuml.apptimelimiter.ui.WindowRestrictionPanel
@@ -146,6 +149,81 @@ class ControlPanelInstrumentedTest {
 
     private fun text(root: View, value: String): Boolean = descendants(root).filterIsInstance<TextView>()
         .any { it.visibility == View.VISIBLE && it.text.toString() == value }
+
+    @Test fun pendingSnapshotHidesOldPositiveCapAndKeepsSkipSubjectToTheExistingWait() = main {
+        val ctx = context()
+        val actions = mutableListOf<Pair<String, Long>>()
+        var retries = 0
+        val ticket = planTicket(55 * 60_000L).apply {
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS, 30L)
+            putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, true)
+        }
+        val panel = PreOpenPanelFactory.create(ctx, ticket, TargetUiPalette.resolve(ctx), false,
+            { action, millis -> actions += action to millis }, {}, { retries++ })
+        assertTrue(text(panel, "分组今日用量待确认，请重试或退出应用。"))
+        assertFalse(descendants(panel).any { it is SeekBar })
+        assertFalse(descendants(panel).filterIsInstance<TextView>().any {
+            it.text.toString().contains("55") || it.text.toString() in setOf("开始计划", "使用剩余时间")
+        })
+        assertFalse(button(panel, "不计划，继续").isEnabled)
+        assertTrue(button(panel, "退出应用").isEnabled)
+        button(panel, "重试核对用量").performClick()
+        assertEquals(1, retries)
+        assertTrue(actions.isEmpty())
+
+        val expiredWait = Bundle(ticket).apply {
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_CREATED_ELAPSED, SystemClock.elapsedRealtime() - 30_001L)
+        }
+        val ready = PreOpenPanelFactory.create(ctx, expiredWait, TargetUiPalette.resolve(ctx), false,
+            { action, millis -> actions += action to millis }, {}, {})
+        assertTrue(button(ready, "不计划，继续").isEnabled)
+        button(ready, "不计划，继续").performClick()
+        assertEquals(listOf("SKIP" to 0L), actions)
+    }
+
+    @Test fun liveLossAndReadRecoveryKeepTheDraftAndVerifiedZeroStaysDistinct() = main {
+        val ctx = context()
+        val actions = mutableListOf<Pair<String, Long>>()
+        fun view(ticket: Bundle) = PreOpenPanelFactory.create(ctx, ticket, TargetUiPalette.resolve(ctx), false,
+            { action, millis -> actions += action to millis }, {}, {})
+        val verifiedTicket = planTicket(55 * 60_000L)
+        val verified = view(verifiedTicket)
+        verified.restoreDraft(7 * 60_000L)
+        assertTrue(text(verified, "当前最多可计划 55 分钟 · 仅计算前台使用时间"))
+        val pending = view(PreOpenPanelFactory.awaitingUsage(verifiedTicket))
+        pending.restoreDraft(verified.draftMillis())
+        assertFalse(text(pending, "当前最多可计划 55 分钟 · 仅计算前台使用时间"))
+
+        val recoveredTicket = Bundle(verifiedTicket).apply {
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, 24 * 60_000L)
+        }
+        assertTrue(PreOpenPanelFactory.isSameOpening(verifiedTicket, recoveredTicket))
+        assertFalse(PreOpenPanelFactory.isSameOpening(verifiedTicket, Bundle(recoveredTicket).apply {
+            putLong(RuleContract.KEY_GATE_OWNER_GENERATION, 9L)
+        }))
+        val recovered = view(recoveredTicket)
+        recovered.restoreDraft(pending.draftMillis())
+        assertEquals(7 * 60_000L, recovered.draftMillis())
+        assertTrue(text(recovered, "当前最多可计划 24 分钟 · 仅计算前台使用时间"))
+        button(recovered, "开始计划").performClick()
+        assertEquals(listOf("CONFIRM" to 7 * 60_000L), actions)
+
+        val exhausted = view(planTicket(0L))
+        assertTrue(text(exhausted, "当前没有可计划的剩余时间"))
+        assertFalse(button(exhausted, "开始计划").isEnabled)
+        assertFalse(descendants(exhausted).filterIsInstance<Button>().any { it.text == "重试核对用量" })
+    }
+
+    private fun planTicket(cap: Long) = Bundle().apply {
+        putString("package", "dev.timestop.scheduleqa")
+        putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, "view-test-session")
+        putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, "view-test-ticket")
+        putLong(RuleContract.KEY_GATE_OWNER_GENERATION, 2L)
+        putLong(RuleContract.KEY_PRE_OPEN_GATE_CREATED_ELAPSED, SystemClock.elapsedRealtime())
+        putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, cap)
+        putBoolean(RuleContract.KEY_PRE_OPEN_GATE_PLANNING_ENABLED, true)
+        putBoolean(RuleContract.KEY_PRE_OPEN_GATE_ALLOW_SKIP, true)
+    }
 
     private fun measure(root: View, widthDp: Int, heightDp: Int) {
         val width = dp(root, widthDp)

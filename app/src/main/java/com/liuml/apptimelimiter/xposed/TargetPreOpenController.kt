@@ -62,6 +62,7 @@ internal class TargetPreOpenController(
     private var panel: SessionPlanPanel? = null
     private var owner = 0L
     private var requestId: String? = null
+    private var usageRejectedRequestId: String? = null
     private var pendingAction: Pair<String, Long>? = null
     private val openingDay = LocalDate.now()
     private var receiptWaitRenewed = false
@@ -198,7 +199,7 @@ internal class TargetPreOpenController(
         if (!beginProviderWait(current)) return
         val needsClaim = changedHost || owner <= 0L
         val pending = pendingAction
-        val pendingId = requestId
+        val pendingId = requestId?.takeUnless { it == usageRejectedRequestId }
         val lease = ticket
         val pendingOwner = owner
         busy = true
@@ -245,11 +246,12 @@ internal class TargetPreOpenController(
                     if (active) transportFailure(host)
                     return@post
                 }
+                val wasPending = PreOpenPanelFactory.isUsagePending(ticket)
                 ticket = claimed
                 owner = claimed.getLong(RuleContract.KEY_GATE_OWNER_GENERATION)
                 if (!foreground) return@post
                 if (external) launchExternal()
-                else if (!needsClaim && panel != null) {
+                else if (!needsClaim && panel != null && !wasPending && !PreOpenPanelFactory.isUsagePending(claimed)) {
                     clearProviderWait()
                     panel?.setActionState(false)
                 } else render()
@@ -278,7 +280,7 @@ internal class TargetPreOpenController(
         android.util.Log.i("AppTimeLimiter", "PRE_OPEN_WAIT_SOURCE source=provider;waitedMs=" +
             (state.getLong(com.liuml.apptimelimiter.ipc.RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS) * 1_000L))
         val view = PreOpenPanelFactory.create(current, state,
-            TargetUiPalette.resolve(current, themeMode, themeColor), english, ::submit, ::exit)
+            TargetUiPalette.resolve(current, themeMode, themeColor), english, ::submit, ::exit, ::retryUsage)
         view.restoreDraft(draft)
         panel = view
         if (showDialog(current, view)) {
@@ -289,6 +291,50 @@ internal class TargetPreOpenController(
             external = true
             panel = null
             launchExternal()
+        }
+    }
+
+    private fun retryUsage() {
+        val previous = ticket ?: return
+        val view = panel ?: return
+        val current = activity.get() ?: return
+        if (!active || busy || external || !foreground || !PreOpenPanelFactory.isUsagePending(previous) ||
+            dialog?.isShowing != true || !view.isAttachedToWindow || !beginProviderWait(current)) return
+        busy = true
+        draft = view.draftMillis() ?: draft
+        io.execute {
+            val fresh = client.read(token)
+            main.post {
+                if (!acceptProviderWaitReply()) return@post
+                busy = false
+                if (isTransportUnavailable(fresh)) {
+                    activity.get()?.let(::transportFailure)
+                    return@post
+                }
+                clearProviderWait()
+                val code = fresh?.getString(RuleContract.KEY_GATE_RESULT_CODE)
+                if (fresh?.getBoolean(RuleContract.KEY_OK) == true) {
+                    if (!PreOpenPanelFactory.isSameOpening(previous, fresh)) {
+                        panel = null
+                        showError("STATE_CHANGED")
+                    } else if (!fresh.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).isNullOrEmpty()) {
+                        finishResult(fresh)
+                    } else {
+                        val host = activity.get() ?: return@post
+                        if (!recheckAuthority(host)) {
+                            if (active) transportFailure(host)
+                            return@post
+                        }
+                        ticket = fresh
+                        render()
+                    }
+                } else if (code in setOf("EXPIRED", "STATE_CHANGED", "QUOTA_EXHAUSTED")) {
+                    panel = null
+                    showError(code)
+                } else {
+                    view.setActionState(false, PreOpenPanelFactory.feedback(code, english))
+                }
+            }
         }
     }
 
@@ -348,6 +394,7 @@ internal class TargetPreOpenController(
         if (pendingAction != selection) {
             requestId = UUID.randomUUID().toString()
             pendingAction = selection
+            usageRejectedRequestId = null
             receiptWaitRenewed = false
         }
         val id = requestId ?: UUID.randomUUID().toString().also { requestId = it }
@@ -361,11 +408,20 @@ internal class TargetPreOpenController(
                     ?.takeIf { it.getBoolean(RuleContract.KEY_OK) } ?: submitted
                 else submitted
             main.post {
+                val code = result?.getString(RuleContract.KEY_GATE_RESULT_CODE)
+                val usagePending = result?.getBoolean(RuleContract.KEY_OK) != true &&
+                    PreOpenPanelFactory.isUsagePending(result) &&
+                    code !in setOf("QUOTA_EXHAUSTED", "EXPIRED", "STATE_CHANGED")
+                if (active && usagePending) {
+                    ticket = ticket?.let(PreOpenPanelFactory::awaitingUsage)
+                    if (code == "UNAVAILABLE" && action in setOf("CONFIRM", "USE_REMAINDER")) {
+                        usageRejectedRequestId = id
+                    }
+                }
                 if (!acceptProviderWaitReply()) return@post
                 busy = false
                 if (result?.getBoolean(RuleContract.KEY_OK) == true) finishResult(result)
                 else {
-                    val code = result?.getString(RuleContract.KEY_GATE_RESULT_CODE)
                     if (isTransportUnavailable(result)) {
                         activity.get()?.let(::transportFailure)
                         return@post
@@ -377,8 +433,14 @@ internal class TargetPreOpenController(
                     }
                     // A transport failure keeps the request ID for an idempotent retry.
                     if (code != null && code != "UNAVAILABLE") { requestId = null; pendingAction = null }
-                    if (foreground && !external && panel !== view) render()
-                    panel?.setActionState(false, PreOpenPanelFactory.feedback(code, english))
+                    if (code == "QUOTA_EXHAUSTED") {
+                        panel = null
+                        if (foreground) showError(code)
+                        return@post
+                    }
+                    if (foreground && !external && (usagePending || panel !== view)) render()
+                    panel?.setActionState(false, if (code == "UNAVAILABLE" && usagePending) null
+                        else PreOpenPanelFactory.feedback(code, english))
                     if (external && foreground) launchExternal()
                 }
             }

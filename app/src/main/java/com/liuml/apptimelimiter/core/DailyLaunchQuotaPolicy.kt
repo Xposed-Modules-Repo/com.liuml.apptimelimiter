@@ -27,17 +27,22 @@ object DailyLaunchQuotaPolicy {
     sealed interface Decision {
         data class Reserved(val state: State) : Decision
         data class Committed(val state: State, val duplicate: Boolean) : Decision
-        data class Denied(val reason: String) : Decision
+        data class Denied(val reason: String, val used: Int? = null) : Decision
     }
 
-    fun reserve(state: State?, today: LocalDate, nowElapsed: Long, requestId: String, limit: Int): Decision {
+    fun reserve(state: State?, today: LocalDate, nowElapsed: Long, requestId: String, limit: Int,
+        distinguishReservations: Boolean = false): Decision {
         if (!validId(requestId) || nowElapsed < 0L) return Decision.Denied("invalid_request")
         val current = normalized(state, today, nowElapsed)
         if (requestId in current.committedRequestIds || requestId in current.reservations) {
             return Decision.Reserved(current)
         }
-        if (current.used + current.reservations.size >= limit.coerceIn(MIN_LIMIT, MAX_LIMIT)) {
-            return Decision.Denied("daily_launch_limit")
+        val cap = limit.coerceIn(MIN_LIMIT, MAX_LIMIT)
+        if (current.used >= cap) return Decision.Denied(DailyLaunchAdmissionPolicy.EXHAUSTED, current.used)
+        if (current.reservations.size >= cap - current.used) {
+            val reason = if (distinguishReservations) DailyLaunchAdmissionPolicy.RESERVATIONS_FULL
+                else DailyLaunchAdmissionPolicy.EXHAUSTED
+            return Decision.Denied(reason, current.used)
         }
         return Decision.Reserved(current.copy(reservations = current.reservations + (requestId to nowElapsed)))
     }

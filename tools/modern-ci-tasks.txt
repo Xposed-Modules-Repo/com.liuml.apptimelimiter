@@ -1,0 +1,4 @@
+testModernDebugUnitTest
+lintModernDebug
+assembleModernDebug
+assembleModernDebugAndroidTest

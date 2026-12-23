@@ -3,7 +3,9 @@ package com.liuml.apptimelimiter
 import android.app.Activity
 import android.app.ActivityManager
 import android.app.AlertDialog
+import android.content.Context
 import android.content.Intent
+import android.content.res.Resources
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -44,12 +46,14 @@ import com.liuml.apptimelimiter.core.TimeQuotePolicy
 import com.liuml.apptimelimiter.core.UsageLine
 import com.liuml.apptimelimiter.core.RestrictionUsageDisplay
 import com.liuml.apptimelimiter.ui.UsageLineText
+import com.liuml.apptimelimiter.data.AppLanguageMode
 import com.liuml.apptimelimiter.data.GlobalSettings
 import com.liuml.apptimelimiter.data.LimitEnforcementMode
 import com.liuml.apptimelimiter.data.ProtectionMode
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.data.ScheduleCodec
 import com.liuml.apptimelimiter.data.ScheduleMode
+import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
@@ -336,7 +340,8 @@ open class LimitBlockActivity : Activity() {
             "INFO",
             targetPackage,
             if (restored) "BREAK_PAGE_ACTIVITY_RECREATED" else "BREAK_PAGE_ACTIVITY_CREATED",
-            "attempt=${launchAttemptId.take(12)}, nonRoot=$nonRoot, restored=$restored",
+            "attempt=${launchAttemptId.take(12)}, nonRoot=$nonRoot, restored=$restored, " +
+                "round=${extensionRoundId.ifBlank { controlSessionId }}, instance=${System.identityHashCode(this)}",
         )
     }
 
@@ -445,7 +450,9 @@ open class LimitBlockActivity : Activity() {
                     .orEmpty()
                     .ifBlank { "break:$incomingPackage:$incomingSessionId" }
             }
-        if (incomingPackage != targetPackage) {
+        val sharedHandoff = incomingPackage != targetPackage && !parentAuthInFlight &&
+            replacesSharedRestriction(this, intent)
+        if (incomingPackage != targetPackage && !sharedHandoff) {
             diagnostic(
                 "INFO",
                 incomingPackage,
@@ -455,6 +462,8 @@ open class LimitBlockActivity : Activity() {
             failIncomingVisibility(intent, "duplicate_break_page")
             return
         }
+        val previousRuntime = if (sharedHandoff && restrictionUiOwned)
+            Triple(targetPackage, restrictionIncidentId, runtimeIdentity) else null
         // Same rule as onCreate: a legacy Hook process has no session id to claim with.
         val claimFailure = if (incomingSessionId.isNotBlank()) claimRestrictionUiFailure(
                 incomingPackage,
@@ -479,8 +488,8 @@ open class LimitBlockActivity : Activity() {
             }
             return
         }
+        previousRuntime?.let { (pkg, incident, identity) -> sendRestrictionUiRelease(pkg, incident, identity) }
         setIntent(intent)
-        ensureCurrentTheme()
         val incomingAttemptId = intent.getStringExtra(EXTRA_LAUNCH_ATTEMPT_ID).orEmpty()
         if (visibilityAttemptId.isNotBlank() && visibilityAttemptId != incomingAttemptId) {
             completeVisibility(false, "replaced_by_new_attempt")
@@ -551,7 +560,10 @@ open class LimitBlockActivity : Activity() {
     }
 
     override fun onStop() {
-        if (!isChangingConfigurations && !parentAuthInFlight) extensionFlow?.closeOnDeparture()
+        if (!isChangingConfigurations && !parentAuthInFlight) {
+            extensionFlow?.closeOnDeparture()
+            if (usesSharedExtensionHandoff()) extensionFlow = null
+        }
         super.onStop()
     }
 
@@ -602,10 +614,34 @@ open class LimitBlockActivity : Activity() {
         }
     }
 
+    private fun usesSharedExtensionHandoff(): Boolean = !nonRoot && initialGroupVersion > 0L &&
+        extensionRoundId.isNotBlank()
+
+    private fun replacesSharedRestriction(existing: LimitBlockActivity, source: android.content.Intent = intent): Boolean {
+        if (!existing.usesSharedExtensionHandoff() || source.getBooleanExtra(EXTRA_NON_ROOT, false)) return false
+        val incoming = source.getStringExtra(EXTRA_TARGET_PACKAGE).orEmpty()
+        val round = source.getStringExtra(EXTRA_EXTENSION_ROUND_ID).orEmpty()
+        val process = source.getStringExtra(EXTRA_CONTROL_SESSION_ID).orEmpty()
+        if (round.isBlank() || round != existing.extensionRoundId || process.isBlank()) return false
+        return runCatching {
+            val repo = RuleRepository(applicationContext)
+            val group = repo.groupForPackage(incoming) ?: return@runCatching false
+            val sameGroup = repo.groupForPackage(existing.targetPackage)?.id == group.id
+            val active = repo.getGroupPerLaunchSession(group.id)
+            sameGroup && group.enabled && group.perLaunchEnabled && active.sessionId == round &&
+                active.bootCount == com.liuml.apptimelimiter.core.CooldownClock.bootCount(applicationContext) &&
+                active.groupVersion == source.getLongExtra(EXTRA_GROUP_VERSION, -1L) &&
+                active.activeOwnerId.startsWith("$incoming|$process:")
+        }.getOrDefault(false)
+    }
+
     private fun claimActivePage(): Boolean = synchronized(ACTIVE_PAGE_LOCK) {
         val existing = activePage?.get()
         if (existing != null && existing !== this && !existing.isFinishing && !existing.isDestroyed) {
-            return false
+            if (!replacesSharedRestriction(existing)) return false
+            existing.extensionFlow?.detach()
+            existing.extensionFlow = null
+            existing.finishWithoutAnimation("group_restriction_handoff")
         }
         activePage = WeakReference(this)
         true
@@ -617,6 +653,7 @@ open class LimitBlockActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        extensionFlow?.refresh()
         if (hasFocus) {
             cancelTaskFrontFallback("window_focused", reportSkipped = true)
             confirmVisibilityOnNextFrame()
@@ -1030,7 +1067,9 @@ open class LimitBlockActivity : Activity() {
             .orEmpty()
             .ifBlank { launchAttemptId.ifBlank { "break:$targetPackage:$controlSessionId" } }
         val settings = RuleRepository(this).getGlobalSettings()
-        applyPageCopy(settings)
+        val privatePinReady = ChildLockRepository(this).isEnabled()
+        ensureCurrentTheme(settings, privatePinReady, renderCopy = false)
+        applyPageCopy(settings, privatePinReady)
         // The target process can request a token for its own configured package. Never display
         // caller-provided copy, even with a valid token; all restriction text is derived from the
         // Provider snapshot below.
@@ -1097,12 +1136,13 @@ open class LimitBlockActivity : Activity() {
     private fun ensureCurrentTheme(
         settings: GlobalSettings = RuleRepository(this).getGlobalSettings(),
         privatePinReady: Boolean = ChildLockRepository(this).isEnabled(),
+        renderCopy: Boolean = true,
     ) {
         val colors = TargetUiPalette.resolve(this, settings.themeMode, settings.themeColor)
         val currentKey = "${settings.themeMode}/${settings.themeColor}/${colors.isDark}"
         if (currentKey == appliedThemeKey) return
         buildContent(settings)
-        if (targetPackage.isNotBlank()) applyPageCopy(settings, privatePinReady)
+        if (renderCopy && targetPackage.isNotBlank()) applyPageCopy(settings, privatePinReady)
     }
 
     private fun applyPageCopy(settings: GlobalSettings, privatePinReady: Boolean = ChildLockRepository(this).isEnabled()) {
@@ -1340,8 +1380,12 @@ open class LimitBlockActivity : Activity() {
         )
         val cooldownActive = effectiveCooldownEnd > nowMillis
         val sameDay = initialDayToken == LocalDate.now().toString()
+        val groupDailyEnabled = grouped && rule.getBoolean(RuleContract.KEY_GROUP_DAILY_ENABLED, false)
+        val groupSampleToday = rule.getString(RuleContract.KEY_GROUP_DAY_TOKEN) == LocalDate.now().toString()
+        val groupUsageVerified = groupSampleToday && rule.getBoolean(RuleContract.KEY_GROUP_USAGE_VERIFIED) &&
+            (SystemClock.elapsedRealtime() - rule.getLong(RuleContract.KEY_GROUP_MEASURED_AT_ELAPSED_MS, -1L)) in 0L..15_000L
         val groupDailyReached = dailyQuotaReached(
-            enabled = rule.getBoolean(RuleContract.KEY_GROUP_DAILY_ENABLED, false),
+            enabled = groupDailyEnabled && groupSampleToday,
             usedMillis = rule.getLong(RuleContract.KEY_GROUP_TODAY_USED_MS, -1L),
             limitSeconds = rule.getLong(
                 RuleContract.KEY_GROUP_DAILY_LIMIT_SECONDS,
@@ -1389,10 +1433,11 @@ open class LimitBlockActivity : Activity() {
                     RuleRepository.MIN_LIMIT_SECONDS, RuleRepository.MAX_LIMIT_SECONDS,
                 )
             } else null,
-            groupDailyMeasurement = if (grouped && rule.getBoolean(RuleContract.KEY_GROUP_DAILY_ENABLED, false)) {
+            groupDailyUsagePending = groupDailyEnabled && !groupUsageVerified && !groupDailyReached,
+            groupDailyMeasurement = if (groupDailyEnabled) {
                 RuleUsageMeasurement.fromProvider(
                     rule.getLong(RuleContract.KEY_GROUP_TODAY_USED_MS, -1L)
-                        .takeIf { rule.getBoolean(RuleContract.KEY_GROUP_USAGE_VERIFIED) } ?: -1L,
+                        .takeIf { groupUsageVerified } ?: -1L,
                     rule.getLong(RuleContract.KEY_GROUP_DAILY_LIMIT_SECONDS, -1L),
                     RuleRepository.MIN_LIMIT_SECONDS, RuleRepository.MAX_LIMIT_SECONDS,
                 )
@@ -1402,8 +1447,7 @@ open class LimitBlockActivity : Activity() {
             dailyLaunchUsed = dailyLaunchUsed.takeIf { rule.getBoolean(RuleContract.KEY_DAILY_LAUNCH_LIMIT_ENABLED, false) },
             dailyLaunchLimit = dailyLaunchLimit.takeIf { rule.getBoolean(RuleContract.KEY_DAILY_LAUNCH_LIMIT_ENABLED, false) },
             availabilityKnown = if (grouped) {
-                !rule.getBoolean(RuleContract.KEY_GROUP_DAILY_ENABLED, false) || groupDailyReached ||
-                    rule.getLong(RuleContract.KEY_GROUP_TODAY_USED_MS, -1L) >= 0L
+                !groupDailyEnabled || groupDailyReached || groupUsageVerified
             } else {
                 !rule.getBoolean(RuleContract.KEY_DAILY_ENABLED, false) || appDailyReached ||
                     rule.getLong(RuleContract.KEY_SYSTEM_TODAY_USED_MS, -1L) >= 0L
@@ -1563,20 +1607,23 @@ open class LimitBlockActivity : Activity() {
         val dailyKey = if (snapshot.grouped) SessionPlanUsagePolicy.KEY_GROUP_DAILY else SessionPlanUsagePolicy.KEY_DAILY
         val remainingKey = SessionPlanUsagePolicy.KEY_QUOTA_REMAINING
         return listOfNotNull(
-            restrictionDailyRow.resolve(scope, nowElapsed, rows.firstOrNull { it.labelKey == dailyKey }),
-            restrictionRemainingRow.resolve(scope, nowElapsed, rows.firstOrNull { it.labelKey == remainingKey }),
+            if (snapshot.groupDailyUsagePending) rows.firstOrNull { it.labelKey == dailyKey }
+            else restrictionDailyRow.resolve(scope, nowElapsed, rows.firstOrNull { it.labelKey == dailyKey }),
+            if (snapshot.groupDailyUsagePending) rows.firstOrNull { it.labelKey == remainingKey }
+            else restrictionRemainingRow.resolve(scope, nowElapsed, rows.firstOrNull { it.labelKey == remainingKey }),
         ) + rows.filterNot { it.labelKey == dailyKey || it.labelKey == remainingKey }
     }
 
     /** Depleted rows are bold and use the error tone, so the block survives colour-blind viewing. */
     private fun usageText(read: RestrictionRead): CharSequence? {
-        val rows = usageRowsOf(read).filterNot(UsageLine::isMissing)
+        val rows = usageRowsOf(read).filterNot { it.isMissing && it.labelKey != SessionPlanUsagePolicy.KEY_GROUP_DAILY }
         if (rows.isEmpty()) return null
+        val rowResources = restrictionUsageResources(this, english)
         val builder = SpannableStringBuilder()
         rows.forEachIndexed { index, line ->
             if (index > 0) builder.append('\n')
             val start = builder.length
-            builder.append(UsageLineText.format(resources, line))
+            builder.append(UsageLineText.format(rowResources, line))
             val color = when (UsageLineText.style(line)) {
                 UsageLineText.Style.DEPLETED, UsageLineText.Style.WARNING -> controlPanel.ui.colors.danger
                 UsageLineText.Style.NORMAL, UsageLineText.Style.MISSING -> controlPanel.ui.colors.textSecondary
@@ -1974,7 +2021,11 @@ open class LimitBlockActivity : Activity() {
                 this, targetPackage, restrictionPanel, round, controlSessionId, restrictionIncidentId,
                 eligible = { resumed && authorized && extensionFlowEligible && !taskExitInFlight && !parentAuthInFlight },
                 submissionEligible = { resumed && authorized && extensionFlowEligible },
-                reserveBeforeRendering = initialGroupVersion > 0L,
+                sharedHandoff = usesSharedExtensionHandoff(),
+                trace = { evidence ->
+                    diagnostic("INFO", targetPackage, "EXTENSION_ENTRY_STATE", evidence)
+                    logActionLayout("state")
+                },
                 onConfirm = { requestFreeExtension(it) },
                 onEnded = {
                     extensionFlowEligible = false
@@ -1995,7 +2046,7 @@ open class LimitBlockActivity : Activity() {
             )
         }
         extensionFlow?.refresh()
-        extensionView.post { logActionLayout("state") }
+        restrictionPanel.post { logActionLayout("state") }
     }
 
     /**
@@ -2012,7 +2063,7 @@ open class LimitBlockActivity : Activity() {
                 "text=${view.text.toString().take(40)}"
         }
         val signature = listOf(
-            describe("extend", extensionView),
+            restrictionPanel.extensionEntryButton?.let { describe("extend", it) } ?: "extend=unbound",
             describe("pin", parentUnlockView),
             describe("exit", exitView),
         ).joinToString("; ")
@@ -2089,6 +2140,8 @@ open class LimitBlockActivity : Activity() {
             extensionFlow?.submissionFinished(allowReselect = response != null)
             actionFeedbackView.visibility = View.VISIBLE
             actionFeedbackView.text = when (response?.getString(RuleContract.KEY_MESSAGE)) {
+                "group_usage_pending" -> if (english) "Today's group usage is pending. Try again shortly."
+                    else "分组今日用量待确认，请稍后重试。"
                 "extension_limit_reached" -> if (english) "Daily or session extension limit reached" else "每日或本轮延时次数已用完"
                 "daily_launch_limit_reached" -> if (english) "Daily open limit reached" else "今日启动次数已达到上限"
                 "cooldown_required" -> if (english) "Please wait for the cooling-off period" else "当前需完成冷却后才能继续使用"
@@ -2151,6 +2204,10 @@ open class LimitBlockActivity : Activity() {
                         putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
                         putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId)
                         putString(RuleContract.KEY_EXTENSION_ACTION, "forfeit")
+                        if (usesSharedExtensionHandoff()) {
+                            putBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF, true)
+                            putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
+                        }
                     })
             }
             flow.close()
@@ -2241,12 +2298,16 @@ open class LimitBlockActivity : Activity() {
         if (!restrictionUiOwned || targetPackage.isBlank() || restrictionIncidentId.isBlank()) return
         // finish() and onDestroy() may both reach here; never cancel a successor's same incident.
         restrictionUiOwned = false
+        sendRestrictionUiRelease(targetPackage, restrictionIncidentId, runtimeIdentity)
+    }
+
+    private fun sendRestrictionUiRelease(pkg: String, incident: String, identity: Bundle?) {
         runCatching {
             contentResolver.call(
                 RuleContract.CONTENT_URI,
                 RuleContract.METHOD_RELEASE_RESTRICTION_UI,
-                targetPackage,
-                Bundle(runtimeIdentity ?: Bundle()).apply { putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId) },
+                pkg,
+                Bundle(identity ?: Bundle()).apply { putString(RuleContract.KEY_INCIDENT_ID, incident) },
             )
         }
     }
@@ -2334,6 +2395,11 @@ open class LimitBlockActivity : Activity() {
             ?: ScheduleMode.BLOCK_DURING
 
     companion object {
+        /** Usage strings follow the accepted page language even when the Activity locale differs. */
+        internal fun restrictionUsageResources(context: Context, english: Boolean): Resources =
+            AppLocaleController.wrap(context,
+                if (english) AppLanguageMode.ENGLISH else AppLanguageMode.SIMPLIFIED_CHINESE).resources
+
         @Volatile
         private var activeRestrictionTarget: String? = null
         private val ACTIVE_PAGE_LOCK = Any()

@@ -1,6 +1,9 @@
 package com.liuml.apptimelimiter.core
 
-/** One opportunity per persisted round. V2 times only the entrance and an in-flight confirmation. */
+/**
+ * One authoritative opportunity per persisted round. Reservation binds its owner without spending
+ * the entry window. The first actionable frame anchors the deadline once; the picker stays untimed in V2.
+ */
 data class ExtensionOpportunity(
     val phase: Phase = Phase.NEW,
     val deadline: Long = 0L,
@@ -8,19 +11,29 @@ data class ExtensionOpportunity(
     val untimedChoice: Boolean = false,
     val choosingSince: Long = 0L,
 ) {
-    enum class Phase { NEW, ENTRY, CHOOSING_HIDDEN, CHOOSING, CLOSED }
+    enum class Phase { NEW, RESERVED, ENTRY, CHOOSING_HIDDEN, CHOOSING, CLOSED }
 
-    fun advance(action: String, now: Long, maxMinutes: Int, selected: Int = 1): ExtensionOpportunity {
+    fun advance(action: String, now: Long, maxMinutes: Int, selected: Int = 1, presentedAt: Long = 0L): ExtensionOpportunity {
         if (phase == Phase.CLOSED) return this
         if (action == "close" || action == "forfeit" || (action != "read" && maxMinutes < 1)) {
             return copy(phase = Phase.CLOSED)
         }
         return when (action) {
+            "reserve", "prepare_local" -> if (phase == Phase.NEW) copy(phase = Phase.RESERVED) else this
+            "start_entry", "start_local" -> if (phase == Phase.RESERVED &&
+                presentedAt in 1..now && now - presentedAt <= RECOVERY_MILLIS
+            ) copy(phase = Phase.ENTRY, deadline = presentedAt + ENTRY_MILLIS) else this
             "visible" -> if (phase == Phase.NEW) copy(phase = Phase.ENTRY, deadline = now + ENTRY_MILLIS) else this
-            "open" -> if (phase != Phase.ENTRY) this else if (now < deadline)
-                if (untimedChoice) copy(phase = Phase.CHOOSING, deadline = 0L, choosingSince = now)
-                else copy(phase = Phase.CHOOSING_HIDDEN, deadline = now + RECOVERY_MILLIS)
-            else copy(phase = Phase.CLOSED)
+            "open" -> {
+                val tappedAt = if (untimedChoice && presentedAt > 0L) presentedAt else now
+                if (phase != Phase.ENTRY) this
+                else if (tappedAt in (deadline - ENTRY_MILLIS) until deadline &&
+                    tappedAt <= now && now - tappedAt <= RECOVERY_MILLIS
+                ) {
+                    if (untimedChoice) copy(phase = Phase.CHOOSING, deadline = 0L, choosingSince = tappedAt)
+                    else copy(phase = Phase.CHOOSING_HIDDEN, deadline = now + RECOVERY_MILLIS)
+                } else copy(phase = Phase.CLOSED)
+            }
             "opened_visible" -> if (phase != Phase.CHOOSING_HIDDEN) this else if (now < deadline)
                 copy(phase = Phase.CHOOSING, deadline = now + CHOICE_MILLIS)
             else copy(phase = Phase.CLOSED)

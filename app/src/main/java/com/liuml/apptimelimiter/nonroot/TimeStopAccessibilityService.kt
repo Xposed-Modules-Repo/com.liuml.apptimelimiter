@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -27,6 +28,7 @@ class TimeStopAccessibilityService : AccessibilityService() {
     private var receiverRegistered = false
     private var packageReceiverRegistered = false
     private var compatibilityMode = NonRootCompatibilityMode.STANDARD
+    private val startupWindows = AccessibilityStartupWindowBuffer()
     private val startup = AccessibilityCoordinatorStartup(
         CoroutineScope(Dispatchers.Main), AuthorityStartup.readiness, ::connectCoordinator,
     )
@@ -34,14 +36,20 @@ class TimeStopAccessibilityService : AccessibilityService() {
     private val environmentReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> coordinator?.onScreenInteractiveChanged(false)
+                Intent.ACTION_SCREEN_OFF -> {
+                    startupWindows.invalidate(SystemClock.uptimeMillis())
+                    coordinator?.onScreenInteractiveChanged(false)
+                }
                 Intent.ACTION_SCREEN_ON,
                 Intent.ACTION_USER_PRESENT,
                 -> coordinator?.onScreenInteractiveChanged(isInteractive())
                 Intent.ACTION_TIME_CHANGED,
                 Intent.ACTION_TIMEZONE_CHANGED,
                 Intent.ACTION_DATE_CHANGED,
-                -> coordinator?.onTimeEnvironmentChanged()
+                -> {
+                    startupWindows.invalidate(SystemClock.uptimeMillis())
+                    coordinator?.onTimeEnvironmentChanged()
+                }
                 com.liuml.apptimelimiter.ipc.PomodoroAlarmReceiver.ACTION_STATE_CHANGED ->
                     coordinator?.onPomodoroStateChanged()
             }
@@ -56,6 +64,8 @@ class TimeStopAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        startupWindows.start(SystemClock.uptimeMillis())
+        registerEnvironmentReceiver()
         AuthorityStartup.ensureStarted(applicationContext)
         if (!AuthorityStartup.isReady) Log.i("TimeStop", "ACCESSIBILITY_AUTHORITY_PENDING")
         startup.start()
@@ -63,14 +73,17 @@ class TimeStopAccessibilityService : AccessibilityService() {
 
     private fun connectCoordinator() {
         coordinator?.destroy()
-        coordinator = ForegroundControlCoordinator(this)
+        val connected = ForegroundControlCoordinator(this)
+        coordinator = connected
         activeService = WeakReference(this)
         applyConfiguredEventTypes()
-        registerEnvironmentReceiver()
         registerPackageReceiver()
-        coordinator?.recoverForegroundFromUsageStats()
+        val interactive = isInteractive()
+        connected.onScreenInteractiveChanged(interactive)
         NonRootProtectionStatusRepository.get(this).notifyServiceConnectionChanged(true)
-        Log.i("TimeStop", "ACCESSIBILITY_COORDINATOR_READY")
+        val startupWindow = startupWindows.take(SystemClock.uptimeMillis(), interactive)
+        Log.i("TimeStop", "ACCESSIBILITY_COORDINATOR_READY startupWindowPending=${startupWindow != null}")
+        if (interactive) connected.recoverStartupForeground(startupWindow, ::isInteractive)
         if (RuleRepository(this).getGlobalSettings().diagnosticsEnabled) {
             DiagnosticsRepository(this).append(
                 level = "INFO",
@@ -82,24 +95,26 @@ class TimeStopAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (coordinator == null) return
-        val eventType = event?.eventType ?: return
+        event ?: return
+        val active = coordinator
+        val eventType = event.eventType
+        if (active == null) {
+            rememberStartupWindow(event, eventType)
+            return
+        }
         val source = ForegroundSignalPolicy.sourceForEvent(
             eventType = eventType,
             mode = compatibilityMode,
         ) ?: return
         NonRootProtectionStatusRepository.get(this).recordAccessibilitySignal(source)
-        val packageName = event?.let {
-            AccessibilityForegroundEventPolicy.packageForForegroundEvent(
-                eventType = eventType,
-                packageName = it.packageName,
-                ownPackageName = packageName,
-                ignoreOwnPackageWindowEvent =
-                    coordinator?.shouldIgnoreOwnOverlayWindowEvents() == true,
-                compatibilityMode = compatibilityMode,
-            )
-        } ?: return
-        coordinator?.onForegroundSignal(
+        val packageName = AccessibilityForegroundEventPolicy.packageForForegroundEvent(
+            eventType = eventType,
+            packageName = event.packageName,
+            ownPackageName = packageName,
+            ignoreOwnPackageWindowEvent = active.shouldIgnoreOwnOverlayWindowEvents(),
+            compatibilityMode = compatibilityMode,
+        ) ?: return
+        active.onForegroundSignal(
             packageName = packageName,
             eventType = eventType,
             source = source,
@@ -107,7 +122,21 @@ class TimeStopAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun rememberStartupWindow(event: AccessibilityEvent, eventType: Int) {
+        // Before authority is ready, accept only the window event types already enabled in
+        // the service XML. Content events still use the configured, live confirmation path.
+        val source = ForegroundSignalPolicy.sourceForEvent(eventType, NonRootCompatibilityMode.STANDARD) ?: return
+        val packageName = AccessibilityForegroundEventPolicy.packageForForegroundEvent(
+            eventType, event.packageName, packageName,
+        )
+        val nowUptime = SystemClock.uptimeMillis()
+        val eventUptime = event.eventTime
+        val window = packageName?.let { AccessibilityStartupWindowBuffer.Window(it, eventType, source) }
+        startupWindows.offer(window, eventUptime, nowUptime, isInteractive())
+    }
+
     override fun onInterrupt() {
+        startupWindows.invalidate(SystemClock.uptimeMillis())
         coordinator?.onServiceInterrupted()
     }
 
@@ -131,6 +160,7 @@ class TimeStopAccessibilityService : AccessibilityService() {
 
     private fun disconnectCoordinator() {
         startup.stop()
+        startupWindows.stop()
         val published = activeService?.get() === this
         if (published) activeService = null
         coordinator?.destroy()
@@ -154,7 +184,6 @@ class TimeStopAccessibilityService : AccessibilityService() {
         }
         ContextCompat.registerReceiver(this, environmentReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
         receiverRegistered = true
-        coordinator?.onScreenInteractiveChanged(isInteractive())
     }
 
     private fun registerPackageReceiver() {

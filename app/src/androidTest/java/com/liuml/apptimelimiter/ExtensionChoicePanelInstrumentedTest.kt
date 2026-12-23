@@ -29,6 +29,13 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ExtensionChoicePanelInstrumentedTest {
+    private fun assertHiddenEntry(entry: View) {
+        assertEquals(View.INVISIBLE, entry.visibility)
+        assertFalse(entry.isEnabled)
+        assertFalse(entry.isClickable)
+        assertEquals(View.IMPORTANT_FOR_ACCESSIBILITY_NO, entry.importantForAccessibility)
+    }
+
     @Test fun usageRefreshKeepsSliderPositionSelectionAndDetailsStable() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         instrumentation.runOnMainSync {
@@ -108,7 +115,7 @@ class ExtensionChoicePanelInstrumentedTest {
             assertEquals(1, opened)
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Checking)
-            assertEquals(View.GONE, button.visibility)
+            assertHiddenEntry(button)
             assertTrue(panel.content.body.visibleTexts().any { it == "正在检查延时资格…" })
         }
     }
@@ -166,7 +173,7 @@ class ExtensionChoicePanelInstrumentedTest {
             assertTrue(opened.await(6, TimeUnit.SECONDS))
             scenario.onActivity {
                 assertEquals(ExtensionOpportunity.Phase.CHOOSING, choice.state.phase)
-                assertEquals(View.GONE, panel.content.headerActions.getChildAt(0).visibility)
+                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
                 flow.detach()
                 mount(it)
             }
@@ -212,6 +219,41 @@ class ExtensionChoicePanelInstrumentedTest {
         }
     }
 
+    @Test fun anInvisibleEntryDoesNotForfeitAndGetsAFullWindowWhenVisible() {
+        ActivityScenario.launch(EmbeddedControlTestActivity::class.java).use { scenario ->
+            val choice = LocalExtensionChoice(6) { true }
+            var ended = 0
+            lateinit var flow: ExtensionChoiceFlow
+            lateinit var panel: WindowRestrictionPanel
+            scenario.onActivity { activity ->
+                panel = WindowRestrictionPanel(activity, TargetUiPalette.resolve(activity), true, {}, {}, {})
+                panel.alpha = 0f
+                activity.setContentView(panel)
+                flow = ExtensionChoiceFlow(activity, "test", panel, "round", eligible = { true },
+                    onConfirm = {}, onEnded = { ended++ }, requireWindowFocus = false, local = choice)
+                flow.refresh()
+            }
+            SystemClock.sleep(ExtensionOpportunity.ENTRY_MILLIS + 500L)
+            var shownAfter = 0L
+            scenario.onActivity {
+                assertEquals(0, ended)
+                assertEquals(ExtensionOpportunity.Phase.NEW, choice.state.phase)
+                assertFalse(panel.isExtensionEntryReady(false))
+                shownAfter = SystemClock.elapsedRealtime()
+                panel.alpha = 1f
+                flow.refresh()
+            }
+            awaitEntry(scenario, choice)
+            scenario.onActivity {
+                assertTrue(panel.isExtensionEntryReady(false))
+                assertTrue(choice.state.deadline >= shownAfter + ExtensionOpportunity.ENTRY_MILLIS)
+                requireNotNull(panel.extensionEntryButton).performClick()
+                assertEquals(ExtensionOpportunity.Phase.CHOOSING, choice.state.phase)
+                flow.detach()
+            }
+        }
+    }
+
     @Test fun rebuiltEntryKeepsDeadlineAndExpiryLeavesPanelMounted() {
         ActivityScenario.launch(EmbeddedControlTestActivity::class.java).use { scenario ->
             val choice = LocalExtensionChoice(6) { true }
@@ -237,11 +279,11 @@ class ExtensionChoicePanelInstrumentedTest {
             SystemClock.sleep((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L) + 150L)
             scenario.onActivity {
                 assertEquals(1, ended)
-                assertEquals(View.GONE, panel.content.headerActions.getChildAt(0).visibility)
+                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
                 assertTrue(panel.isShown)
                 flow.detach()
                 mount(it)
-                assertEquals(View.GONE, panel.content.headerActions.getChildAt(0).visibility)
+                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
                 flow.detach()
             }
         }

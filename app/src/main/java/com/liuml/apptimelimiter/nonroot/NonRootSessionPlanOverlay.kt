@@ -111,6 +111,44 @@ class NonRootSessionPlanOverlay(
         ), onShown = {})
     }
 
+    fun showDailyLaunchAdmission(
+        packageName: String, english: Boolean, terminalMessage: String?,
+        bounds: com.liuml.apptimelimiter.core.TargetWindowBounds?,
+    ): Boolean {
+        dismiss()
+        val settings = RuleRepository(service).getGlobalSettings()
+        val root = com.liuml.apptimelimiter.ui.ControlPanelView(service,
+            TargetUiPalette.resolve(service, settings.themeMode, settings.themeColor), english)
+        root.setAppIdentity(packageName)
+        root.setUsageTextVisible(false)
+        root.statusView.text = if (english) "TIME STOP" else "时停"
+        root.titleView.text = terminalMessage ?: if (english) "Confirming today's open count…" else "正在确认今日启动次数…"
+        if (terminalMessage != null) {
+            root.descriptionView.text = if (english) "Close this app window, then open it again to retry."
+                else "请关闭此应用窗口，再重新打开。"
+        }
+        if (bounds != null) {
+            val size = android.graphics.Point()
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.getRealSize(size)
+            if (!bounds.fits(size.x, size.y)) return false
+        }
+        val params = WindowManager.LayoutParams(
+            bounds?.let { it.right - it.left } ?: WindowManager.LayoutParams.MATCH_PARENT,
+            bounds?.let { it.bottom - it.top } ?: WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT,
+        )
+        if (bounds != null) {
+            params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            params.gravity = Gravity.TOP or Gravity.LEFT
+            params.x = bounds.left
+            params.y = bounds.top
+        }
+        return attach(packageName, "DAILY_LAUNCH_ADMISSION", root, params, onShown = {})
+    }
+
     fun showUsageTip(packageName: String, message: String, english: Boolean, limitTip: Boolean = false): Boolean {
         if (limitTip && isShowing(packageName, "USAGE_TIP")) dismiss("limit_tip_priority")
         if (isShowing || message.isBlank()) return false

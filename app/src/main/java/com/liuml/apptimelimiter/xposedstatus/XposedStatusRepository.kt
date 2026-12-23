@@ -79,19 +79,7 @@ private class LibXposedServiceAdapter(
     }
 
     override fun replaceRemotePreferences(group: String, values: Map<String, *>) {
-        val editor = service.getRemotePreferences(group).edit().clear()
-        values.forEach { (key, value) ->
-            when (value) {
-                is Boolean -> editor.putBoolean(key, value)
-                is Float -> editor.putFloat(key, value)
-                is Int -> editor.putInt(key, value)
-                is Long -> editor.putLong(key, value)
-                is String -> editor.putString(key, value)
-                is Set<*> -> editor.putStringSet(key, value.filterIsInstance<String>().toSet())
-                null -> editor.remove(key)
-            }
-        }
-        check(editor.commit()) { "Remote preferences commit failed" }
+        replaceRemoteRulePreferences(service.getRemotePreferences(group).edit(), values)
     }
 }
 
@@ -177,16 +165,15 @@ class XposedStatusRepository private constructor() {
         val context = appContext ?: return
         serviceExecutor.execute {
             if (!serviceSession.isCurrent(adapter)) return@execute
-            runCatching {
-                if (!com.liuml.apptimelimiter.AuthorityStartup.storageReady) return@runCatching
+            val diagnostic = runCatching {
+                if (!com.liuml.apptimelimiter.AuthorityStartup.storageReady) return@execute
                 val values = RuleRepository(context).hookRuleSnapshot()
-                if (!serviceSession.isCurrent(adapter)) return@runCatching
+                if (!serviceSession.isCurrent(adapter)) return@execute
                 adapter.replaceRemotePreferences(RuleRepository.PREFS_NAME, values)
-                appendDiagnostic(event = "XPOSED_REMOTE_RULES_SYNCED",
-                    stateSignature = "${values.size}:${values[RuleRepository.KEY_RULESET_GENERATION]}", message = "entries=${values.size}")
-            }.onFailure { error ->
-                appendDiagnostic(level = "ERROR", event = "XPOSED_REMOTE_RULES_SYNC_FAILED", message = errorSummary(error))
-            }
+                RemoteRuleSubmission(values.size, values[RuleRepository.KEY_RULESET_GENERATION] as? Long)
+            }.toRemoteRuleSubmissionDiagnostic(::errorSummary)
+            appendDiagnostic(level = diagnostic.level, event = diagnostic.event,
+                stateSignature = diagnostic.stateSignature, message = diagnostic.message)
         }
     }
 

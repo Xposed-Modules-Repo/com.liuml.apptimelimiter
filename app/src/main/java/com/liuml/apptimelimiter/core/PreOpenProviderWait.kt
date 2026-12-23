@@ -28,7 +28,7 @@ internal object PreOpenProviderWait {
 
     /** An ambiguous first issue can be retried with the same token. Only authority can admit it. */
     fun retryableReply(code: String?, reason: String?, initialTicket: Boolean): Boolean =
-        code == "UNAVAILABLE" && (initialTicket || reason == "migration_not_ready" || reason == "authority_not_ready")
+        code == "UNAVAILABLE" && (initialTicket || reason == "authority_not_ready" || reason == "migration_not_ready")
 
     /** The watchdog may start the bridge after the first request. Its callback has that head start. */
     fun deadlineAfterBridge(initialDeadline: Long, now: Long): Long {

@@ -6,7 +6,7 @@ package com.liuml.apptimelimiter.core
  * The dialog is used by two very different callers:
  * - `REPLAN`: the user changed the plan while the app is in front; the host is a live activity.
  * - `INITIAL`: the provider gate could not hand out a ticket and the hook degraded to the local
- *   dialog ([com.liuml.apptimelimiter.xposed.AppTimeLimitHook.degradeToLocalDialog]). It runs in the
+ *   dialog ([com.liuml.apptimelimiter.xposed.RuntimeLimiter.degradeToLocalDialog]). It runs in the
  *   target process, which may see no manager at all.
  *
  * Both are legitimate, so `mode` must *not* gate visibility on its own — an earlier guard

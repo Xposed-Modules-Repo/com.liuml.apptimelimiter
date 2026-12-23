@@ -134,6 +134,8 @@ object RuleContract {
     const val KEY_DAILY_LAUNCH_LIMIT = "daily_launch_limit"
     const val KEY_DAILY_LAUNCH_USED = "daily_launch_used"
     const val KEY_DAILY_LAUNCH_REQUEST_ID = "daily_launch_request_id"
+    const val KEY_DAILY_LAUNCH_REQUEST_DAY = "daily_launch_request_day"
+    const val KEY_DAILY_LAUNCH_DEADLINE_ELAPSED = "daily_launch_deadline_elapsed"
     const val KEY_PRE_OPEN_GATE_TOKEN = "pre_open_gate_token"
     const val KEY_PRE_OPEN_GATE_ACTION = "pre_open_gate_action"
     const val KEY_PRE_OPEN_GATE_PLAN_MILLIS = "pre_open_gate_plan_millis"
@@ -198,6 +200,8 @@ object RuleContract {
     const val KEY_EXTENSION_REQUIRES_AD = "extension_requires_ad"
     const val KEY_EXTENSION_SESSION_ID = "extension_session_id"
     const val KEY_EXTENSION_ACTION = "action"
+    const val KEY_EXTENSION_SHARED_HANDOFF = "extension_shared_handoff"
+    const val KEY_EXTENSION_PRESENTED_ELAPSED = "extension_presented_elapsed"
     const val KEY_EXTENSION_FLOW_VERSION = "extension_flow_version"
     const val EXTENSION_FLOW_VERSION_UNTIMED = 2
     const val EXTENSION_FLOW_VERSION_LOCAL = 3
@@ -246,6 +250,9 @@ object RuleContract {
     const val KEY_GROUP_DAILY_LIMIT_SECONDS = "group_daily_limit_seconds"
     const val KEY_GROUP_TODAY_USED_MS = "group_today_used_ms"
     const val KEY_GROUP_USAGE_VERIFIED = "group_usage_verified"
+    const val KEY_REQUEST_FRESH_GROUP_USAGE = "request_fresh_group_usage"
+    const val KEY_GROUP_USAGE_FRESH_READ = "group_usage_fresh_read"
+    const val KEY_GROUP_USAGE_PENDING = "group_usage_pending"
     const val KEY_GROUP_PER_LAUNCH_ENABLED = "group_per_launch_enabled"
     const val KEY_GROUP_PER_LAUNCH_LIMIT_SECONDS = "group_per_launch_limit_seconds"
     const val KEY_GROUP_SCHEDULE_ENABLED = "group_schedule_enabled"

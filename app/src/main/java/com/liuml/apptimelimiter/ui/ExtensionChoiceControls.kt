@@ -159,8 +159,12 @@ internal class ExtensionChoiceControls(
         confirm.backgroundTintList = null
     }
 
-    fun isEntryReady(requireWindowFocus: Boolean): Boolean =
+    fun isEntryLaidOut(requireWindowFocus: Boolean): Boolean =
         (!requireWindowFocus || entry.hasWindowFocus()) && ControlPanelMount.isActuallyVisible(entry)
+
+    fun isEntryReady(requireWindowFocus: Boolean): Boolean =
+        isEntryLaidOut(requireWindowFocus) && entry.isEnabled && entry.isClickable &&
+            entry.currentTextColor != Color.TRANSPARENT
 
     fun isSelectionOperable(requireWindowFocus: Boolean): Boolean =
         isOperable(confirm, requireWindowFocus) && (sliderMaxMinutes == 1 || isOperable(slider, requireWindowFocus))

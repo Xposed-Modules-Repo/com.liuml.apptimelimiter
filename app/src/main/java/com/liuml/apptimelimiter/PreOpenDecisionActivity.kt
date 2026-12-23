@@ -18,6 +18,7 @@ import com.liuml.apptimelimiter.ui.ControlPanelView
 import com.liuml.apptimelimiter.ui.PlanPopup
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
 import com.liuml.apptimelimiter.ui.TargetUiPalette
+import com.liuml.apptimelimiter.ui.TargetUiColors
 import java.util.UUID
 import java.util.concurrent.Executors
 import com.liuml.apptimelimiter.security.ControlActivityGuard
@@ -36,6 +37,7 @@ class PreOpenDecisionActivity : Activity() {
     private var ticketCancelled = false
     private var exitBridge: android.os.IBinder? = null
     private var panel: SessionPlanPanel? = null
+    private var activeTicket: Bundle? = null
     private var draft: Long? = null
     private var requestId = ""
     private var requestedAction = ""
@@ -120,14 +122,49 @@ class PreOpenDecisionActivity : Activity() {
                 protocol = v
                 owner = ticket.getLong(RuleContract.KEY_GATE_OWNER_GENERATION)
                 english = UiLanguage.isEnglish(settings.languageMode, this)
-                val view = PreOpenPanelFactory.create(this, ticket,
-                    TargetUiPalette.resolve(this, settings.themeMode, settings.themeColor), english, ::complete, ::exitTarget)
-                view.restoreDraft(draft)
-                panel = view
-                missingUsageRows = com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot.fromBundle(ticket).usageTexts.count { it.missing }
-                setContentView(view)
-                PlanPopup.configure(window, view.colors)
-                view.post { reportDecisionVisible() }
+                renderTicket(ticket, TargetUiPalette.resolve(this, settings.themeMode, settings.themeColor))
+            }
+        }
+    }
+
+    private fun renderTicket(ticket: Bundle, colors: TargetUiColors) {
+        draft = panel?.draftMillis() ?: draft
+        activeTicket = ticket
+        val view = PreOpenPanelFactory.create(this, ticket, colors, english, ::complete, ::exitTarget, ::retryUsage)
+        view.restoreDraft(draft)
+        panel = view
+        missingUsageRows = com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot.fromBundle(ticket).usageTexts.count { it.missing }
+        setContentView(view)
+        PlanPopup.configure(window, colors)
+        view.post { reportDecisionVisible() }
+    }
+
+    private fun retryUsage() {
+        val previous = activeTicket ?: return
+        val view = panel ?: return
+        if (busy || finishedAction || ticketCancelled || !PreOpenPanelFactory.isUsagePending(previous)) return
+        busy = true
+        val expected = generation
+        io.execute {
+            val fresh = call(RuleContract.METHOD_GET_PRE_OPEN_GATE)
+            main.post {
+                if (generation != expected || isDestroyed || isFinishing) return@post
+                busy = false
+                val code = fresh?.getString(RuleContract.KEY_GATE_RESULT_CODE)
+                if (fresh?.getBoolean(RuleContract.KEY_OK) == true) {
+                    if (!PreOpenPanelFactory.isSameOpening(previous, fresh)) {
+                        showFailure(PreOpenPanelFactory.exitOnlyFeedback("STATE_CHANGED", english))
+                    } else if (!fresh.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).isNullOrEmpty()) {
+                        finishedAction = true
+                        finish()
+                    } else {
+                        renderTicket(fresh, view.colors)
+                    }
+                } else if (code in setOf("EXPIRED", "STATE_CHANGED", "QUOTA_EXHAUSTED")) {
+                    showFailure(PreOpenPanelFactory.exitOnlyFeedback(code, english))
+                } else {
+                    view.setActionState(false, PreOpenPanelFactory.feedback(code, english))
+                }
             }
         }
     }
@@ -163,11 +200,19 @@ class PreOpenDecisionActivity : Activity() {
                 } else {
                     val code = result?.getString(RuleContract.KEY_GATE_RESULT_CODE)
                     if (code != null && code != "UNAVAILABLE") requestId = ""
-                    val reason = result?.getString("reason")
-                    if (result == null || reason == "migration_not_ready" || reason == "authority_not_ready") {
+                    if (result == null || result.getString("reason") in setOf("authority_not_ready", "migration_not_ready")) {
                         showFailure(if (english) "Time Stop could not verify this session." else "时停暂时无法校验本次使用。")
+                    } else if (code == "QUOTA_EXHAUSTED") {
+                        showFailure(PreOpenPanelFactory.exitOnlyFeedback(code, english))
                     } else {
-                        panel?.setActionState(false, PreOpenPanelFactory.feedback(code, english))
+                        val view = panel
+                        if (PreOpenPanelFactory.isUsagePending(result) && view != null &&
+                            code !in setOf("QUOTA_EXHAUSTED", "EXPIRED", "STATE_CHANGED")) {
+                            activeTicket?.let { renderTicket(PreOpenPanelFactory.awaitingUsage(it), view.colors) }
+                        }
+                        panel?.setActionState(false, if (code == "UNAVAILABLE" &&
+                            PreOpenPanelFactory.isUsagePending(activeTicket)) null
+                        else PreOpenPanelFactory.feedback(code, english))
                     }
                 }
             }
@@ -279,6 +324,7 @@ class PreOpenDecisionActivity : Activity() {
     private fun showFailure(message: String) {
         draft = panel?.draftMillis() ?: draft
         panel = null
+        activeTicket = null
         val colors = TargetUiPalette.resolve(this, AppThemeMode.SYSTEM, AppThemeColor.GREEN)
         val view = ControlPanelView(this, colors, english, fullPage = false)
         view.setAppIdentity(target.takeIf { it.isNotBlank() })

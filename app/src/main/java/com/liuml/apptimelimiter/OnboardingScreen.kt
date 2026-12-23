@@ -1129,7 +1129,7 @@ private fun FeatureStep(
         Text(t("设备级设置", "Device-wide settings"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
         OnboardingToggle(
             t("允许普通延时", "Allow ordinary extensions"),
-            t("全局开关；仍受目标应用的“允许普通延时”及次数规则约束。", "Global switch; the app-level switch and quota still apply."),
+            t("全局开关；仍受目标应用的“此应用允许延时”及次数规则约束。", "Global switch. The target app’s “Allow extensions for this app” switch and quotas still apply."),
             global.extensionEnabled,
         ) { onGlobalChange(global.copy(extensionEnabled = it)) }
         if (global.extensionEnabled) {
@@ -1142,7 +1142,7 @@ private fun FeatureStep(
                 onGlobalChange(global.copy(extensionSeconds = minutes.toLong() * 60L))
             }
             NumberField(
-                t("每日最多延时次数（全部应用共享）", "Daily extension limit (shared by all apps)"),
+                t("每日共享延时次数", "Shared daily extension count"),
                 global.extensionDailyLimit.toString(),
                 1,
                 ExtensionQuotaPolicy.MAX_DAILY_LIMIT,
@@ -1150,11 +1150,11 @@ private fun FeatureStep(
                 onGlobalChange(global.copy(extensionDailyLimit = it.toIntOrNull() ?: global.extensionDailyLimit))
             }
             Text(
-                t("每轮可延时一次，分组成员共享这次机会。", "One extension per round, shared by apps in a group."),
+                t("每日次数由全部应用共享。每轮可延时一次，分组成员共享这次机会。", "All apps share the daily count. One extension per round, shared by apps in a group."),
                 style = MaterialTheme.typography.bodySmall,
             )
         }
-        OnboardingToggle(t("到限提醒", "Limit reminder"), t("到限前约 30 秒显示顶部提示。", "Show a small tip about 30 seconds before the limit."), global.exitWarningEnabled) {
+        OnboardingToggle(t("到限前提醒", "Reminder before the limit"), t("到限前约 30 秒显示顶部提示。", "Show a small tip about 30 seconds before the limit."), global.exitWarningEnabled) {
             onGlobalChange(global.copy(exitWarningEnabled = it))
         }
         OnboardingToggle(t("提醒震动", "Vibrate for warnings"), "", global.exitWarningVibrationEnabled) {
@@ -1201,12 +1201,12 @@ private fun ReviewStep(
         ReviewLine(
             t("设备级延时", "Device-wide extension"),
             if (global.extensionEnabled) t(
-                "单次最长 ${global.extensionSeconds / 60L} 分钟，每日最多 ${global.extensionDailyLimit} 次，每轮一次",
-                "Up to ${global.extensionSeconds / 60L} min, ${global.extensionDailyLimit}/day, once per round",
+                "单次最长 ${global.extensionSeconds / 60L} 分钟，全部应用每日共享 ${global.extensionDailyLimit} 次，每轮一次",
+                "Up to ${global.extensionSeconds / 60L} min, ${global.extensionDailyLimit}/day shared by all apps, once per round",
             ) else t("关闭", "Off"),
         )
         ReviewLine(t("提醒", "Warnings"), buildList {
-            if (global.exitWarningEnabled) add(t("退出前", "exit warning"))
+            if (global.exitWarningEnabled) add(t("到限前提醒", "reminder before the limit"))
             if (global.exitWarningVibrationEnabled) add(t("震动", "vibration"))
             if (global.usageMilestoneReminderEnabled) add(t("半小时", "30-minute"))
         }.ifEmpty { listOf(t("关闭", "Off")) }.joinToString("、"))

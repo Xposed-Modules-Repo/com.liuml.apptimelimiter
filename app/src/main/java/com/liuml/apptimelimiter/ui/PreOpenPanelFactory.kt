@@ -2,7 +2,9 @@ package com.liuml.apptimelimiter.ui
 
 import android.content.Context
 import android.os.Bundle
-import com.liuml.apptimelimiter.core.UsageLine
+import com.liuml.apptimelimiter.core.SessionPlanUsagePolicy
+import com.liuml.apptimelimiter.core.UsageEmphasis
+import com.liuml.apptimelimiter.core.UsageRowWirePolicy
 import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot
 
@@ -20,29 +22,51 @@ import com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot
  */
 object PreOpenPanelFactory {
     fun create(context: Context, ticket: Bundle, colors: TargetUiColors, english: Boolean,
-        submit: (String, Long) -> Unit, exit: () -> Unit): SessionPlanPanel {
+        submit: (String, Long) -> Unit, exit: () -> Unit, retryUsage: () -> Unit): SessionPlanPanel {
         val snapshot = PreOpenGateSnapshot.fromBundle(ticket)
+        val pending = isUsagePending(ticket)
         val planning = ticket.getBoolean(RuleContract.KEY_PRE_OPEN_GATE_PLANNING_ENABLED)
         val created = ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_CREATED_ELAPSED)
         val wait = ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS).coerceIn(0L, 300L)
+        val cap = ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, -1L)
+            .takeIf { it >= 0L && !pending }
         return SessionPlanPanel(context = context, colors = colors, english = english,
             copy = panelCopy(
                 snapshot = snapshot,
                 english = english,
                 planning = planning,
                 targetPackageName = ticket.getString("package").orEmpty(),
+                usagePending = pending,
             ), quote = null, includeDebugChoice = false,
-            maxAllowedMillis = ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, -1L).takeIf { it >= 0L },
+            maxAllowedMillis = cap,
             onStart = { duration ->
-                val cap = ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, -1L)
                 val action = if (ticket.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 1) >= 2 &&
-                    cap in 1L..59_999L && duration == cap) "USE_REMAINDER" else "CONFIRM"
+                    cap != null && cap in 1L..59_999L && duration == cap) "USE_REMAINDER" else "CONFIRM"
                 submit(action, duration)
             }, onSkip = { submit("SKIP", 0L) },
             onExit = exit, onClose = exit, waitSeconds = wait,
             allowSkip = ticket.getBoolean(RuleContract.KEY_PRE_OPEN_GATE_ALLOW_SKIP),
-            planningEnabled = planning, waitDeadlineElapsed = created + wait * 1000L)
+            planningEnabled = planning, waitDeadlineElapsed = created + wait * 1000L,
+            groupUsagePending = pending, onRetryGroupUsage = retryUsage).apply { setActionState(false) }
     }
+
+    internal fun isUsagePending(ticket: Bundle?): Boolean =
+        ticket?.getBoolean(RuleContract.KEY_GROUP_USAGE_PENDING) == true
+
+    /** A rejection may carry only the pending bit. Preserve the lease and wait when updating it. */
+    internal fun awaitingUsage(ticket: Bundle): Bundle = Bundle(ticket).apply {
+        putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, true)
+    }
+
+    /** A read must never transfer ownership or extend this opening's wait. */
+    internal fun isSameOpening(previous: Bundle, fresh: Bundle): Boolean =
+        previous.getString("package") == fresh.getString("package") &&
+            previous.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN) == fresh.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN) &&
+            previous.getString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID) == fresh.getString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID) &&
+            previous.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 1) == fresh.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 1) &&
+            previous.getLong(RuleContract.KEY_GATE_OWNER_GENERATION) == fresh.getLong(RuleContract.KEY_GATE_OWNER_GENERATION) &&
+            previous.getLong(RuleContract.KEY_PRE_OPEN_GATE_CREATED_ELAPSED) == fresh.getLong(RuleContract.KEY_PRE_OPEN_GATE_CREATED_ELAPSED) &&
+            previous.getLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS) == fresh.getLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS)
 
     /**
      * Builds the copy both hosts hand to [SessionPlanPanel].
@@ -61,7 +85,21 @@ object PreOpenPanelFactory {
          * app decides to synthesise sentences on its own.
          */
         legacySentencesAllowed: Boolean = false,
+        usagePending: Boolean = false,
     ): SessionPlanPanelCopy {
+        if (usagePending) {
+            val rows = if (snapshot.usageRows.size == snapshot.usageTexts.size) {
+                snapshot.usageRows.zip(snapshot.usageTexts).filter { (row, _) ->
+                    row.labelKey in setOf(SessionPlanUsagePolicy.KEY_DAILY_LAUNCH,
+                        RuleContract.USAGE_LINE_GATE_SUCCESS, RuleContract.USAGE_LINE_GATE_WAIT)
+                }.map { it.second }
+            } else emptyList()
+            val pendingRow = UsageRowWirePolicy.TextRow(
+                if (english) "Today's group usage is unavailable" else "分组今日用量暂不可用",
+                UsageEmphasis.NORMAL, depleted = false, missing = true,
+            )
+            return copy(english, planning, snapshot.appLabel, targetPackageName, emptyList(), listOf(pendingRow) + rows)
+        }
         val sentencesOnly = legacySentencesAllowed && snapshot.usageTexts.isEmpty()
         val usageLines = when {
             snapshot.usageTexts.isNotEmpty() -> emptyList()
@@ -112,7 +150,11 @@ object PreOpenPanelFactory {
             else "时停暂时无法校验本次使用，请关闭此页面。"
     }
 
-    fun feedback(code: String?, english: Boolean): String = when (code) {
+    fun feedback(code: String?, english: Boolean, groupUsagePending: Boolean = false): String =
+        if (code == "UNAVAILABLE" && groupUsagePending) {
+            if (english) "Today's group usage is unverified. Retry or exit the app."
+            else "分组今日用量待确认，请重试或退出应用。"
+        } else when (code) {
         "WAIT_PENDING" -> if (english) "Please finish the waiting period." else "等待尚未结束，请稍候。"
         "QUOTA_EXHAUSTED" -> if (english) "No allowance or launch slot remains." else "可用额度或启动名额不足。"
         "STATE_CHANGED" -> if (english) "Rules or page ownership changed. Reopen this app to refresh." else "规则或页面状态已变化，请重新进入应用。"

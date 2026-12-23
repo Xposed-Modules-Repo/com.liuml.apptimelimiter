@@ -46,8 +46,12 @@ class DeviceUsageStatsRepository(context: Context) {
         return usageSnapshot(packageNames, LocalDate.now())
     }
 
-    fun usageSnapshot(packageNames: Collection<String>, date: LocalDate): CalculatedUsageSnapshot {
-        if (packageNames.isEmpty() || !hasUsageAccess()) return CalculatedUsageSnapshot()
+    fun usageSnapshot(
+        packageNames: Collection<String>, date: LocalDate, reuseCached: Boolean = true,
+    ): CalculatedUsageSnapshot {
+        if (packageNames.isEmpty() || !hasUsageAccess() ||
+            appContext.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != true
+        ) return CalculatedUsageSnapshot()
         val now = System.currentTimeMillis()
         val tracked = packageNames.toSet()
         val zone = ZoneId.systemDefault()
@@ -71,7 +75,7 @@ class DeviceUsageStatsRepository(context: Context) {
         val exclusions = runCatching {
             controlUsageLedger.intervals(tracked, startOfDay, queryEnd, nowElapsed, now, boot)
         }.getOrDefault(emptyMap())
-        synchronized(this) {
+        if (reuseCached) synchronized(this) {
             summariesCache?.takeIf {
                 it.day == date && it.zoneId == zoneId && it.packageNames == tracked &&
                     it.boot == boot && it.exclusions == exclusions &&
@@ -83,11 +87,13 @@ class DeviceUsageStatsRepository(context: Context) {
             ?: return CalculatedUsageSnapshot()
         val usageEvents = runCatching {
             manager.queryEvents((startOfDay - EVENT_LOOKBACK_MS).coerceAtLeast(0L), queryEnd)
-        }.getOrElse { return CalculatedUsageSnapshot() }
-        val transitions = buildList<UsageTimelineEvent> {
+        }.getOrNull() ?: return CalculatedUsageSnapshot()
+        // A successful device-wide event query covers every requested member. Failed/null queries
+        // leave the map empty rather than running the calculator on fabricated absence.
+        val transitions = runCatching { buildList<UsageTimelineEvent> {
             val event = UsageEvents.Event()
             while (usageEvents.hasNextEvent()) {
-                usageEvents.getNextEvent(event)
+                check(usageEvents.getNextEvent(event))
                 @Suppress("DEPRECATION")
                 when (event.eventType) {
                     UsageEvents.Event.MOVE_TO_FOREGROUND -> if (event.packageName in tracked) {
@@ -111,8 +117,8 @@ class DeviceUsageStatsRepository(context: Context) {
                     }
                 }
             }
-        }
-        val snapshot = UsageEventDurationCalculator.calculateSnapshot(
+        } }.getOrElse { return CalculatedUsageSnapshot() }
+        val calculated = UsageEventDurationCalculator.calculateSnapshot(
             tracked,
             startOfDay,
             queryEnd,
@@ -120,9 +126,9 @@ class DeviceUsageStatsRepository(context: Context) {
             exclusions = exclusions,
         )
         synchronized(this) {
-            summariesCache = CachedSummaries(date, zoneId, tracked, nowElapsed, now, boot, exclusions, snapshot)
+            summariesCache = CachedSummaries(date, zoneId, tracked, nowElapsed, now, boot, exclusions, calculated)
         }
-        return snapshot
+        return calculated
     }
 
     fun todayDurations(packageNames: Collection<String>): Map<String, Long> =

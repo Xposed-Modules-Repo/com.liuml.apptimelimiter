@@ -1,6 +1,9 @@
 package com.liuml.apptimelimiter.nonroot
 
 import com.liuml.apptimelimiter.BuildConfig
+import com.liuml.apptimelimiter.core.DailyLaunchAdmissionPolicy as DailyLaunchAdmission
+import com.liuml.apptimelimiter.core.DailyLaunchCountPolicy
+import com.liuml.apptimelimiter.ipc.DailyLaunchAdmissionCall
 import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.Intent
@@ -101,6 +104,11 @@ class ForegroundControlCoordinator(
     private val preOpenGateExitBridges = mutableMapOf<String, Bundle>()
     private val dailyLaunchAdmissions = java.util.concurrent.ConcurrentHashMap<String,
         com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission>()
+    private val dailyLaunchProcessId = UUID.randomUUID()
+    private val dailyLaunchIo = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "time-stop-launch-admission").apply { isDaemon = true }
+    }
+    private var dailyLaunchHold: DailyLaunchHold? = null
     /** One `DAILY_LAUNCH_UNKNOWN` per package per service lifetime; the count re-reads per launch. */
     private val dailyLaunchUnknownLoggedPackages = mutableSetOf<String>()
     private val recordedLimitIncidents = linkedSetOf<String>()
@@ -138,7 +146,20 @@ class ForegroundControlCoordinator(
         }
     }
 
-    fun recoverForegroundFromUsageStats() {
+    internal fun recoverStartupForeground(
+        window: AccessibilityStartupWindowBuffer.CapturedWindow?,
+        isScreenInteractive: () -> Boolean,
+    ) {
+        recoverForegroundFromUsageStats(foregroundGeneration.get(), window, isScreenInteractive)
+    }
+
+    fun recoverForegroundFromUsageStats() = recoverForegroundFromUsageStats(null, null, null)
+
+    private fun recoverForegroundFromUsageStats(
+        startupGeneration: Long?,
+        startupWindow: AccessibilityStartupWindowBuffer.CapturedWindow?,
+        isStartupScreenInteractive: (() -> Boolean)?,
+    ) {
         executor.execute {
             val recovered = deviceUsageRepository.currentForegroundSnapshot()
             if (recovered == null) {
@@ -151,7 +172,24 @@ class ForegroundControlCoordinator(
                 return@execute
             }
             handler.post {
-                if (destroyed) return@post
+                if (destroyed || (startupGeneration != null && foregroundGeneration.get() != startupGeneration) ||
+                    isStartupScreenInteractive?.invoke() == false
+                ) return@post
+                val nowUptime = SystemClock.uptimeMillis()
+                if (startupWindow?.matchesCurrentForeground(recovered.packageName, nowUptime, interactive) == true) {
+                    val window = startupWindow.window
+                    val observedAtMillis = System.currentTimeMillis() - (nowUptime - startupWindow.eventUptimeMillis)
+                    statusRepository.recordAccessibilitySignal(window.source)
+                    log(window.packageName, "NON_ROOT_STARTUP_WINDOW_CONFIRMED",
+                        "source=${window.source}, ageMs=${nowUptime - startupWindow.eventUptimeMillis}")
+                    onForegroundSignal(window.packageName, window.type, window.source, observedAtMillis)
+                    return@post
+                }
+                if (startupWindow != null) {
+                    log(startupWindow.window.packageName, "NON_ROOT_STARTUP_WINDOW_DISCARDED",
+                        "ageMs=${nowUptime - startupWindow.eventUptimeMillis}, usageMatches=" +
+                            (startupWindow.window.packageName == recovered.packageName))
+                }
                 val shouldAccept = ForegroundSignalPolicy.shouldOverrideWithUsageStats(
                     current = lastForegroundSignal,
                     usagePackageName = recovered.packageName,
@@ -184,6 +222,7 @@ class ForegroundControlCoordinator(
         val previousUiState = uiState
         generation.incrementAndGet()
         foregroundGeneration.incrementAndGet()
+        clearDailyLaunchHold()
         handler.removeCallbacksAndMessages(null)
         overlay.dismiss("protection_mode_changed")
         pendingBreakPageAttempt = null
@@ -293,6 +332,9 @@ class ForegroundControlCoordinator(
                     currentExecutionSnapshot = foregroundExecutionSnapshot,
                 )
             ) {
+                val recoveredFromUsage = foregroundExecutionSnapshot?.source in setOf(
+                    ForegroundSignalSource.USAGE_STATS_RECOVERY, ForegroundSignalSource.USAGE_STATS_RECONCILE,
+                )
                 val confirmedGeneration = foregroundGeneration.incrementAndGet()
                 foregroundExecutionSnapshot = ForegroundExecutionSnapshot(
                     packageName = packageName,
@@ -314,8 +356,10 @@ class ForegroundControlCoordinator(
                         packageName,
                         "NON_ROOT_FOREGROUND_SIGNAL",
                         "source=$source, eventType=$eventType, kind=$kind, " +
-                            "accepted=restored_after_transient_surface",
+                            "accepted=" + if (recoveredFromUsage) "confirmed_after_usage_recovery"
+                            else "restored_after_transient_surface",
                     )
+                    statusRepository.recordForegroundAccepted(source, observedAtMillis)
                     scheduleEvaluation(packageName, 0L)
                 }
             }
@@ -349,6 +393,7 @@ class ForegroundControlCoordinator(
             )
             restoreInterruptedPlanPrompt(previous, "foreground_changed_to_$kind")
         }
+        clearDailyLaunchHold()
         cancelPendingActionForForeground(packageName, kind, "foreground_changed")
         overlay.dismiss("foreground_changed:$previous->$packageName")
         if (
@@ -751,6 +796,7 @@ class ForegroundControlCoordinator(
     fun onScreenInteractiveChanged(isInteractive: Boolean) {
         if (interactive == isInteractive) return
         interactive = isInteractive
+        if (!isInteractive) foregroundGeneration.incrementAndGet()
         val packageName = foregroundPackage
         if (packageName == null) {
             if (isInteractive) recoverForegroundFromUsageStats()
@@ -759,6 +805,7 @@ class ForegroundControlCoordinator(
         val nowElapsed = SystemClock.elapsedRealtime()
         if (!isInteractive) {
             pauseSession(packageName, nowElapsed)
+            clearDailyLaunchHold()
             overlay.dismiss()
             transitionUiState(
                 NonRootUiExecutionState.IDLE,
@@ -768,7 +815,6 @@ class ForegroundControlCoordinator(
             foregroundPackage = null
             foregroundExecutionSnapshot = null
             foregroundDetectedAtMillis = 0L
-            foregroundGeneration.incrementAndGet()
             generation.incrementAndGet()
         } else {
             // Do not resume the package that was foreground before the screen turned off. The
@@ -891,6 +937,7 @@ class ForegroundControlCoordinator(
         foregroundPackage?.let { pauseSession(it, SystemClock.elapsedRealtime()) }
         foregroundPackage = null
         foregroundExecutionSnapshot = null
+        clearDailyLaunchHold()
         overlay.dismiss("accessibility_interrupted")
         pendingBreakPageAttempt = null
         visibleRestrictionPackage = null
@@ -913,6 +960,8 @@ class ForegroundControlCoordinator(
         destroyed = true
         restoreVisiblePlanAfterServiceRestart()
         foregroundPackage?.let { pauseSession(it, SystemClock.elapsedRealtime()) }
+        clearDailyLaunchHold()
+        dailyLaunchIo.shutdownNow()
         overlay.dismiss("coordinator_destroyed")
         pendingBreakPageAttempt = null
         visibleRestrictionPackage = null
@@ -988,7 +1037,18 @@ class ForegroundControlCoordinator(
             )
         }
         val state = sessions[packageName] ?: runtimeStore.loadSession(packageName) ?: return
-        if (state.foregroundStartedAtElapsedMillis <= 0L) return
+        if (state.foregroundStartedAtElapsedMillis <= 0L) {
+            // The launch hold froze counting. Only a real departure starts the normal round grace.
+            if (dailyLaunchHold?.let { it.packageName == packageName && it.sessionId == state.sessionId } == true &&
+                state.backgroundedAtElapsedMillis <= 0L) {
+                val interval = restIntervalMillis(repository.getRule(packageName), repository.groupForPackage(packageName))
+                val departed = state.copy(backgroundedAtElapsedMillis = nowElapsed,
+                    graceEndsAtElapsedMillis = nowElapsed + interval)
+                sessions[packageName] = departed
+                persistSession(departed, "daily_launch_background")
+            }
+            return
+        }
         val paused = NonRootSessionPolicy.background(
             state, nowElapsed,
             restIntervalMillis(repository.getRule(packageName), repository.groupForPackage(packageName)),
@@ -1254,6 +1314,10 @@ class ForegroundControlCoordinator(
 
     private fun needsUiPreflight(result: EvaluationResult): Boolean =
         result.decision.blockingReason != null ||
+            (result.rule.enabled && result.rule.dailyLaunchLimitEnabled && result.group == null &&
+                !result.rule.preOpenGateEnabled &&
+                !hasNonRootDailyLaunchAdmission(result.packageName, result.session.sessionId,
+                    result.foregroundDetectedAtMillis, result.rule.version, result.settings.protectionModeGeneration, LocalDate.now())) ||
             (
                 (result.group?.preOpenGateEnabled ?: result.rule.preOpenGateEnabled) &&
                     !result.session.planPromptHandled
@@ -1276,13 +1340,13 @@ class ForegroundControlCoordinator(
         } else {
             setOf(packageName)
         }
-        val systemSummaries = if (deviceUsageRepository.hasUsageAccess()) {
-            deviceUsageRepository.todayUsageSummaries(trackedPackages)
-        } else {
-            emptyMap()
-        }
-        val moduleSummaries = usageRepository.summariesToday(trackedPackages)
-            .associateBy { it.packageName }
+        val usageDay = LocalDate.now()
+        val usageZone = ZoneId.systemDefault()
+        val systemSummaries = runCatching {
+            deviceUsageRepository.usageSnapshot(trackedPackages, usageDay, reuseCached = group?.dailyEnabled != true).summaries
+        }.getOrDefault(emptyMap())
+        val moduleSummaries = runCatching { usageRepository.summariesForDay(trackedPackages, usageDay) }
+            .getOrDefault(emptyList()).associateBy { it.packageName }
         val nowElapsed = SystemClock.elapsedRealtime()
         val sessionUsed = NonRootSessionPolicy.foregroundUsedMillis(session, nowElapsed)
         val activeSegment = (
@@ -1317,19 +1381,19 @@ class ForegroundControlCoordinator(
             appModuleUsed,
         )
         val appDailyUsed = appReminderUsed
-        val groupDailyUsed = group?.let { activeGroup ->
-            GroupUsagePolicy.authoritativeTotalMillis(
-                packageNames = activeGroup.packageNames,
-                systemDurations = systemSummaries.mapValues { it.value.durationMillis },
-                moduleDurations = moduleSummaries.mapValues { entry ->
-                    if (entry.key == packageName) {
-                        safeAdd(entry.value.durationMillis, activeSegment)
-                    } else {
-                        entry.value.durationMillis
-                    }
-                },
-            )
-        } ?: 0L
+        val groupDailyUsage = group?.takeIf { it.dailyEnabled }?.let { activeGroup ->
+            val measured = if (settings.usageStatsEnabled) runCatching {
+                usageRepository.recordedDurationsForDay(activeGroup.packageNames, usageDay)
+            }.getOrDefault(emptyMap()) else emptyMap()
+            val module = measured.toMutableMap()
+            if (session.foregroundDayToken == usageDay.toString() && activeSegment > 0L) {
+                module[packageName] = safeAdd(module[packageName] ?: 0L, activeSegment)
+            }
+            val sameDay = LocalDate.now() == usageDay && ZoneId.systemDefault() == usageZone
+            GroupUsagePolicy.coverage(activeGroup.packageNames,
+                systemSummaries.mapValues { it.value.durationMillis }.takeIf { sameDay }.orEmpty(),
+                module.takeIf { sameDay }.orEmpty())
+        }
         val constraints = buildList {
             if (personal && rule.scheduleEnabled) {
                 add(ScheduleConstraint(rule.scheduleMode, rule.scheduleWindows))
@@ -1385,8 +1449,10 @@ class ForegroundControlCoordinator(
             runCatching {
                 com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext)
                     .dailyLaunchCount(packageName, LocalDate.now())
-            }.getOrNull()?.takeIf { it >= 0 } ?: rule.dailyLaunchLimit.coerceIn(1, 50)
-        } else 0
+            }.getOrDefault(DailyLaunchCountPolicy.UNKNOWN)
+        } else DailyLaunchCountPolicy.UNKNOWN
+        val alreadyAdmitted = hasNonRootDailyLaunchAdmission(packageName, session.sessionId, detectedAtMillis,
+            rule.version, settings.protectionModeGeneration, LocalDate.now())
         val snapshot = NonRootRuleSnapshot(
             scheduleBlocked = constraints.isNotEmpty() && !scheduleDecision.allowed,
             cooldownRemainingMillis = (effectiveCooldownEnd - nowMillis).coerceAtLeast(0L),
@@ -1396,7 +1462,8 @@ class ForegroundControlCoordinator(
             appPerSessionEnabled = personal && rule.perLaunchEnabled,
             appPerSessionLimitMillis = safeLimitMillis(rule.perLaunchLimitSeconds),
             groupDailyEnabled = group?.dailyEnabled == true,
-            groupDailyUsedMillis = groupDailyUsed,
+            groupDailyUsedMillis = groupDailyUsage?.lowerBoundMillis ?: 0L,
+            groupDailyUsageComplete = groupDailyUsage?.complete ?: true,
             groupDailyLimitMillis = safeLimitMillis(
                 group?.dailyLimitSeconds ?: RuleRepository.DEFAULT_GROUP_LIMIT_SECONDS,
             ),
@@ -1409,12 +1476,10 @@ class ForegroundControlCoordinator(
             planActive = session.planActive,
             planRemainingMillis = NonRootSessionPolicy.planRemainingMillis(session, nowElapsed),
             grouped = group != null,
-            dailyLaunchLimitReached = personal && rule.dailyLaunchLimitEnabled &&
-                dailyLaunchUsed >= rule.dailyLaunchLimit.coerceIn(1, 50) &&
-                !com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.isCurrentAdmission(
-                    dailyLaunchAdmissions[packageName], "${session.sessionId}:$detectedAtMillis",
-                    rule.version, settings.protectionModeGeneration, LocalDate.now()),
-            dailyLaunchUsed = dailyLaunchUsed.takeIf { personal && rule.dailyLaunchLimitEnabled },
+            dailyLaunchLimitReached = !alreadyAdmitted &&
+                DailyLaunchCountPolicy.reached(personal && rule.dailyLaunchLimitEnabled, dailyLaunchUsed, rule.dailyLaunchLimit),
+            dailyLaunchUsed = dailyLaunchUsed.takeIf { personal && rule.dailyLaunchLimitEnabled &&
+                !DailyLaunchCountPolicy.isUnknown(it) },
             dailyLaunchLimit = rule.dailyLaunchLimit.takeIf { personal && rule.dailyLaunchLimitEnabled },
             activeExtensionRemainingMillis = (window?.deadlineElapsedMillis?.minus(nowElapsed) ?: 0L)
                 .coerceAtLeast(0L),
@@ -1436,7 +1501,9 @@ class ForegroundControlCoordinator(
             rule = rule,
             group = group,
             session = session,
-            decision = NonRootRuleEvaluator.evaluate(snapshot),
+            // Direct admission resolves the receipt before checking the cap. Already-admitted
+            // sessions may display a full counter without applying it again as a restriction.
+            decision = NonRootRuleEvaluator.evaluate(snapshot, checkDailyLaunch = rule.preOpenGateEnabled && !alreadyAdmitted),
             scheduleNextTransitionMillis = scheduleDecision.millisUntilTransition(
                 scheduleNow,
             ),
@@ -1464,6 +1531,28 @@ class ForegroundControlCoordinator(
         ) return
         val latestRule = repository.getRule(result.packageName)
         val latestAssignedGroup = repository.groupForPackage(result.packageName)
+        val hold = dailyLaunchHold
+        if (hold?.packageName == result.packageName) {
+            val request = hold.call.request
+            if (hold.foreground == foregroundGeneration.get() && hold.sessionId == result.session.sessionId &&
+                request.day == LocalDate.now() && request.ruleVersion == latestRule.version &&
+                request.modeGeneration == settings.protectionModeGeneration &&
+                request.rulesetGeneration == repository.rulesetGeneration() && latestRule.enabled &&
+                latestRule.dailyLaunchLimitEnabled && !latestRule.preOpenGateEnabled && latestAssignedGroup == null
+            ) {
+                if (!overlay.isShowing(hold.packageName, "DAILY_LAUNCH_ADMISSION")) showNonRootLaunchHold(result, hold)
+                return
+            }
+            clearDailyLaunchHold()
+            sessions[result.packageName]?.let { current ->
+                val resumed = NonRootSessionPolicy.foreground(current, result.packageName, SystemClock.elapsedRealtime(),
+                    protectionModeGeneration = current.protectionModeGeneration, preserveExistingSession = true)
+                sessions[result.packageName] = resumed
+                persistSession(resumed, "daily_launch_context_changed")
+            }
+            scheduleEvaluation(result.packageName, 0L)
+            return
+        }
         val latestGroup = latestAssignedGroup?.takeIf {
             it.enabled && result.packageName in it.packageNames
         }
@@ -1533,33 +1622,13 @@ class ForegroundControlCoordinator(
         }
         when (result.decision.blockingReason) {
             null -> {
-                if (result.rule.dailyLaunchLimitEnabled && result.group == null &&
-                    !(result.group?.preOpenGateEnabled ?: result.rule.preOpenGateEnabled)) {
-                    val recorded = recordNonRootDailyLaunch(result)
-                    if (!recorded.accepted && !recorded.unknown) {
-                        val blockedSnapshot = result.decision.restrictionSnapshot.copy(
-                            dailyLaunchLimitReached = true,
-                            dailyLaunchUsed = recorded.used,
-                            dailyLaunchLimit = recorded.limit,
-                        )
-                        log(result.packageName, "DAILY_LAUNCH_REJECTED",
-                            "used=${recorded.used}/${recorded.limit};reason=${recorded.reason}", "WARN")
-                        enforce(result.copy(decision = result.decision.copy(
-                            blockingReason = NonRootBlockReason.DAILY_LAUNCH_LIMIT,
-                            reachedKinds = result.decision.reachedKinds +
-                                com.liuml.apptimelimiter.core.QuotaKind.APP_DAILY_LAUNCH,
-                            nextThresholdMillis = null,
-                            sessionPlanAllowed = false,
-                            restrictionSnapshot = blockedSnapshot,
-                        )))
-                        return
-                    }
-                    if (recorded.unknown) {
-                        // The provider could not measure today's launches. Keep the gate out of
-                        // the decision instead of reading "-1" as "zero used" and letting the app in
-                        // on a fabricated allowance.
-                        logDailyLaunchUnknown(result.packageName, "source=provider;surface=nonroot_launch")
-                    }
+                if (result.rule.enabled && result.rule.dailyLaunchLimitEnabled && result.group == null &&
+                    !result.rule.preOpenGateEnabled &&
+                    !hasNonRootDailyLaunchAdmission(result.packageName, result.session.sessionId,
+                        result.foregroundDetectedAtMillis, result.rule.version, result.settings.protectionModeGeneration, LocalDate.now())
+                ) {
+                    ensureNonRootDailyLaunch(result)
+                    return
                 }
                 clearActiveRestriction(result.packageName, "restriction_released")
                 if (
@@ -1621,35 +1690,146 @@ class ForegroundControlCoordinator(
         }
     }
 
-    private fun recordNonRootDailyLaunch(result: EvaluationResult): DailyLaunchWrite {
-        val requestId = "nr:${result.session.sessionId}:${result.foregroundDetectedAtMillis}"
-            .take(120)
-        val response = runCatching {
-            appContext.contentResolver.call(
-                RuleContract.CONTENT_URI,
-                RuleContract.METHOD_RECORD_DAILY_LAUNCH,
-                result.packageName,
-                Bundle().apply {
-                    putString(RuleContract.KEY_DAILY_LAUNCH_REQUEST_ID, requestId)
-                    putBoolean(RuleContract.KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT, true)
-                },
-            )
-        }.getOrNull()
-        val limit = response?.getInt(RuleContract.KEY_DAILY_LAUNCH_LIMIT,
-            result.rule.dailyLaunchLimit)?.coerceIn(1, 50) ?: result.rule.dailyLaunchLimit.coerceIn(1, 50)
-        // `-1` (or a missing key) means the count is unknown, not zero: clamping it to 0 would
-        // report an open gate the user does not have.
-        val rawUsed = response?.getInt(RuleContract.KEY_DAILY_LAUNCH_USED, -1) ?: -1
-        val known = rawUsed >= 0
-        val used = if (known) rawUsed.coerceAtLeast(0)
-            else (result.decision.restrictionSnapshot.dailyLaunchUsed ?: 0)
-        val accepted = response?.getBoolean(RuleContract.KEY_OK, false) == true
-        if (accepted) dailyLaunchAdmissions[result.packageName] =
-            com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission(
-                "${result.session.sessionId}:${result.foregroundDetectedAtMillis}", result.rule.version,
-                result.settings.protectionModeGeneration, LocalDate.now())
-        if (!known) logDailyLaunchUnknown(result.packageName, "source=provider;surface=nonroot_write")
-        return DailyLaunchWrite(accepted, used, limit, response?.getString("reason").orEmpty(), unknown = !known)
+    private fun ensureNonRootDailyLaunch(result: EvaluationResult) {
+        val pkg = result.packageName
+        val foreground = foregroundGeneration.get()
+        val day = LocalDate.now()
+        val sessionId = result.session.sessionId
+        val ruleset = repository.rulesetGeneration()
+        val requestId = "nr:$dailyLaunchProcessId:$sessionId:${day.toEpochDay().toString(36)}:" +
+            "${result.rule.version.toString(36)}:${result.settings.protectionModeGeneration.toString(36)}:${ruleset.toString(36)}"
+        val request = DailyLaunchAdmission.Request(requestId, day, result.rule.version,
+            result.settings.protectionModeGeneration, ruleset)
+        val call = DailyLaunchAdmissionCall(appContext.contentResolver, handler, dailyLaunchIo, pkg, request, nonRoot = true)
+        val hold = DailyLaunchHold(pkg, sessionId, foreground, call)
+        dailyLaunchHold = hold
+        // Admission has not started. Do not count the pending interval or create a rest/cooldown.
+        val session = sessions[pkg] ?: result.session
+        val paused = session.copy(foregroundStartedAtElapsedMillis = 0L, foregroundDayToken = "")
+        sessions[pkg] = paused
+        persistSession(paused, "daily_launch_pending")
+        showNonRootLaunchHold(result, hold)
+        fun sameTarget(): Boolean = !destroyed && interactive && foregroundPackage == pkg &&
+            foregroundGeneration.get() == foreground && sessions[pkg]?.sessionId == sessionId
+        fun stillCurrent(): Boolean {
+            if (!sameTarget() || LocalDate.now() != day) return false
+            val settings = repository.getGlobalSettings()
+            return settings.protectionMode.usesNonRoot && settings.protectionModeGeneration == request.modeGeneration &&
+                repository.rulesetGeneration() == request.rulesetGeneration && repository.getRule(pkg).let { it.enabled && it.dailyLaunchLimitEnabled &&
+                    !it.preOpenGateEnabled && it.version == request.ruleVersion } &&
+                repository.groupForPackage(pkg) == null
+        }
+        fun resumeAndEvaluate() {
+            val current = sessions[pkg] ?: return
+            val resumed = NonRootSessionPolicy.foreground(current, pkg, SystemClock.elapsedRealtime(),
+                protectionModeGeneration = current.protectionModeGeneration, preserveExistingSession = true)
+            sessions[pkg] = resumed
+            persistSession(resumed, "daily_launch_admission_complete")
+            scheduleEvaluation(pkg, 0L)
+        }
+        call.start(::stillCurrent) { decision ->
+            if (dailyLaunchHold !== hold) return@start
+            if (!sameTarget()) {
+                clearDailyLaunchHold()
+                return@start
+            }
+            when (decision) {
+                is DailyLaunchAdmission.Decision.Admitted -> {
+                    clearDailyLaunchHold()
+                    dailyLaunchAdmissions[pkg] = com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission(
+                        "direct:$sessionId", request.ruleVersion, request.modeGeneration, request.day)
+                    log(pkg, "DAILY_LAUNCH_ACCEPTED", "duplicate=${decision.duplicate}")
+                    resumeAndEvaluate()
+                }
+                is DailyLaunchAdmission.Decision.Exhausted -> {
+                    clearDailyLaunchHold()
+                    val snapshot = result.decision.restrictionSnapshot.copy(
+                        dailyLaunchLimitReached = true, dailyLaunchUsed = decision.used, dailyLaunchLimit = decision.limit)
+                    log(pkg, "DAILY_LAUNCH_REJECTED", "used=${decision.used}/${decision.limit};reason=daily_launch_limit", "WARN")
+                    enforce(result.copy(decision = result.decision.copy(
+                        blockingReason = NonRootBlockReason.DAILY_LAUNCH_LIMIT,
+                        reachedKinds = result.decision.reachedKinds + QuotaKind.APP_DAILY_LAUNCH,
+                        nextThresholdMillis = null, sessionPlanAllowed = false, restrictionSnapshot = snapshot,
+                    )))
+                }
+                is DailyLaunchAdmission.Decision.Invalidated -> {
+                    log(pkg, "DAILY_LAUNCH_INVALIDATED", "reason=${decision.reason}", "WARN")
+                    if (!stillCurrent()) {
+                        clearDailyLaunchHold()
+                        resumeAndEvaluate()
+                    } else {
+                        endUnconfirmedNonRootLaunch(result, hold, DailyLaunchAdmission.TemporaryCause.UNCONFIRMED)
+                    }
+                }
+                is DailyLaunchAdmission.Decision.Temporary -> {
+                    endUnconfirmedNonRootLaunch(result, hold, decision.cause)
+                }
+                is DailyLaunchAdmission.Decision.Retry -> error("Retry must stay in the admission call")
+            }
+        }
+    }
+
+    private fun hasNonRootDailyLaunchAdmission(
+        pkg: String, sessionId: String, detectedAt: Long, ruleVersion: Long, modeGeneration: Long, day: LocalDate,
+    ): Boolean {
+        val admission = dailyLaunchAdmissions[pkg]
+        val entry = if (admission?.entryId == "direct:$sessionId") "direct:$sessionId" else "$sessionId:$detectedAt"
+        return com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.isCurrentAdmission(
+            admission, entry, ruleVersion, modeGeneration, day)
+    }
+
+    private fun endUnconfirmedNonRootLaunch(
+        result: EvaluationResult, hold: DailyLaunchHold, cause: DailyLaunchAdmission.TemporaryCause,
+    ) {
+        val pkg = result.packageName
+        val english = isEnglish(result.settings)
+        val reserved = cause == DailyLaunchAdmission.TemporaryCause.RESERVATIONS_FULL
+        val message = if (english) {
+            if (reserved) DailyLaunchAdmission.RESERVED_EN else DailyLaunchAdmission.UNAVAILABLE_EN
+        } else {
+            if (reserved) DailyLaunchAdmission.RESERVED_ZH else DailyLaunchAdmission.UNAVAILABLE_ZH
+        }
+        log(pkg, "DAILY_LAUNCH_TEMPORARY", "cause=$cause", "WARN")
+        hold.terminalMessage = message
+        if (!showNonRootLaunchHold(result, hold)) Toast.makeText(service, message, Toast.LENGTH_LONG).show()
+        val task = result.targetTask ?: return
+        if (!mayExecuteDisruptiveAction(pkg, "daily_launch_temporary", hold.foreground)) return
+        // Keep the hold if a verified task cannot be closed. Never use global Back/Home here.
+        executor.execute {
+            val latest = repository.getGlobalSettings()
+            if (destroyed || !NonRootActionGuard.mayExecuteDisruptiveAction(pkg, foregroundExecutionSnapshot, hold.foreground) ||
+                foregroundGeneration.get() != hold.foreground || latest.protectionModeGeneration != hold.call.request.modeGeneration ||
+                repository.rulesetGeneration() != hold.call.request.rulesetGeneration ||
+                repository.getRule(pkg).version != hold.call.request.ruleVersion || LocalDate.now() != hold.call.request.day
+            ) return@execute
+            val closed = when (latest.accessibilityForceStopEnhancement) {
+                com.liuml.apptimelimiter.data.ForceStopEnhancement.ROOT -> rootExecutor.removeTask(pkg, task.taskId)
+                com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.removeTask(pkg, task.taskId)
+                else -> false
+            }
+            if (closed) handler.post {
+                if (dailyLaunchHold === hold) {
+                    Toast.makeText(service, message, Toast.LENGTH_LONG).show()
+                    recoverForegroundFromUsageStats()
+                }
+            }
+        }
+    }
+
+    private fun showNonRootLaunchHold(result: EvaluationResult, hold: DailyLaunchHold): Boolean {
+        if (!NonRootActionGuard.mayExecuteDisruptiveAction(hold.packageName, foregroundExecutionSnapshot, hold.foreground))
+            return false
+        val bounds = result.targetTask?.takeIf {
+            it.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED
+        }?.bounds
+        return overlay.showDailyLaunchAdmission(hold.packageName, isEnglish(result.settings), hold.terminalMessage, bounds)
+    }
+
+    private fun clearDailyLaunchHold() {
+        val hold = dailyLaunchHold ?: return
+        hold.call.cancel()
+        dailyLaunchHold = null
+        if (overlay.isShowing(hold.packageName, "DAILY_LAUNCH_ADMISSION")) overlay.dismiss("daily_launch_admission")
     }
 
     private fun showPlanPrompt(result: EvaluationResult) {
@@ -1927,7 +2107,8 @@ class ForegroundControlCoordinator(
             }
             ?.let { UsageMilestonePolicy.nextDelayMillis(result.appReminderUsedMillis) }
         val midnight = LocalDate.now().plusDays(1).atStartOfDay(ZoneId.systemDefault()).toInstant().toEpochMilli() - System.currentTimeMillis()
-        val next = listOfNotNull(threshold, scheduleTransition, reminderDelay, midnight.coerceAtLeast(1))
+        val usageRecheck = 15_000L.takeIf { result.decision.restrictionSnapshot.groupDailyUsagePending }
+        val next = listOfNotNull(threshold, scheduleTransition, reminderDelay, usageRecheck, midnight.coerceAtLeast(1))
             .filter { it > 0L }
             .minOrNull()
             ?: return
@@ -2279,6 +2460,7 @@ class ForegroundControlCoordinator(
                 ).minOrNull()
                 val focus = runCatching { PomodoroRuntimeRepository(appContext).state() }.getOrNull()
                 val valid = latest != null && latest.decision.blockingReason == null &&
+                    !latest.decision.restrictionSnapshot.groupDailyUsagePending &&
                     focus != null && !PomodoroPolicy.blocksApps(focus, pkg, true) &&
                     (cap == null || duration <= cap) &&
                     isReplanRuleCurrent(result) && repository.readSessionReplan().enabled
@@ -4101,13 +4283,12 @@ class ForegroundControlCoordinator(
         val planMillis: Long,
     )
 
-    private data class DailyLaunchWrite(
-        val accepted: Boolean,
-        val used: Int,
-        val limit: Int,
-        val reason: String,
-        /** True when the provider could not measure the count; such a write never blocks. */
-        val unknown: Boolean = false,
+    private data class DailyLaunchHold(
+        val packageName: String,
+        val sessionId: String,
+        val foreground: Long,
+        val call: DailyLaunchAdmissionCall,
+        var terminalMessage: String? = null,
     )
 
     private data class BreakPageAttempt(

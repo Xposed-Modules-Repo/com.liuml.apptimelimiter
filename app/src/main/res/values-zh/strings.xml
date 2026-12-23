@@ -67,7 +67,7 @@
     <string name="group_name_label">分组名称</string>
     <string name="group_name_required">请填写分组名称</string>
     <string name="group_name_max_length">最多 %1$d 个字符</string>
-    <string name="group_daily_total_title">每日累计</string>
+    <string name="group_daily_total_title">分组每日共享时长</string>
     <string name="group_daily_total_description">组内成员共同消耗一个每日额度</string>
     <string name="group_allow_skip_once">允许本次不计划</string>
     <string name="group_delete_action">删除分组</string>

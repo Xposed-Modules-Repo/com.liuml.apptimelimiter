@@ -31,6 +31,15 @@ class DailyLaunchCountReadPolicyTest {
         assertFalse(DailyLaunchCountReadPolicy.isUnknown(7))
     }
 
+    @Test fun structurallyValidRowWithImpossibleCountIsUnknown() {
+        for (used in listOf(-1, 51, Int.MAX_VALUE)) {
+            val read = DailyLaunchCountReadPolicy.evaluate("x", day) {
+                com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.State(day, used)
+            }
+            assertEquals(DailyLaunchCountReadPolicy.UNKNOWN_COUNT, read.countOrUnknown)
+        }
+    }
+
     @Test fun absentRowMeansZeroLaunchesNotUnknown() {
         val read = DailyLaunchCountReadPolicy.evaluate(null, day) { error("must not parse") }
 

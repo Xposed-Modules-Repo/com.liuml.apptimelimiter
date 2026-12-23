@@ -71,6 +71,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.material3.AlertDialog
+import com.liuml.apptimelimiter.ui.RulePreviewBoundaryEffect
+import com.liuml.apptimelimiter.ui.RulePreviewClock
+import com.liuml.apptimelimiter.ui.rememberRulePreviewClock
 import com.liuml.apptimelimiter.ui.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.Checkbox
@@ -164,6 +167,7 @@ import com.liuml.apptimelimiter.backup.PortableBackupOperationResult
 import com.liuml.apptimelimiter.backup.PortableBackupPreview
 import com.liuml.apptimelimiter.backup.PortableBackupRepository
 import com.liuml.apptimelimiter.core.GroupUsagePolicy
+import com.liuml.apptimelimiter.core.SharedGroupUsage
 import com.liuml.apptimelimiter.core.HookStatusPresentationPolicy
 import com.liuml.apptimelimiter.core.CooldownPolicy
 import com.liuml.apptimelimiter.core.RuleActivationPolicy
@@ -227,6 +231,7 @@ import com.liuml.apptimelimiter.security.ParentAuthStore
 import com.liuml.apptimelimiter.core.ManagerUnlockSessionPolicy
 import com.liuml.apptimelimiter.statistics.AppUsageSummary
 import com.liuml.apptimelimiter.statistics.CalculatedUsageSnapshot
+import com.liuml.apptimelimiter.statistics.SharedGroupUsageReader
 import com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository
 import com.liuml.apptimelimiter.statistics.UsageSummaryMergePolicy
 import com.liuml.apptimelimiter.statistics.UsageStatsRepository
@@ -1338,11 +1343,7 @@ private fun TimeLimiterScreen(
         val moduleDurations = hookSummaries.associate { it.packageName to it.durationMillis }
         val systemDurations = systemSummaries.mapValues { it.value.durationMillis }
         groups.associate { group ->
-            group.id to GroupUsagePolicy.authoritativeTotalMillis(
-                packageNames = group.packageNames,
-                systemDurations = systemDurations,
-                moduleDurations = moduleDurations,
-            )
+            group.id to GroupUsagePolicy.coverage(group.packageNames, systemDurations, moduleDurations)
         }
     }
     val hookVersionByPackage = remember(hookSummaries) {
@@ -5176,7 +5177,7 @@ private fun GroupManagementScreen(
     modifier: Modifier,
     groups: List<AppGroup>,
     apps: List<InstalledApp>,
-    usageByGroupId: Map<String, Long>,
+    usageByGroupId: Map<String, SharedGroupUsage>,
     onAdd: () -> Unit,
     onEdit: (AppGroup) -> Unit,
 ) {
@@ -5217,9 +5218,10 @@ private fun GroupManagementScreen(
             }
         }
         items(groups, key = AppGroup::id) { group ->
-            val usedMillis = usageByGroupId[group.id] ?: 0L
+            val usage = usageByGroupId[group.id]
+            val usedMillis = usage?.takeIf { it.complete }?.lowerBoundMillis
             val limitMillis = group.dailyLimitSeconds * 1000L
-            val remainingMillis = (limitMillis - usedMillis).coerceAtLeast(0L)
+            val remainingMillis = usage?.remainingMillis(limitMillis)
             val ruleLabels = buildList {
                 if (group.dailyEnabled) {
                     add("每日 ${formatDuration(group.dailyLimitSeconds)}")
@@ -5253,7 +5255,12 @@ private fun GroupManagementScreen(
                     }
                     if (group.dailyEnabled) {
                         Text(
-                            "共享每日：已用 ${formatDashboardDuration(usedMillis)} / ${formatDashboardDuration(limitMillis)} · 剩余 ${formatDashboardDuration(remainingMillis)}",
+                            when {
+                                usedMillis != null && remainingMillis != null ->
+                                    "共享每日：已用 ${formatDashboardDuration(usedMillis)} / ${formatDashboardDuration(limitMillis)} · 剩余 ${formatDashboardDuration(remainingMillis)}"
+                                remainingMillis == 0L -> "分组今日共享时长已用完"
+                                else -> "分组今日用量待确认"
+                            },
                             color = if (remainingMillis == 0L && group.enabled) {
                                 MaterialTheme.colorScheme.error
                             }
@@ -5420,7 +5427,7 @@ private fun GroupEditorDialog(
                             Column(Modifier.weight(1f)) {
                                 Text("启用分组管控", fontWeight = FontWeight.Medium)
                                 Text(
-                                    "关闭后保留成员和规则配置，但暂不执行",
+                                    "停用后保留成员，个人规则仍暂停",
                                     style = MaterialTheme.typography.bodySmall,
                                 )
                             }
@@ -5459,7 +5466,7 @@ private fun GroupEditorDialog(
                     item {
                         ThresholdEditor(
                             title = "每轮使用上限",
-                            description = "统一限制每个成员应用的单次前台使用时长",
+                            description = "组内应用共用每轮时长，切换成员继续累计",
                             enabled = perLaunchEnabled,
                             minutes = perLaunchMinutes,
                             parsedMinutes = parsedPerLaunchMinutes,
@@ -5485,8 +5492,8 @@ private fun GroupEditorDialog(
                     item {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Column(Modifier.weight(1f)) {
-                                Text("打开前决策页", fontWeight = FontWeight.Medium)
-                                Text("组内成员共享打开前等待和本次计划", style = MaterialTheme.typography.bodySmall)
+                                Text("打开前设置本次时长", fontWeight = FontWeight.Medium)
+                                Text("组内成员打开应用前可选择这次用多久。", style = MaterialTheme.typography.bodySmall)
                             }
                             Switch(checked = sessionPlanningEnabled, onCheckedChange = { sessionPlanningEnabled = it })
                         }
@@ -5725,7 +5732,7 @@ private fun AppRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (groupName == null && rule.enabled) ManagedBadge()
-                    if (groupName == null && rule.enabled && rule.preOpenGateEnabled) ManagedBadge("打开前确认")
+                    if (groupName == null && rule.enabled && rule.preOpenGateEnabled) ManagedBadge("打开前流程")
                     if (groupName != null) ManagedBadge("分组")
                 }
                 Row(
@@ -5737,7 +5744,7 @@ private fun AppRow(
                         if (controlled) {
                             listOfNotNull(
                                 ruleSummary(rule).takeIf { groupName == null && rule.enabled },
-                                "打开前确认".takeIf {
+                                "打开前流程".takeIf {
                                     groupName == null && rule.enabled && rule.preOpenGateEnabled
                                 },
                                 groupName?.let { "$it · 共享额度" },
@@ -7297,7 +7304,7 @@ private fun SettingsDialog(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Column(Modifier.weight(1f)) {
-                                Text(localizedText(context, "到限提醒", "Limit reminder"), fontWeight = FontWeight.Medium)
+                                Text(localizedText(context, "到限前提醒", "Reminder before the limit"), fontWeight = FontWeight.Medium)
                                 Text(
                                     localizedText(context, "到限前约 30 秒显示一条顶部提示", "Show a small tip about 30 seconds before the limit"),
                                     style = MaterialTheme.typography.bodySmall,
@@ -7423,7 +7430,7 @@ private fun SettingsDialog(
                             onValueChange = {
                                 extensionDailyLimitText = it.filter(Char::isDigit).take(2)
                             },
-                            label = { Text(localizedText(context, "每日最多延时次数", "Daily extension limit")) },
+                            label = { Text(localizedText(context, "每日共享延时次数", "Shared daily extension count")) },
                             supportingText = {
                                 val max = ExtensionQuotaPolicy.MAX_DAILY_LIMIT
                                 Text(localizedText(context, "可设置 1–$max 次，全部应用共享", "Choose 1–$max; shared by all apps"))
@@ -8964,6 +8971,7 @@ private data class SavedRuleSummary(
     val extensionSeconds: Long,
     val focus: PomodoroState?,
     val evaluatedAt: ZonedDateTime,
+    val groupUsageComplete: Boolean,
 )
 
 /**
@@ -8988,20 +8996,19 @@ private fun simulationAssumptionLine(context: Context, unknown: Set<SimulationFi
 
 /** Saved configuration and a bounded preview; runtime decisions remain in the shared policies. */
 @Composable
-private fun EffectiveRuleSummary(packageName: String) {
+private fun EffectiveRuleSummary(
+    packageName: String,
+    clock: RulePreviewClock = rememberRulePreviewClock(packageName),
+) {
     val context = LocalContext.current
     var summary by remember(packageName) { mutableStateOf<SavedRuleSummary?>(null) }
     var failed by remember(packageName) { mutableStateOf(false) }
     var refreshRevision by remember(packageName) { mutableIntStateOf(0) }
-    val lifecycleOwner = LocalLifecycleOwner.current
-    DisposableEffect(lifecycleOwner, packageName) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) refreshRevision++
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-    LaunchedEffect(packageName, refreshRevision) {
+    var loadedRevision by remember(clock) { mutableStateOf<Pair<Int, Int>?>(null) }
+    val requestedRevision = refreshRevision to clock.revision
+    val resumed = clock.resumed
+    LaunchedEffect(clock, resumed, requestedRevision) {
+        if (!resumed) return@LaunchedEffect
         summary = null
         failed = false
         val result = withContext(Dispatchers.IO) { runCatching {
@@ -9009,8 +9016,14 @@ private fun EffectiveRuleSummary(packageName: String) {
             val repository = RuleRepository(context)
             val rule = repository.getRule(packageName)
             val group = repository.groupForPackage(packageName)
-            val packages = group?.packageNames ?: setOf(packageName)
-            val used = runCatching {
+            val settings = repository.getGlobalSettings()
+            val packages = setOf(packageName)
+            val groupUsage = group?.takeIf { it.dailyEnabled }?.let {
+                SharedGroupUsageReader.read(context, it.packageNames, measurementDay, settings.usageStatsEnabled)
+            }
+            val used = if (group != null) groupUsage?.lowerBoundMillis?.takeIf {
+                groupUsage.remainingMillis(group.dailyLimitSeconds * 1000L) != null
+            } else runCatching {
                 val usage = UsageStatsRepository(context)
                 val system = DeviceUsageStatsRepository(context).todayUsageSummaries(packages.toList())
                 check(packages.all(system::containsKey)) { "usage_snapshot_unavailable" }
@@ -9022,14 +9035,41 @@ private fun EffectiveRuleSummary(packageName: String) {
             val launches = runCatching { ManagerControlDatabase.get(context).dailyLaunchCount(packageName, LocalDate.now()) }
                 .getOrNull()
                 ?.takeIf { !DailyLaunchCountReadPolicy.isUnknown(it) }
-            val settings = repository.getGlobalSettings()
             val focus = runCatching { PomodoroRuntimeRepository(context).state() }.getOrNull()
             val sameDay = LocalDate.now() == measurementDay
             SavedRuleSummary(rule, group, used.takeIf { sameDay }, launches.takeIf { sameDay }, repository.ordinaryExtensionAllowed(packageName),
-                settings.extensionSeconds, focus, ZonedDateTime.now())
+                settings.extensionSeconds, focus, ZonedDateTime.now(), groupUsage?.complete == true)
         } }
         summary = result.getOrNull()
         failed = result.isFailure
+        loadedRevision = requestedRevision
+    }
+    val savedPreview = remember(summary) {
+        summary?.let { saved ->
+            val rule = saved.rule
+            val group = saved.group
+            val daily = group?.dailyEnabled ?: rule.dailyEnabled
+            val launchLimit = group == null && rule.dailyLaunchLimitEnabled
+            if (!RuleActivationPolicy.hasEffectiveRule(rule, group) ||
+                (daily && saved.dailyUsedMillis == null) || (launchLimit && saved.dailyLaunchUsed == null)
+            ) return@let null
+            // The factory owns "known vs assumed"; this screen must never invent a zero.
+            val build = RuleSimulationInputFactory.build(
+                rule = if (group == null) rule else AppRule(packageName),
+                group = group,
+                usage = SimulationInputs(
+                    dailyUsedMillis = saved.dailyUsedMillis,
+                    groupDailyUsedMillis = saved.dailyUsedMillis,
+                    dailyLaunchUsed = saved.dailyLaunchUsed,
+                ),
+                now = saved.evaluatedAt,
+            )
+            build to RuleSimulationPolicy.evaluate(build.input)
+        }
+    }
+    val nextScheduleBoundary = savedPreview?.second?.nextScheduleTransition?.toInstant()?.toEpochMilli()
+    RulePreviewBoundaryEffect(clock, nextScheduleBoundary.takeIf { loadedRevision == requestedRevision }, requestedRevision) {
+        refreshRevision++
     }
     Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(12.dp)) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -9073,7 +9113,11 @@ private fun EffectiveRuleSummary(packageName: String) {
                             else -> "（递减）"
                         }
                         Text("今日 " + formatDuration(seconds) + note +
-                            (saved.dailyUsedMillis?.let { " · 已用 ${formatSpokenDuration(context, it)}" } ?: ""))
+                            when {
+                                group != null && !saved.groupUsageComplete && saved.dailyUsedMillis != null -> " · 分组今日共享时长已用完"
+                                group != null && saved.dailyUsedMillis == null -> " · 分组今日用量待确认"
+                                else -> saved.dailyUsedMillis?.let { " · 已用 ${formatSpokenDuration(context, it)}" }.orEmpty()
+                            })
                     }
                     val launchLimit = group == null && rule.dailyLaunchLimitEnabled
                     val details = buildList {
@@ -9089,19 +9133,8 @@ private fun EffectiveRuleSummary(packageName: String) {
                         add(if (saved.ordinaryExtensionAllowed) "可延时 ${formatDuration(saved.extensionSeconds)}" else "延时关闭")
                     }
                     Text(details.joinToString(" · "))
-                    if ((!daily || saved.dailyUsedMillis != null) && (!launchLimit || saved.dailyLaunchUsed != null)) {
-                        // The factory owns "known vs assumed"; this screen must never invent a zero.
-                        val build = RuleSimulationInputFactory.build(
-                            rule = if (group == null) rule else AppRule(packageName),
-                            group = group,
-                            usage = SimulationInputs(
-                                dailyUsedMillis = saved.dailyUsedMillis,
-                                groupDailyUsedMillis = saved.dailyUsedMillis,
-                                dailyLaunchUsed = saved.dailyLaunchUsed,
-                            ),
-                            now = saved.evaluatedAt,
-                        )
-                        val preview = RuleSimulationPolicy.evaluate(build.input)
+                    if (savedPreview != null) {
+                        val (build, preview) = savedPreview
                         Text(when (preview.reason) {
                             RuleSimulationReason.ALLOWED -> "预估：仍有余量（非实时）"
                             RuleSimulationReason.SCHEDULE -> "预估：不在允许时段"
@@ -9177,8 +9210,13 @@ internal fun RuleDialog(
     var localSaveError by remember(app.packageName) { mutableStateOf<String?>(null) }
     val reductionToday = com.liuml.apptimelimiter.ui.rememberReductionEditorDate()
     val context = LocalContext.current
+    val previewClock = rememberRulePreviewClock(app.packageName)
+    val previewZone = remember(previewClock, previewClock.revision) { java.time.ZoneId.systemDefault() }
+    val usageScope = reductionToday to previewZone
+    var measuredScope by remember(app.packageName) { mutableStateOf<Pair<LocalDate, java.time.ZoneId>?>(null) }
     val englishReduction = UiLanguage.isEnglish(context)
-    LaunchedEffect(app.packageName, reductionToday) {
+    LaunchedEffect(app.packageName, usageScope) {
+        measuredScope = null
         todayUsedMillis = null
         dailyLaunchUsed = null
         ordinaryExtensionSeconds = withContext(Dispatchers.IO) { runCatching {
@@ -9189,12 +9227,13 @@ internal fun RuleDialog(
             val system = com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository(context)
                 .todayUsageSummaries(listOf(app.packageName))[app.packageName]?.durationMillis
                 ?: error("usage_snapshot_unavailable")
-            maxOf(local, system).takeIf { LocalDate.now() == reductionToday }
+            maxOf(local, system).takeIf { LocalDate.now() == reductionToday && java.time.ZoneId.systemDefault() == previewZone }
         }.getOrNull() }
         dailyLaunchUsed = withContext(Dispatchers.IO) { runCatching {
             ManagerControlDatabase.get(context).dailyLaunchCount(app.packageName, reductionToday)
                 .takeIf { LocalDate.now() == reductionToday && !DailyLaunchCountReadPolicy.isUnknown(it) }
         }.getOrNull() }
+        measuredScope = usageScope
     }
     var perLaunchEnabled by rememberSaveable(app.packageName) { mutableStateOf(initialRule.perLaunchEnabled) }
     var perLaunchMinutes by rememberSaveable(app.packageName) {
@@ -9321,11 +9360,15 @@ internal fun RuleDialog(
         if (canSave) draftCallback(currentRuleDraft())
     }
     val healthColors = LocalTimeStopExtendedColors.current
+    var previewBoundaryRevision by remember(previewClock) { mutableIntStateOf(0) }
+    val draftUsage = todayUsedMillis.takeIf { measuredScope == usageScope }
+    val draftLaunches = dailyLaunchUsed.takeIf { measuredScope == usageScope }
     val rulePreviewBuild = remember(
+        previewClock, previewClock.revision, previewBoundaryRevision, usageScope, initialRule,
         dailyEnabled, parsedDailyMinutes, perLaunchEnabled, parsedPerLaunchMinutes,
         reductionDraft,
         scheduleEnabled, scheduleMode, scheduleWindows, cooldownEnabled, parsedCooldownMinutes,
-        dailyLaunchLimitEnabled, parsedDailyLaunchLimit, dailyLaunchUsed, todayUsedMillis,
+        dailyLaunchLimitEnabled, parsedDailyLaunchLimit, draftLaunches, draftUsage,
     ) {
         RuleSimulationInputFactory.build(
             rule = initialRule.copy(
@@ -9344,13 +9387,18 @@ internal fun RuleDialog(
             ),
             group = null,
             usage = SimulationInputs(
-                dailyUsedMillis = todayUsedMillis,
-                dailyLaunchUsed = dailyLaunchUsed,
+                dailyUsedMillis = draftUsage,
+                dailyLaunchUsed = draftLaunches,
             ),
             now = ZonedDateTime.now(),
         )
     }
     val rulePreview = remember(rulePreviewBuild) { RuleSimulationPolicy.evaluate(rulePreviewBuild.input) }
+    RulePreviewBoundaryEffect(
+        previewClock,
+        rulePreview.nextScheduleTransition?.toInstant()?.toEpochMilli(),
+        previewBoundaryRevision,
+    ) { previewBoundaryRevision++ }
 
     fun submitDebugRule() {
         requestReductionSave(
@@ -9373,7 +9421,7 @@ internal fun RuleDialog(
             storageKey = "${app.packageName}:overview",
             initiallyExpanded = true,
         ) {
-            EffectiveRuleSummary(app.packageName)
+            EffectiveRuleSummary(app.packageName, previewClock)
             if (app.isSystemApp) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
@@ -9554,7 +9602,7 @@ internal fun RuleDialog(
         }
         RuleSectionCard(
             title = "打开前流程",
-            subtitle = "打开前确认、等待与每日次数",
+            subtitle = "本次时长、等待与每日次数",
             storageKey = "${app.packageName}:preopen",
             initiallyExpanded = sessionPlanningEnabled || preOpenWaitEnabled || dailyLaunchLimitEnabled,
         ) {
@@ -9564,9 +9612,9 @@ internal fun RuleDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("打开前确认", fontWeight = FontWeight.Medium)
+                    Text("打开前设置本次时长", fontWeight = FontWeight.Medium)
                     Text(
-                        "打开前显示剩余额度与本次时长",
+                        "打开应用前选择这次用多久。",
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
@@ -9679,10 +9727,10 @@ internal fun RuleDialog(
             }
             HorizontalDivider()
             com.liuml.apptimelimiter.ui.ReductionToggle(
-                if (englishReduction) "Allow ordinary extensions" else "到限后处理 · 允许普通延时",
+                if (englishReduction) "Allow extensions for this app" else "此应用允许延时",
                 allowOrdinaryExtension, { allowOrdinaryExtension = it })
-            Text(if (englishReduction) "Requires the global extension switch. PIN access and the reduction plan are unaffected."
-                else "受全局延时开关控制；不影响家长锁与递减进度。", style = MaterialTheme.typography.bodySmall)
+            Text(if (englishReduction) "Requires the global extension switch. PIN temporary unlocks and the reduction plan are unaffected."
+                else "需开启全局延时开关。不影响 PIN 临时解锁或递减进度。", style = MaterialTheme.typography.bodySmall)
             ordinaryExtensionSeconds?.let { seconds ->
                 Text(if (seconds == 0L) {
                     if (englishReduction) "Ordinary extensions are disabled globally." else "全局已关闭普通延时。"
@@ -9857,7 +9905,7 @@ private fun ScheduleEditor(
             }
             Text(
                 if (mode == ScheduleMode.ALLOW_ONLY) {
-                    "只有下列时段可以使用，其他时间打开会立即退出。"
+                    "只有下列时段可以使用，其他时间无法使用。"
                 } else {
                     "下列时段不能使用，其他时间正常开放。"
                 },
@@ -10170,10 +10218,10 @@ private fun PinDailyLimitSetting() {
         OutlinedTextField(
             value = value,
             onValueChange = { value = it.filter(Char::isDigit).take(2); message = "" },
-            label = { Text(localizedText(context, "每日 PIN 解锁总次数", "Daily PIN unlock limit")) },
+            label = { Text(localizedText(context, "每日 PIN 临时解锁次数", "Daily PIN temporary unlock limit")) },
             supportingText = { Text(localizedText(context,
-                "所有应用共享，0–50 次；0 禁止新的临时解锁，已有授权不受影响。",
-                "Shared by all apps, 0–50. Zero blocks new unlocks; active allowances stay valid.")) },
+                "所有应用共享，0–50 次。仅限临时放行应用，不影响设置中的 PIN 验证。设为 0 禁止新的临时解锁，已有授权仍有效。",
+                "Shared by all apps, 0–50. Applies to temporary app unlocks only. PIN verification in settings is unchanged. Zero blocks new temporary unlocks and keeps existing allowances valid.")) },
             modifier = Modifier.fillMaxWidth(),
             keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
                 keyboardType = androidx.compose.ui.text.input.KeyboardType.Number),

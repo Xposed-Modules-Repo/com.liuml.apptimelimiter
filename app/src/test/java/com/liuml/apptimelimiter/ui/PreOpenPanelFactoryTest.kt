@@ -58,6 +58,31 @@ class PreOpenPanelFactoryTest {
     }
 
     @Test
+    fun pendingDropsPreviouslyVerifiedRemainingAndKeepsOtherFacts() {
+        val available = UsageRowWirePolicy.TextRow("分组剩余 55:00", UsageEmphasis.NORMAL, false, false)
+        val successes = UsageRowWirePolicy.TextRow("今日成功进入：3", UsageEmphasis.NORMAL, false, false)
+        val snapshot = snapshot(
+            rows = listOf(UsageLine(SessionPlanUsagePolicy.KEY_GROUP_DAILY), UsageLine(RuleContract.USAGE_LINE_GATE_SUCCESS)),
+            texts = listOf(available, successes),
+        )
+        val pending = PreOpenPanelFactory.panelCopy(snapshot, false, true, "com.demo", usagePending = true)
+        assertEquals(listOf("分组今日用量暂不可用", successes.text), pending.usageTexts.map { it.text })
+        assertTrue(pending.usageTexts.first().missing)
+        assertTrue(pending.usageLines.isEmpty())
+        val verified = PreOpenPanelFactory.panelCopy(snapshot, false, true, "com.demo")
+        assertEquals(listOf(available, successes), verified.usageTexts)
+    }
+
+    @Test
+    fun pendingNeverReusesUnkeyedLegacyRemainingSentences() {
+        val available = UsageRowWirePolicy.TextRow("55 minutes remain", UsageEmphasis.NORMAL, false, false)
+        val pending = PreOpenPanelFactory.panelCopy(snapshot(texts = listOf(available)),
+            true, true, "com.demo", legacySentencesAllowed = true, usagePending = true)
+        assertEquals(listOf("Today's group usage is unavailable"), pending.usageTexts.map { it.text })
+        assertTrue(pending.usageLines.isEmpty())
+    }
+
+    @Test
     fun providerWithoutRowsOrTextsStillSaysSomething() {
         val copy = PreOpenPanelFactory.panelCopy(
             snapshot = snapshot(),
