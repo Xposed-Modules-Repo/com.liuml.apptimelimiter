@@ -177,6 +177,28 @@ class PreOpenGateDatabaseInstrumentedTest {
         assertTrue(db.reserveDailyLaunch(t.packageName, day, 3_000L, "newlaunch-001", 1).accepted)
     }
 
+    @Test fun abandonedUnclaimedOpeningReleasesTheOnlySlotAndCanReissueInTheSameSession() {
+        val today = LocalDate.now()
+        val abandoned = ticket("test.windowed.abandoned", limit = 1)
+        assertTrue(db.issuePreOpenGate(abandoned, day = today))
+        val replacement = abandoned.copy(token = UUID.randomUUID().toString(), createdElapsed = 3_000L)
+        assertEquals(ControlActionResult.STATE_CHANGED, db.issuePreOpenGateResult(replacement, day = today).code)
+
+        assertTrue(db.cancelPreOpenGate(abandoned.token, abandoned.packageName, 2_000L, expectedOwnerGeneration = 0L))
+        assertEquals("CANCEL", db.preOpenGateRecord(abandoned.token)?.completedAction)
+        assertEquals(0, db.dailyLaunchCount(abandoned.packageName, today))
+        assertEquals(0L, db.completedPreOpenGateCount(abandoned.packageName, today))
+        assertTrue(db.issuePreOpenGate(replacement, day = today))
+
+        val claimed = db.claimPreOpenGate(replacement.token, replacement.targetUid, false,
+            replacement.identity, replacement.identity, 3_000L, 9).record!!
+        assertFalse(db.cancelPreOpenGate(replacement.token, replacement.packageName, 3_001L, expectedOwnerGeneration = 0L))
+        assertEquals(ControlActionResult.SUCCESS, submit(claimed, now = 4_000L, date = today).code)
+        assertEquals(1, db.dailyLaunchCount(abandoned.packageName, today))
+        val duplicate = replacement.copy(token = UUID.randomUUID().toString(), createdElapsed = 5_000L)
+        assertEquals(ControlActionResult.STATE_CHANGED, db.issuePreOpenGateResult(duplicate, day = today).code)
+    }
+
     @Test fun fiveMinuteWaitCanReReserveTheExpiredTwoMinuteSlot() {
         val t = issue(ticket(wait = 300, limit = 1))
         assertEquals(ControlActionResult.SUCCESS, submit(t, now = 301_000L).code)

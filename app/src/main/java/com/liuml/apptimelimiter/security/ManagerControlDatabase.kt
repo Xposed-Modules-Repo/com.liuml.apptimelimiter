@@ -314,7 +314,7 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         val live = records.filter { gateLive(it, record.createdElapsed, record.bootCount.takeIf { boot -> boot >= 0 }) }
         if (records.any { it.token == record.token } || live.size >= GatePolicy.MAX_TICKETS ||
             live.count { it.packageName == record.packageName } >= GatePolicy.MAX_TICKETS_PER_APP ||
-            live.any { it.packageName == record.packageName && it.sessionId == record.sessionId })
+            live.any { it.packageName == record.packageName && it.sessionId == record.sessionId && it.completedAction != "CANCEL" })
             return@transaction PreOpenGateResult(ControlActionResult.STATE_CHANGED)
         val count = DailyGateCountPolicy.current(readDailyGateCount(record.packageName), day.toString()).count
         val issued = record.copy(waitSeconds = waitConfig?.let { PreOpenDecisionGatePolicy.waitSeconds(it, count) }

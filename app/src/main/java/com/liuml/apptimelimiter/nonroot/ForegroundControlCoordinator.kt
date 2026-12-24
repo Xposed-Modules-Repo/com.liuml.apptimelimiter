@@ -501,7 +501,14 @@ class ForegroundControlCoordinator(
         // Database/IPC runs off the service main thread. A later foreground cancels this continuation.
         val expectedForeground = foregroundGeneration.get()
         executor.execute {
-            val response = com.liuml.apptimelimiter.ipc.PreOpenGateClient(appContext, packageName).read(pendingGateToken)
+            val client = com.liuml.apptimelimiter.ipc.PreOpenGateClient(appContext, packageName)
+            val response = client.read(pendingGateToken)
+            val targetTask = inspectTargetTask(packageName, settings)
+            val cancelledForWindow = targetTask.isWindowed() &&
+                response?.getBoolean(RuleContract.KEY_OK) == true &&
+                response.getLong(RuleContract.KEY_GATE_OWNER_GENERATION, -1L) == 0L &&
+                response.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).isNullOrEmpty() &&
+                cancelUnshownPlan(packageName, pendingGateToken)
             handler.post {
                 if (destroyed || foregroundPackage != packageName ||
                     foregroundGeneration.get() != expectedForeground) return@post
@@ -509,7 +516,7 @@ class ForegroundControlCoordinator(
                 if (!latestSettings.protectionMode.usesNonRoot) return@post
                 resumeAfterPreOpenGate(packageName, repository.getRule(packageName),
                     repository.groupForPackage(packageName), latestSettings,
-                    SystemClock.elapsedRealtime(), pendingGateToken, response)
+                    SystemClock.elapsedRealtime(), pendingGateToken, response, targetTask, cancelledForWindow)
             }
         }
     }
@@ -517,6 +524,7 @@ class ForegroundControlCoordinator(
     private fun resumeAfterPreOpenGate(
         packageName: String, rule: AppRule, group: AppGroup?, settings: GlobalSettings,
         nowElapsed: Long, pendingGateToken: String?, response: Bundle?,
+        targetTask: TargetTaskSnapshot? = null, cancelledForWindow: Boolean = false,
     ) {
         val oldSession = sessions[packageName] ?: runtimeStore.loadSession(packageName)
         val action = response?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).orEmpty()
@@ -527,10 +535,17 @@ class ForegroundControlCoordinator(
             response.getLong(RuleContract.KEY_PRE_OPEN_GATE_MODE_GENERATION) == settings.protectionModeGeneration
         if (pendingGateToken != null && (response == null ||
                 (response.getBoolean(RuleContract.KEY_OK) && action.isEmpty() && identityMatches))) {
+            pauseSession(packageName, nowElapsed, preservePreOpenGateSession = !cancelledForWindow)
+            if (targetTask.isWindowed()) {
+                if (cancelledForWindow && oldSession != null) {
+                    clearAbandonedPlan(packageName, oldSession.sessionId, pendingGateToken, "pre_open_windowed_restore")
+                }
+                fallbackTargetExit(packageName, settings, "pre_open_windowed_unavailable", retry = false)
+                return
+            }
             preOpenGateTokens[packageName] = pendingGateToken
-            pauseSession(packageName, nowElapsed, preservePreOpenGateSession = true)
             val bridge = preOpenGateExitBridges[packageName] ?: createGateExitBridge(
-                packageName, pendingGateToken, settings, taskBindingSnapshot).also {
+                packageName, pendingGateToken, settings, targetTask).also {
                 preOpenGateExitBridges[packageName] = it
             }
             transitionUiState(NonRootUiExecutionState.PLAN_PENDING, packageName, "pre_open_gate_resume")
@@ -1487,11 +1502,7 @@ class ForegroundControlCoordinator(
         val taskKey = "$packageName:${session.sessionId}:$detectedAtMillis:${settings.accessibilityForceStopEnhancement}"
         if (taskBindingKey != taskKey) {
             taskBindingKey = taskKey
-            taskBindingSnapshot = when (settings.accessibilityForceStopEnhancement) {
-                com.liuml.apptimelimiter.data.ForceStopEnhancement.ROOT -> rootExecutor.inspectTask(packageName)
-                com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.inspectTask(packageName)
-                else -> null
-            }
+            taskBindingSnapshot = inspectTargetTask(packageName, settings)
         }
         return EvaluationResult(
             packageName = packageName,
@@ -1832,6 +1843,16 @@ class ForegroundControlCoordinator(
         if (overlay.isShowing(hold.packageName, "DAILY_LAUNCH_ADMISSION")) overlay.dismiss("daily_launch_admission")
     }
 
+    private fun inspectTargetTask(packageName: String, settings: GlobalSettings): TargetTaskSnapshot? =
+        when (settings.accessibilityForceStopEnhancement) {
+            com.liuml.apptimelimiter.data.ForceStopEnhancement.ROOT -> rootExecutor.inspectTask(packageName)
+            com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.inspectTask(packageName)
+            else -> null
+        }
+
+    private fun TargetTaskSnapshot?.isWindowed(): Boolean =
+        this?.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED
+
     private fun showPlanPrompt(result: EvaluationResult) {
         val packageName = result.packageName
         if (!mayExecuteDisruptiveAction(packageName, "show_plan_prompt")) return
@@ -1859,11 +1880,6 @@ class ForegroundControlCoordinator(
             scheduleEvaluation(packageName, 0L)
             return
         }
-        if (result.targetTask?.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED) {
-            pauseSession(packageName, SystemClock.elapsedRealtime())
-            fallbackTargetExit(packageName, result.settings, "pre_open_windowed_unavailable", retry = false)
-            return
-        }
         val attempts = (planPromptAttempts[packageName] ?: 0) + 1
         planPromptAttempts[packageName] = attempts
         transitionUiState(NonRootUiExecutionState.PLAN_PENDING, packageName, "pre_open_ticket_issuing")
@@ -1873,6 +1889,13 @@ class ForegroundControlCoordinator(
 
     private fun issuePlanPrompt(result: EvaluationResult, expected: Long) {
         val packageName = result.packageName
+        if (foregroundGeneration.get() != expected) return
+        val beforeIssue = inspectTargetTask(packageName, result.settings) ?: result.targetTask
+        if (beforeIssue.isWindowed()) {
+            handler.post { if (planRequestCurrent(result, expected)) rejectWindowedPlan(result) }
+            return
+        }
+        if (foregroundGeneration.get() != expected) return
         val gateConfig = result.group?.let {
             com.liuml.apptimelimiter.core.PreOpenDecisionGatePolicy.Config(
                 sessionPlanningEnabled = it.sessionPlanningEnabled,
@@ -1911,15 +1934,56 @@ class ForegroundControlCoordinator(
             appContext.contentResolver.call(RuleContract.CONTENT_URI,
                 RuleContract.METHOD_CREATE_PRE_OPEN_GATE, packageName, ticketExtras)
         }.getOrNull()
+        val mayHaveIssued = ticketResult == null || ticketResult.getBoolean(RuleContract.KEY_OK)
+        val afterIssue = if (mayHaveIssued && foregroundGeneration.get() == expected)
+            inspectTargetTask(packageName, result.settings) ?: beforeIssue else beforeIssue
+        val rejectedWindow = mayHaveIssued && afterIssue.isWindowed()
+        if (rejectedWindow) cancelUnshownPlan(packageName, ticket)
         handler.post {
-            if (destroyed || foregroundPackage != packageName || foregroundGeneration.get() != expected ||
-                repository.getGlobalSettings().protectionModeGeneration != result.settings.protectionModeGeneration) {
-                executor.execute { com.liuml.apptimelimiter.ipc.PreOpenGateClient(appContext, packageName).cancel(ticket) }
+            if (!planRequestCurrent(result, expected)) {
+                if (mayHaveIssued && !rejectedWindow) executor.execute { cancelUnshownPlan(packageName, ticket) }
                 return@post
             }
-            handleIssuedPlanPrompt(result, ticket, ticketResult, waitSeconds)
+            if (rejectedWindow) {
+                rejectWindowedPlan(result, ticket)
+                return@post
+            }
+            handleIssuedPlanPrompt(result.copy(targetTask = afterIssue), ticket, ticketResult, waitSeconds)
         }
     }
+
+    private fun planRequestCurrent(result: EvaluationResult, expected: Long): Boolean =
+        !destroyed && foregroundPackage == result.packageName && foregroundGeneration.get() == expected &&
+            sessions[result.packageName]?.sessionId == result.session.sessionId &&
+            repository.getGlobalSettings().protectionModeGeneration == result.settings.protectionModeGeneration
+
+    private fun rejectWindowedPlan(result: EvaluationResult, issuedToken: String? = null) {
+        pauseSession(result.packageName, SystemClock.elapsedRealtime())
+        if (issuedToken != null) {
+            clearAbandonedPlan(result.packageName, result.session.sessionId, issuedToken, "pre_open_windowed_race")
+        }
+        transitionUiState(NonRootUiExecutionState.IDLE, result.packageName, "pre_open_windowed_unavailable")
+        fallbackTargetExit(result.packageName, result.settings, "pre_open_windowed_unavailable", retry = false)
+    }
+
+    private fun clearAbandonedPlan(packageName: String, sessionId: String, token: String, reason: String) {
+        val state = sessions[packageName] ?: runtimeStore.loadSession(packageName) ?: return
+        if (state.sessionId != sessionId || (state.preOpenGateToken.isNotBlank() && state.preOpenGateToken != token)) return
+        if (preOpenGateTokens[packageName]?.let { it != token } == true) return
+        preOpenGateTokens.remove(packageName)
+        preOpenGateExitBridges.remove(packageName)
+        val retryable = state.copy(planPromptHandled = false, preOpenGateToken = "")
+        sessions[packageName] = retryable
+        persistSession(retryable, reason)
+    }
+
+    private fun cancelUnshownPlan(packageName: String, token: String): Boolean = runCatching {
+        // These are manager-owned openings. Owner zero will never revoke a page that claimed the ticket.
+        com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext)
+            .cancelPreOpenGate(token, packageName, SystemClock.elapsedRealtime(), expectedOwnerGeneration = 0L)
+    }.onFailure {
+        log(packageName, "PRE_OPEN_UNSHOWN_CANCEL_FAILED", "exception=${it.javaClass.simpleName}", "WARN")
+    }.getOrDefault(false)
 
     private fun handleIssuedPlanPrompt(result: EvaluationResult, ticket: String, ticketResult: Bundle?, waitSeconds: Long) {
         val packageName = result.packageName
@@ -1968,25 +2032,14 @@ class ForegroundControlCoordinator(
         sessions[packageName] = handled
         persistSession(handled, "pre_open_gate_pending")
         preOpenGateTokens[packageName] = ticket
-        if (taskBindingSnapshot?.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED) {
-            transitionUiState(NonRootUiExecutionState.IDLE, packageName, "pre_open_windowed_unavailable")
-            fallbackTargetExit(packageName, result.settings, "pre_open_windowed_unavailable", retry = false)
-            return
-        }
         transitionUiState(NonRootUiExecutionState.PLAN_PENDING, packageName, "pre_open_activity_launch")
         if (runCatching { service.startActivity(gateIntent); true }.getOrDefault(false)) {
             transitionUiState(NonRootUiExecutionState.PLAN_VISIBLE, packageName, "pre_open_activity_started")
             log(packageName, "PRE_OPEN_GATE_ACTIVITY_STARTED", "engine=accessibility;presentation=fullscreen_activity;waitSeconds=$waitSeconds")
             return
         }
-        preOpenGateTokens.remove(packageName)
-        preOpenGateExitBridges.remove(packageName)
-        sessions[packageName] = handled.copy(planPromptHandled = false, preOpenGateToken = "")
-        persistSession(sessions.getValue(packageName), "pre_open_gate_start_failed")
-        runCatching { appContext.contentResolver.call(RuleContract.CONTENT_URI,
-            RuleContract.METHOD_CANCEL_PRE_OPEN_GATE, null, Bundle().apply {
-                putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, ticket)
-            }) }
+        clearAbandonedPlan(packageName, handled.sessionId, ticket, "pre_open_gate_start_failed")
+        executor.execute { cancelUnshownPlan(packageName, ticket) }
         transitionUiState(NonRootUiExecutionState.IDLE, packageName, "pre_open_activity_start_failed")
         fallbackTargetExit(packageName, result.settings, "pre_open_activity_start_failed", retry = false)
         return
