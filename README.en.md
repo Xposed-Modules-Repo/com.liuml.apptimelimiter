@@ -1,8 +1,14 @@
 # Time Stop
 
-[简体中文](README.md) · [Download 0.11.28](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/67-0.11.28) · [LSPosed module](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [Support development](README.md#支持开发)
+[简体中文](README.md) · [Download 0.11.30](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/69-0.11.30) · [LSPosed module](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [Support development](README.md#支持开发)
 
 Time Stop lets you control how long and how often you use Android apps. Set a daily budget, a per-session limit, a launch cap, or a weekly schedule. Apps in a group can share one budget. For example, give your video apps 30 minutes combined, limit each session to 10 minutes, and block them on weekday evenings.
+
+## New in 0.11.30
+
+- Pre-open planning uses a full-screen page with the same duration slider. In LSPosed freeform mode, it stays within the original window.
+- Allow an extension for the current session: checked when eligible, unchecked to opt out for this session only. Tapping the disabled option explains when extensions are off globally.
+- Includes Beta 1 fixes for launch counts, group usage, cooldowns, rule previews, and LSPosed rule mirroring.
 
 ## New in 0.11.28
 

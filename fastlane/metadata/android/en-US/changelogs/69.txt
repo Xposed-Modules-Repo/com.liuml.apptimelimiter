@@ -1,0 +1,1 @@
+Pre-open plans now use a full-screen page. Opt out of extensions for the current session without changing the global setting. Includes Beta 1 fixes for launch counts, group usage, cooldowns, rule previews, and LSPosed rule mirroring.

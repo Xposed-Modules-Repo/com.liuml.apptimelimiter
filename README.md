@@ -1,8 +1,14 @@
 # 时停（Time Stop）
 
-[English](README.en.md) · [下载 0.11.28](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/67-0.11.28) · [LSPosed 模块页](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [支持开发](#支持开发)
+[English](README.en.md) · [下载 0.11.30](https://github.com/Xposed-Modules-Repo/com.liuml.apptimelimiter/releases/tag/69-0.11.30) · [LSPosed 模块页](https://modules.lsposed.org/module/com.liuml.apptimelimiter/) · [支持开发](#支持开发)
 
 时停是 Android 应用使用管控工具。可以为应用设置每天能用多久、每次打开能用多久、一天能打开几次，也能让多个应用共享同一份额度。比如给短视频应用共用 30 分钟，每次最多 10 分钟，工作日晚上到点就退出。
+
+## 0.11.30 更新
+
+- 打开前计划改用全屏页面，继续用滑杆选时；LSPosed 自由小窗内的计划页留在原窗口。
+- 新增「允许本次延时」：符合条件时默认勾选，取消后只关闭本轮延时。全局关闭延时时，点击灰色选项会说明原因。
+- 合入 Beta 1 的计次、分组用量、冷却、规则预估和 LSPosed 镜像修复。
 
 ## 0.11.28 更新
 
