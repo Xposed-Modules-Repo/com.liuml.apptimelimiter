@@ -384,11 +384,16 @@ class RuleRepository(context: Context) {
         return if (group != null) group.cooldownEnabled else rule.enabled && rule.cooldownEnabled
     }
 
+    fun preOpenExtensionDenied(packageName: String, sessionId: String): Boolean =
+        com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext).roundExtensionDenied(
+            packageName, groupForPackage(packageName)?.id.orEmpty(), sessionId,
+            CooldownClock.bootCount(appContext), getGlobalSettings().protectionModeGeneration)
+
     /** Reads remaining quota without consuming a slot. */
     fun previewExtension(packageName: String, sessionId: String): ExtensionQuotaDecision = synchronized(STORAGE_LIFECYCLE_LOCK) {
         check(prefs !in FAILED_EXTENSION_STORES) { "Extension storage unavailable" }
         val settings = getGlobalSettings()
-        if (!ordinaryExtensionAllowed(packageName) || sessionId.isBlank()) {
+        if (!ordinaryExtensionAllowed(packageName) || sessionId.isBlank() || preOpenExtensionDenied(packageName, sessionId)) {
             return@synchronized ExtensionQuotaDecision(false, false, ExtensionQuotaState(), 0, 0, 0)
         }
         val identity = groupForPackage(packageName)?.let { "group:${it.id}" } ?: "package:$packageName"
@@ -419,7 +424,10 @@ class RuleRepository(context: Context) {
             val group = groupForPackage(packageName)
             val identity = group?.let { "group:${it.id}" } ?: "package:$packageName"
             val settings = getGlobalSettings()
-            if (!ordinaryExtensionAllowed(packageName)) {
+            val activeGroupRound = group?.takeIf { it.perLaunchEnabled }?.let { getGroupPerLaunchSession(it.id).sessionId }
+            if (!ordinaryExtensionAllowed(packageName) || preOpenExtensionDenied(packageName, safeSession) ||
+                (opportunityClaim == null && activeGroupRound != null && activeGroupRound != safeSession &&
+                    preOpenExtensionDenied(packageName, activeGroupRound))) {
                 return ExtensionQuotaDecision(false, false, ExtensionQuotaState(), 0, 0, 0)
             }
             val sessionPrefix = "runtime.extension.$identity.session."

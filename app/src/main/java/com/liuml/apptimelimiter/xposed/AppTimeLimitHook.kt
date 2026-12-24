@@ -168,6 +168,7 @@ internal class RuntimeLimiter(
     private var personalCycleLoaded = false
     private var personalCycleOrigin = processSessionId
     private var sharedGroupSessionId = ""
+    private var deniedSharedGroupExtensionRound = ""
     private var sharedGroupSessionUsedMs = 0L
     private var sharedGroupSessionSequence = 0L
     private var sharedGroupSessionFailureLogged = false
@@ -662,6 +663,7 @@ internal class RuntimeLimiter(
 
         applyRuntimeChange(activity, rule)
         restorePersonalCycle(activity, rule)
+        if (rule.source == "provider") syncOpeningExtensionDenial(activity, rule)
         recoverPersonalExtensionReceipt(activity, rule)
         val restSettled = completeRestCycleIfNeeded(activity, rule, recoverFromStore = true)
         val wasBackgrounded = processBackgroundedAtElapsedMillis != NOT_RUNNING
@@ -1294,7 +1296,15 @@ internal class RuntimeLimiter(
                 sessionPlanPromptHandled = false
                 currentResumedActivity()?.let { processResumedActivity(it, true, it, false) }
             }
+            val openingRound = extensionRound(rule).ifBlank {
+                when {
+                    !rule.groupEnabled -> personalCycleId()
+                    !rule.groupPerLaunchEnabled -> identity.sessionId
+                    else -> ""
+                }
+            }
             gate = TargetPreOpenController(activity, identity,
+                extensionRound = openingRound,
                 maxPlanMillis = gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold },
                 legacyWaitSeconds = gateWaitSeconds,
                 onComplete = complete@{ current, result ->
@@ -1310,6 +1320,18 @@ internal class RuntimeLimiter(
                         sessionPlanPromptHandled = false
                         processResumedActivity(current, true, current, false)
                     } else {
+                        val receiptRound = result.getString(RuleContract.KEY_PRE_OPEN_EXTENSION_ROUND).orEmpty()
+                        if (receiptRound.isNotEmpty() && ((openingRound.isNotEmpty() && receiptRound != openingRound) ||
+                                (extensionRound(latest).isNotEmpty() && extensionRound(latest) != receiptRound))) {
+                            failClosedSessionPlanPrompt(current, latest)
+                            return@complete
+                        }
+                        if (receiptRound.isNotEmpty() &&
+                            !result.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE, true) &&
+                            !rememberOpeningExtensionDenial(current, latest, receiptRound, synchronize = false)) {
+                            failClosedSessionPlanPrompt(current, latest)
+                            return@complete
+                        }
                         sessionPlanPromptHandled = true
                         sessionPlanPromptAttempts = 0
                         rememberDailyLaunchAdmission(latest,
@@ -1405,6 +1427,7 @@ internal class RuntimeLimiter(
         gateUsageLines: List<String>,
         degradedReason: String?,
         replanFeedback: String? = null,
+        extensionDraft: Boolean? = null,
     ): Boolean {
         lastSessionPlanDialogFailure = ""
         val usageLines = if (degradedReason != null) {
@@ -1479,7 +1502,9 @@ internal class RuntimeLimiter(
                     latest.enabled && latest.sameReplanRule(rule) &&
                     (mode != SessionPlanDialogMode.REPLAN || sessionPlanRemainingMs != NOT_RUNNING)
             },
-            onStart = { durationMillis ->
+            extensionEnabled = rule.extensionEnabled && !openingExtensionDenied(activity, rule),
+            extensionDraft = extensionDraft,
+            onStart = { durationMillis, extensionChoice ->
                 val activity = currentResumedActivity() ?: return@show
                 if (activeSessionPlanPromptId != promptId) return@show
                 if (replanCap != null) {
@@ -1497,7 +1522,7 @@ internal class RuntimeLimiter(
                         mode == SessionPlanDialogMode.INITIAL -> "task_activity"
                         else -> "local_dialog"
                     }, launchRequestId = promptId, shownCap = shownCap,
-                    expectedRule = rule, onStarted = { host ->
+                    expectedRule = rule, extensionChoice = extensionChoice, onStarted = { host ->
                         resumePermanentQuotaEnforcement(host)
                         resumePreOpenGateMediaIfAllowed(host, rule, mode)
                         if (mode == SessionPlanDialogMode.INITIAL) {
@@ -1506,7 +1531,7 @@ internal class RuntimeLimiter(
                         diagnostic(host, event = "PRE_OPEN_GATE_CONFIRMED", message = "promptId=$promptId;durationMs=$sessionPlanRemainingMs")
                     })
             },
-            onWithoutPlan = {
+            onWithoutPlan = { extensionChoice ->
                 val activity = currentResumedActivity() ?: return@show
                 if (activeSessionPlanPromptId != promptId) return@show
                 if (replanCap != null) {
@@ -1518,7 +1543,12 @@ internal class RuntimeLimiter(
                 activeSessionPlanDialogMode = null
                 activeSessionPlanPromptId = null
                 restoreReplanWarningOnResume = false
-                val onAdmitted: (Activity, HookRule) -> Unit = { host, admittedRule ->
+                val onAdmitted: (Activity, HookRule) -> Unit = admitted@{ host, admittedRule ->
+                    if (extensionChoice == false &&
+                        !rememberOpeningExtensionDenial(host, admittedRule, personalCycleId(), synchronize = true)) {
+                        failClosedSessionPlanPrompt(host, admittedRule)
+                        return@admitted
+                    }
                     resumeAfterInitialGateSkip(host, admittedRule)
                     resumePreOpenGateMediaIfAllowed(host, admittedRule, mode)
                     if (mode == SessionPlanDialogMode.INITIAL) {
@@ -1615,6 +1645,7 @@ internal class RuntimeLimiter(
         launchRequestId: String? = null,
         shownCap: SessionPlanPolicy.ReplanCap? = null,
         expectedRule: HookRule? = null,
+        extensionChoice: Boolean? = null,
         onStarted: ((Activity) -> Unit)? = null,
     ): Boolean {
         if (foregroundAdmitted || activity !== currentResumedActivity() || activityHandoffPending) return false
@@ -1705,13 +1736,19 @@ internal class RuntimeLimiter(
                         "剩余可用时间已缩短，请重新确认。", "Available time decreased. Confirm a shorter plan.")
                     val shown = showLocalSessionPlanDialog(activity, latest, mode, 0L, promptId,
                         controlUsageLines(activity, latest),
-                        degradedReason = localPresentation?.takeIf { it == "degraded_local_dialog" }, replanFeedback = feedback)
+                        degradedReason = localPresentation?.takeIf { it == "degraded_local_dialog" }, replanFeedback = feedback,
+                        extensionDraft = extensionChoice)
                     if (!shown) failClosedSessionPlanPrompt(activity, latest)
                 }
             }
             return false
         }
         fun startAdmittedPlan(host: Activity, admittedRule: HookRule): Boolean {
+            if (extensionChoice == false &&
+                !rememberOpeningExtensionDenial(host, admittedRule, personalCycleId(), synchronize = true)) {
+                failClosedSessionPlanPrompt(host, admittedRule)
+                return false
+            }
             beginAdmittedForeground(host, admittedRule, decision = "confirm")
             val started = startSessionPlan(host, durationMillis, replanned = false, rule = admittedRule)
             if (started && !exitScheduled && blockingState == null) rememberOpeningAdmission(admittedRule)
@@ -4621,7 +4658,7 @@ internal class RuntimeLimiter(
         reachedKinds: Set<QuotaKind>,
     ): com.liuml.apptimelimiter.core.ExtensionActionState {
         return com.liuml.apptimelimiter.core.RestrictionActionPolicy.extensionAction(
-            extensionEnabled = rule.extensionEnabled && rule.extensionMillis > 0L,
+            extensionEnabled = rule.extensionEnabled && rule.extensionMillis > 0L && !openingExtensionDenied(activity, rule),
             stateOffersExtension = offersExtension,
             dailyLaunchBlocked = launchLimitBlocksExtension(rule),
             dailyTimeBlocked = QuotaKind.APP_DAILY in reachedKinds || QuotaKind.GROUP_DAILY in reachedKinds,
@@ -4640,6 +4677,55 @@ internal class RuntimeLimiter(
     private fun extensionRound(rule: HookRule): String =
         if (rule.groupEnabled) sharedGroupSessionId.takeIf { rule.groupPerLaunchEnabled }.orEmpty()
         else personalCycleId().takeIf { rule.perLaunchEnabled }.orEmpty()
+
+    private fun openingExtensionDenialKey(context: Context, rule: HookRule, round: String): String =
+        listOf(CooldownClock.bootCount(context), rule.protectionModeGeneration, rule.groupId, round).joinToString("|")
+
+    private fun openingExtensionDenied(context: Context, rule: HookRule): Boolean {
+        val round = extensionRound(rule).ifBlank { if (rule.groupEnabled) return false else personalCycleId() }
+        return rule.groupEnabled && round == deniedSharedGroupExtensionRound ||
+            context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE).getString("pre_open_extension_denied", null) ==
+            openingExtensionDenialKey(context, rule, round)
+    }
+
+    private fun rememberOpeningExtensionDenial(context: Context, rule: HookRule, round: String, synchronize: Boolean): Boolean {
+        val prefs = context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+        val key = openingExtensionDenialKey(context, rule, round)
+        val saved = prefs.edit().putString("pre_open_extension_denied", key)
+            .putString("pre_open_extension_pending_sync", key.takeIf { synchronize && !rule.groupEnabled }).commit()
+        if (saved && synchronize) syncOpeningExtensionDenial(context, rule)
+        return saved
+    }
+
+    private var openingExtensionSyncInFlight: String? = null
+
+    private fun syncOpeningExtensionDenial(context: Context, rule: HookRule) {
+        if (rule.groupEnabled) return
+        val app = context.applicationContext
+        val boot = CooldownClock.bootCount(app)
+        if (boot < 0) return
+        val prefs = app.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
+        val round = personalCycleId()
+        val key = openingExtensionDenialKey(app, rule, round)
+        if (openingExtensionSyncInFlight == key || prefs.getString("pre_open_extension_pending_sync", null) != key) return
+        openingExtensionSyncInFlight = key
+        providerBootstrapIo.execute {
+            val saved = runCatching {
+                app.contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY, packageName,
+                    Bundle().apply {
+                        putString(RuleContract.KEY_EXTENSION_ACTION, "pre_open_opt_out")
+                        putString(RuleContract.KEY_EXTENSION_SESSION_ID, round)
+                        putInt(RuleContract.KEY_EXTENSION_BOOT, boot)
+                        putLong(RuleContract.KEY_PRE_OPEN_GATE_MODE_GENERATION, rule.protectionModeGeneration)
+                    })?.getBoolean(RuleContract.KEY_OK) == true
+            }.getOrDefault(false)
+            mainHandler.post {
+                if (openingExtensionSyncInFlight == key) openingExtensionSyncInFlight = null
+                if (saved && prefs.getString("pre_open_extension_pending_sync", null) == key)
+                    prefs.edit().remove("pre_open_extension_pending_sync").apply()
+            }
+        }
+    }
 
     private fun extensionRoundForfeited(context: Context, round: String): Boolean =
         round.isNotBlank() && context.getSharedPreferences(STATE_PREFS, Context.MODE_PRIVATE)
@@ -5168,6 +5254,7 @@ internal class RuntimeLimiter(
             putExtra(LimitBlockActivity.EXTRA_ENGLISH, isEnglish(activity, rule))
             putExtra(LimitBlockActivity.EXTRA_CONTROL_SESSION_ID, processSessionId)
             putExtra(LimitBlockActivity.EXTRA_EXTENSION_ROUND_ID, extensionRound(rule))
+            putExtra(LimitBlockActivity.EXTRA_PRE_OPEN_EXTENSION_DENIED, openingExtensionDenied(activity, rule))
             putExtra(LimitBlockActivity.EXTRA_EXTENSION_FORFEITED,
                 extensionRoundForfeited(activity, extensionRound(rule)))
             putExtra(LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID, attemptId)
@@ -6810,6 +6897,9 @@ internal class RuntimeLimiter(
         sharedGroupSessionFailureLogged = false
         val previousSessionId = sharedGroupSessionId
         sharedGroupSessionId = result.getString(RuleContract.KEY_GROUP_SESSION_ID).orEmpty()
+        deniedSharedGroupExtensionRound = sharedGroupSessionId.takeIf {
+            result.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_DENIED)
+        }.orEmpty()
         sharedGroupSessionUsedMs = result.getLong(
             RuleContract.KEY_GROUP_SESSION_USED_MS,
             sharedGroupSessionUsedMs,
@@ -7795,7 +7885,7 @@ internal class RuntimeLimiter(
             null
         }
         return com.liuml.apptimelimiter.core.ExtensionClaimInput(
-            extensionConfigured = rule.extensionEnabled && rule.extensionMillis > 0L,
+            extensionConfigured = rule.extensionEnabled && rule.extensionMillis > 0L && !openingExtensionDenied(activity, rule),
             dayToken = today,
             claimedDayToken = claimedDayToken,
             scheduleAllowed = evaluateSchedule(rule).allowed,
@@ -8212,6 +8302,8 @@ internal class RuntimeLimiter(
         requestId: String = "",
         receiptOnly: Boolean = false,
     ): ExtensionClaimResult {
+        if (openingExtensionDenied(activity, rule)) return ExtensionClaimResult(false, false, false, false,
+            denialCode = "extension_opportunity_unavailable")
         val startedAt = SystemClock.elapsedRealtime()
         val quota = runCatching {
             activity.contentResolver.call(

@@ -56,6 +56,62 @@ class PreOpenGateDatabaseInstrumentedTest {
         preferenceNames.forEach { base.deleteSharedPreferences(it) }
     }
 
+    private fun submitExtensionChoice(t: ManagerControlDatabase.PreOpenGateRecord, action: String,
+        choice: Boolean?, enabled: Boolean = true, cap: Long? = 60_000L) =
+        db.submitPreOpenGate(t.token, t.targetUid, false, t.identity, t.identity, t.ownerGeneration,
+            "request-001", action, if (action == "CONFIRM") 60_000L else 0L, cap, null, 2_000L, 9, day,
+            extensionChoice = choice, extensionEnabled = enabled)
+
+    @Test fun approvedOptOutSurvivesDatabaseReopenAndFollowsOnlyItsRound() {
+        val app = issue(ticket("test.personal").copy(groupId = "", extensionRound = "personal-round"))
+        val group = issue(ticket("test.member").copy(extensionRound = "shared-round"))
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(app, "CONFIRM", false).code)
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(group, "SKIP", false).code)
+        db.closeForTests()
+        db = open()
+
+        assertEquals(false, query(app).record?.extensionChoice)
+        assertEquals(false, query(group).record?.extensionChoice)
+        assertTrue(db.roundExtensionDenied(app.packageName, "", app.extensionRound, 9, 3))
+        assertTrue(db.roundExtensionDenied("test.other.member", group.groupId, group.extensionRound, 9, 3))
+        assertFalse(db.roundExtensionDenied(app.packageName, "", "next-round", 9, 3))
+        assertFalse(db.roundExtensionDenied(app.packageName, "", app.extensionRound, 10, 3))
+        assertFalse(db.roundExtensionDenied(app.packageName, "", app.extensionRound, 9, 4))
+        assertFalse(db.roundExtensionDenied("test.other.app", "", app.extensionRound, 9, 3))
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(app, "CONFIRM", false).code)
+        assertEquals(ControlActionResult.STATE_CHANGED, submitExtensionChoice(app, "CONFIRM", true).code)
+        assertEquals(1L, db.completedPreOpenGateCount(app.packageName, day))
+    }
+
+    @Test fun cancelAndMissingChoiceDoNotCreateAnOptOut() {
+        val cancelled = issue(ticket("test.cancel").copy(groupId = "", extensionRound = "cancel-round"))
+        val oldUi = issue(ticket("test.old").copy(groupId = "", extensionRound = "old-ui-round"))
+        val oldTicket = issue(ticket("test.legacy").copy(groupId = ""))
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(cancelled, "CANCEL", false).code)
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(oldUi, "CONFIRM", null).code)
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(oldTicket, "CONFIRM", false).code)
+        assertFalse(db.roundExtensionDenied(cancelled.packageName, "", cancelled.extensionRound, 9, 3))
+        assertFalse(db.roundExtensionDenied(oldUi.packageName, "", oldUi.extensionRound, 9, 3))
+        assertNull(query(cancelled).record?.extensionChoice)
+        assertNull(query(oldTicket).record?.extensionChoice)
+        assertEquals(0L, db.completedPreOpenGateCount(cancelled.packageName, day))
+    }
+
+    @Test fun rejectedOrRolledBackSubmissionDoesNotSaveItsOptOut() {
+        val t = issue(ticket("test.rollback.extension", limit = 2).copy(groupId = "", extensionRound = "rollback-round"))
+        assertNotEquals(ControlActionResult.SUCCESS, submitExtensionChoice(t, "CONFIRM", false, cap = 30_000L).code)
+        assertFalse(db.roundExtensionDenied(t.packageName, "", t.extensionRound, 9, 3))
+        val retry = issue(ticket("test.atomic.extension", limit = 2).copy(groupId = "", extensionRound = "atomic-round"))
+        db.beforeStateWriteForTests = { if (it == "pre_open_extension_v1") error("injected opt-out write failure") }
+        assertTrue(runCatching { submitExtensionChoice(retry, "CONFIRM", false) }.isFailure)
+        db.beforeStateWriteForTests = null
+        assertFalse(db.roundExtensionDenied(retry.packageName, "", retry.extensionRound, 9, 3))
+        assertEquals(0L, db.completedPreOpenGateCount(retry.packageName, day))
+        assertEquals(0, db.dailyLaunchCount(retry.packageName, day))
+        assertEquals(ControlActionResult.SUCCESS, submitExtensionChoice(retry, "CONFIRM", true, enabled = false).code)
+        assertTrue(db.roundExtensionDenied(retry.packageName, "", retry.extensionRound, 9, 3))
+    }
+
     @Test fun pendingGroupPlanCanRetryUsingTheSameRequestAndDoesNotRecordEarlySuccess() {
         val t = issue(ticket("test.group.pending"))
         fun confirm(pending: Boolean) = db.submitPreOpenGate(

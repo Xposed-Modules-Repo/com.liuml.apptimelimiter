@@ -2,6 +2,8 @@ package com.liuml.apptimelimiter.ui
 
 import android.content.Context
 import android.os.Bundle
+import com.liuml.apptimelimiter.ipc.LocalPlanBridge
+import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 
@@ -46,8 +48,12 @@ object LocalPlanPanelFactory {
             onExit = { submit("EXIT", 0L) }, onClose = onClose,
             waitSeconds = snapshot.getLong("waitSeconds"), allowSkip = snapshot.getBoolean("allowSkip"),
             planningEnabled = snapshot.getBoolean("planningEnabled", true),
+            extensionChoiceEnabled = snapshot.takeIf { !replan && it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED) }
+                ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED),
             waitDeadlineElapsed = if (replan) null else snapshot.getLong("createdElapsed") + snapshot.getLong("waitSeconds") * 1_000L,
             fullPage = fullPage, limitSliderToAllowance = replan).also {
+                it.restoreExtensionChoice(snapshot.takeIf { bundle -> bundle.containsKey(LocalPlanBridge.KEY_DRAFT_EXTENSION) }
+                    ?.getBoolean(LocalPlanBridge.KEY_DRAFT_EXTENSION))
                 it.restoreDraft(snapshot.getLong("draftMillis", -1L).takeIf { value -> value > 0L })
             }
     }

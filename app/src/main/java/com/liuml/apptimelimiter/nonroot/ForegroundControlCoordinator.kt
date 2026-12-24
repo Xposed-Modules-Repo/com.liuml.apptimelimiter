@@ -1925,6 +1925,9 @@ class ForegroundControlCoordinator(
             putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, ticket)
             putInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 2)
             putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, result.session.sessionId)
+            putString(RuleContract.KEY_PRE_OPEN_EXTENSION_ROUND, if (result.group?.perLaunchEnabled == true) {
+                extensionRound(result)
+            } else result.session.sessionId)
             putLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS, waitSeconds)
             putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS,
                 result.decision.nextThresholdMillis ?: -1L)
@@ -2293,7 +2296,8 @@ class ForegroundControlCoordinator(
             val settings = repository.getGlobalSettings()
             return settings.protectionMode == result.settings.protectionMode &&
                 settings.protectionModeGeneration == result.settings.protectionModeGeneration &&
-                settings.extensionEnabled && repository.getRule(pkg).version == result.rule.version &&
+                settings.extensionEnabled && !repository.preOpenExtensionDenied(pkg, round) &&
+                repository.getRule(pkg).version == result.rule.version &&
                 repository.groupForPackage(pkg)?.let { it.id to it.version } == result.group?.let { it.id to it.version }
         }
         lateinit var flow: com.liuml.apptimelimiter.ui.ExtensionChoiceFlow
@@ -3620,7 +3624,8 @@ class ForegroundControlCoordinator(
         val snapshot = result.decision.restrictionSnapshot
         val dailyRemaining = if (result.group == null) snapshot.appDailyRemainingMillis else snapshot.groupDailyRemainingMillis
         return com.liuml.apptimelimiter.core.RestrictionActionPolicy.extensionAction(
-            extensionEnabled = result.settings.extensionSeconds >= 60L && repository.ordinaryExtensionAllowed(result.packageName),
+            extensionEnabled = result.settings.extensionSeconds >= 60L && repository.ordinaryExtensionAllowed(result.packageName) &&
+                !repository.preOpenExtensionDenied(result.packageName, round),
             stateOffersExtension = result.decision.blockingReason == NonRootBlockReason.QUOTA && round.isNotBlank() &&
                 ((result.group?.id ?: result.packageName) to round) !in closedExtensionRounds &&
                 !runtimeStore.wasExtensionWarningOffered(result.group?.id ?: result.packageName, round) &&

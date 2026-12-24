@@ -54,6 +54,8 @@ open class PreOpenDecisionActivity : Activity() {
     private var panel: SessionPlanPanel? = null
     private var activeTicket: Bundle? = null
     private var draft: Long? = null
+    private var draftExtension: Boolean? = null
+    private var requestedExtension: Boolean? = null
     private var requestId = ""
     private var requestedAction = ""
     private var requestedMillis = 0L
@@ -86,6 +88,8 @@ open class PreOpenDecisionActivity : Activity() {
         }
         val saved = savedInstanceState?.takeIf { it.getString("state_token") == token }
         ticketCancelled = saved?.getBoolean("ticket_cancelled") == true
+        draftExtension = saved?.takeIf { it.containsKey("draft_extension") }?.getBoolean("draft_extension")
+        requestedExtension = saved?.takeIf { it.containsKey("requested_extension") }?.getBoolean("requested_extension")
         draft = (saved?.getLong("draft", -1) ?: intent.getLongExtra("pre_open_plan_draft", -1)).takeIf { it > 0 }
         requestId = saved?.getString("request_id").orEmpty()
         requestedAction = saved?.getString("requested_action").orEmpty()
@@ -214,11 +218,13 @@ open class PreOpenDecisionActivity : Activity() {
 
     private fun renderTicket(ticket: Bundle, colors: TargetUiColors) {
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         activeTicket = ticket
         android.util.Log.i("AppTimeLimiter", "PRE_OPEN_WAIT_SOURCE source=provider;waitedMs=" +
             (ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS) * 1_000L))
         val view = PreOpenPanelFactory.create(this, ticket, colors, english, ::complete, ::exitTarget, ::retryUsage, fullPage = true)
         view.restoreDraft(draft)
+        view.restoreExtensionChoice(draftExtension)
         panel = view
         missingUsageRows = com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot.fromBundle(ticket).usageTexts.count { it.missing }
         setContentView(view)
@@ -265,7 +271,11 @@ open class PreOpenDecisionActivity : Activity() {
         val lease = activeTicket ?: return
         busy = true
         draft = panel?.draftMillis() ?: draft
-        if (requestId.isEmpty() || requestedAction != action || requestedMillis != millis) {
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
+        val proposedExtension = panel?.extensionChoiceDraft()
+        if (!recovering && (requestId.isEmpty() || requestedAction != action || requestedMillis != millis ||
+                requestedExtension != proposedExtension)) {
+            requestedExtension = proposedExtension
             requestId = UUID.randomUUID().toString()
             requestedAction = action
             requestedMillis = millis
@@ -273,6 +283,7 @@ open class PreOpenDecisionActivity : Activity() {
         }
         val id = requestId
         val submitOwner = requestedOwner
+        val submittedExtension = requestedExtension
         val expected = generation
         panel?.setActionState(true)
         io.execute {
@@ -281,7 +292,7 @@ open class PreOpenDecisionActivity : Activity() {
                 val recovered = if (recovering) client.query(token, id, lease)
                     ?.takeIf { it.getBoolean(RuleContract.KEY_OK) } else null
                 recovered ?: run {
-                    val submitted = client.submit(token, submitOwner, id, action, millis, lease)
+                    val submitted = client.submit(token, submitOwner, id, action, millis, lease, submittedExtension)
                     if (submitted?.getBoolean(RuleContract.KEY_OK) == true) submitted
                     else client.query(token, id, lease)?.takeIf { it.getBoolean(RuleContract.KEY_OK) } ?: submitted
                 }
@@ -435,6 +446,7 @@ open class PreOpenDecisionActivity : Activity() {
 
     private fun showFailure(message: String, retry: Boolean = false) {
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         panel = null
         activeTicket = null
         val colors = TargetUiPalette.resolve(this, AppThemeMode.SYSTEM, AppThemeColor.GREEN)
@@ -468,6 +480,8 @@ open class PreOpenDecisionActivity : Activity() {
         outState.putString("state_token", token)
         outState.putBoolean("ticket_cancelled", ticketCancelled)
         outState.putLong("draft", panel?.draftMillis() ?: draft ?: -1L)
+        (panel?.extensionChoiceDraft() ?: draftExtension)?.let { outState.putBoolean("draft_extension", it) }
+        requestedExtension?.let { outState.putBoolean("requested_extension", it) }
         outState.putString("request_id", requestId)
         outState.putString("requested_action", requestedAction)
         outState.putLong("requested_millis", requestedMillis)

@@ -118,6 +118,35 @@ class LocalPlanSessionPolicyTest {
         assertTrue(exit.submit(owner, "request-exit", "EXIT", 0L, 1_001L, true).deliver)
     }
 
+    @Test fun initialExtensionChoiceIsPartOfTheIdempotentDecision() {
+        val policy = LocalPlanSessionPolicy(1_000L, 60_000L, allowSkip = true, extensionEnabled = true)
+        val owner = policy.claim(1_000L, true).owner
+        val confirmed = policy.submit(owner, "request-opt-out", "CONFIRM", 60_000L, 2_000L, true, false)
+        assertTrue(confirmed.deliver)
+        assertEquals(false, confirmed.extensionChoice)
+        val replay = policy.submit(owner, "request-opt-out", "CONFIRM", 60_000L, 2_100L, true, false)
+        assertTrue(replay.ok)
+        assertFalse(replay.deliver)
+        assertEquals(false, replay.extensionChoice)
+        assertFalse(policy.submit(owner, "request-opt-out", "CONFIRM", 60_000L, 2_200L, true, true).ok)
+    }
+
+    @Test fun skipCarriesChoiceExitIgnoresItAndMissingChoiceKeepsOldBehavior() {
+        fun choose(action: String, supported: Boolean?, choice: Boolean?): Boolean? {
+            val policy = LocalPlanSessionPolicy(1_000L, null, allowSkip = true, extensionEnabled = supported)
+            val owner = policy.claim(1_000L, true).owner
+            return policy.submit(owner, "request-choice", action, 0L, 2_000L, true, choice).also {
+                assertTrue(it.deliver)
+            }.extensionChoice
+        }
+        assertEquals(false, choose("SKIP", true, false))
+        assertEquals(true, choose("SKIP", true, true))
+        assertEquals(false, choose("SKIP", false, true))
+        assertNull(choose("SKIP", true, null))
+        assertNull(choose("SKIP", null, false))
+        assertNull(choose("EXIT", true, false))
+    }
+
     @Test fun waitOnlyOpeningNeverAcceptsAPlan() {
         val waitOnly = LocalPlanSessionPolicy(1_000L, null, allowSkip = true, waitMillis = 3_000L,
             planningEnabled = false)

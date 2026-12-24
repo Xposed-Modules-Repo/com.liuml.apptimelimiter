@@ -44,11 +44,13 @@ class PreOpenGateClient(
         ?.getString(RuleContract.KEY_CONTROL_ENTRY_TOKEN)
         ?.takeIf { it.isNotBlank() }
 
-    fun create(token: String, sessionId: String, maxPlanMillis: Long?, nonRoot: Boolean = false): Bundle? {
+    fun create(token: String, sessionId: String, maxPlanMillis: Long?, nonRoot: Boolean = false,
+        extensionRound: String? = null): Bundle? {
         return call(RuleContract.METHOD_CREATE_PRE_OPEN_GATE, request(token).apply {
             putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, sessionId)
             putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, maxPlanMillis ?: -1L)
             putBoolean(RuleContract.KEY_REQUEST_NON_ROOT_RULE_SNAPSHOT, nonRoot)
+            extensionRound?.let { putString(RuleContract.KEY_PRE_OPEN_EXTENSION_ROUND, it) }
         })?.takeIf {
             // Older providers may return OK without implementing the ticket protocol.
             it.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 0) >= 2 &&
@@ -85,11 +87,13 @@ class PreOpenGateClient(
     }?.also { rememberOwner(token, it) }
 
     fun submit(token: String, ownerGeneration: Long, requestId: String, action: String,
-        durationMillis: Long, lease: Bundle? = null): Bundle? = identityRequest(token, lease)?.let {
+        durationMillis: Long, lease: Bundle? = null, extensionChoice: Boolean? = null): Bundle? = identityRequest(token, lease)?.let {
         it.putLong(RuleContract.KEY_GATE_OWNER_GENERATION, ownerGeneration)
         it.putString(RuleContract.KEY_GATE_REQUEST_ID, requestId)
         it.putString(RuleContract.KEY_PRE_OPEN_GATE_ACTION, action)
         it.putLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, durationMillis)
+        it.remove(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE)
+        extensionChoice?.let { choice -> it.putBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE, choice) }
         call(RuleContract.METHOD_SUBMIT_PRE_OPEN_GATE, it)
     }
 

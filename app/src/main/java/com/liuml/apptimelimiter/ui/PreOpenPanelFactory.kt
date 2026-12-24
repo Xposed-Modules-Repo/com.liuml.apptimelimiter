@@ -47,7 +47,9 @@ object PreOpenPanelFactory {
             onExit = exit, onClose = exit, waitSeconds = wait,
             allowSkip = ticket.getBoolean(RuleContract.KEY_PRE_OPEN_GATE_ALLOW_SKIP),
             planningEnabled = planning, waitDeadlineElapsed = created + wait * 1000L,
-            groupUsagePending = pending, onRetryGroupUsage = retryUsage, fullPage = fullPage).apply { setActionState(false) }
+            groupUsagePending = pending, onRetryGroupUsage = retryUsage, fullPage = fullPage,
+            extensionChoiceEnabled = ticket.takeIf { it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED) }
+                ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED)).apply { setActionState(false) }
     }
 
     internal fun isUsagePending(ticket: Bundle?): Boolean =

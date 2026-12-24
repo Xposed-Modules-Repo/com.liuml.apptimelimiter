@@ -28,6 +28,7 @@ object LocalPlanBridge {
     const val KEY_ACTION = "action"
     const val KEY_MILLIS = "millis"
     const val KEY_DRAFT_MILLIS = "draftMillis"
+    const val KEY_DRAFT_EXTENSION = "draftExtension"
     const val KEY_OK = "ok"
     const val KEY_REASON = "reason"
     const val KEY_COMPLETED_ACTION = "completedAction"
@@ -49,7 +50,7 @@ object LocalPlanBridge {
         private val managerUid: Int,
         initial: Bundle,
         private val isCurrent: () -> Boolean,
-        private val onDecision: (String, Long) -> Unit,
+        private val onDecision: (String, Long, Boolean?) -> Unit,
         private val onPresentationClosed: () -> Unit,
         private val canChoose: () -> Boolean = { true },
     ) {
@@ -71,7 +72,9 @@ object LocalPlanBridge {
             policy = LocalPlanSessionPolicy(SystemClock.elapsedRealtime(),
                 display.takeIf { it.containsKey("maxPlanMillis") }?.getLong("maxPlanMillis")?.takeIf { it >= 0L },
                 display.getBoolean("allowSkip", false), display.getLong("waitSeconds") * 1_000L,
-                display.getBoolean("planningEnabled", true))
+                display.getBoolean("planningEnabled", true),
+                display.takeIf { it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED) }
+                    ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED))
         }
 
         val binder = endpoint(managerUid, ::remote)
@@ -88,12 +91,12 @@ object LocalPlanBridge {
             return result.owner.takeIf { result.ok && result.completedAction == null } ?: 0L
         }
 
-        fun submitLocal(owner: Long, requestId: String, action: String, millis: Long): Bundle {
+        fun submitLocal(owner: Long, requestId: String, action: String, millis: Long, extensionChoice: Boolean? = null): Bundle {
             requireMain()
             if (action != "EXIT" && !canChoose()) return failure("target_not_paused")
-            val result = policy.submit(owner, requestId, action, millis, SystemClock.elapsedRealtime(), current())
+            val result = policy.submit(owner, requestId, action, millis, SystemClock.elapsedRealtime(), current(), extensionChoice)
             if (result.deliver) {
-                if (runCatching { onDecision(action, millis) }.isFailure) {
+                if (runCatching { onDecision(action, millis, result.extensionChoice) }.isFailure) {
                     policy.deliveryFailed()
                     return snapshot(policy.read(SystemClock.elapsedRealtime(), true))
                 }
@@ -126,13 +129,21 @@ object LocalPlanBridge {
                 READ -> readLocal()
                 CLAIM -> snapshot(policy.claim(SystemClock.elapsedRealtime(), current()))
                 SUBMIT -> submitLocal(extras.getLong(KEY_OWNER), extras.getString(KEY_REQUEST_ID).orEmpty(),
-                    extras.getString(KEY_ACTION).orEmpty(), extras.getLong(KEY_MILLIS))
+                    extras.getString(KEY_ACTION).orEmpty(), extras.getLong(KEY_MILLIS),
+                    extras.takeIf { it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE) }
+                        ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE))
                 DRAFT -> {
                     val state = policy.edit(extras.getLong(KEY_OWNER), SystemClock.elapsedRealtime(), current())
                     val value = extras.takeIf { it.containsKey(KEY_DRAFT_MILLIS) }?.getLong(KEY_DRAFT_MILLIS)
                     if (!state.ok) snapshot(state)
                     else if (!validDraft(value)) snapshot(state.copy(ok = false, reason = "invalid_selection"))
-                    else { setDraft(value); snapshot(state) }
+                    else {
+                        setDraft(value)
+                        if (display.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED) &&
+                            extras.containsKey(KEY_DRAFT_EXTENSION))
+                            display.putBoolean(KEY_DRAFT_EXTENSION, extras.getBoolean(KEY_DRAFT_EXTENSION))
+                        snapshot(state)
+                    }
                 }
                 CLOSE -> closePresentationLocal()
                 else -> failure("invalid_method")
@@ -149,6 +160,7 @@ object LocalPlanBridge {
             putLong(KEY_OWNER, result.owner)
             putString(KEY_COMPLETED_ACTION, result.completedAction)
             putLong(KEY_PLAN_MILLIS, result.planMillis)
+            result.extensionChoice?.let { putBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE, it) }
             putBoolean(KEY_OK, result.ok)
             putString(KEY_REASON, result.reason)
             putLong(KEY_CREATED_ELAPSED, policy.createdElapsed)
@@ -252,7 +264,7 @@ object LocalPlanBridge {
                 putString(key, value)
             }
         }
-        listOf("english", "allowSkip", "replan", "planningEnabled").forEach { if (initial.containsKey(it)) putBoolean(it, initial.getBoolean(it)) }
+        listOf("english", "allowSkip", "replan", "planningEnabled", RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED, KEY_DRAFT_EXTENSION).forEach { if (initial.containsKey(it)) putBoolean(it, initial.getBoolean(it)) }
         putLong("waitSeconds", initial.getLong("waitSeconds").coerceIn(0L, 300L))
         listOf("maxPlanMillis", KEY_DRAFT_MILLIS).forEach { if (initial.containsKey(it)) putLong(it, initial.getLong(it)) }
         if (initial.containsKey("usageLines")) {

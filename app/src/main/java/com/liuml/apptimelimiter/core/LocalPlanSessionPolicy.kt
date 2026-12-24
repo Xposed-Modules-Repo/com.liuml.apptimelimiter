@@ -7,6 +7,7 @@ internal class LocalPlanSessionPolicy(
     private val allowSkip: Boolean,
     private val waitMillis: Long = 0L,
     private val planningEnabled: Boolean = true,
+    private val extensionEnabled: Boolean? = null,
 ) {
     data class Result(
         val ok: Boolean,
@@ -15,9 +16,11 @@ internal class LocalPlanSessionPolicy(
         val completedAction: String? = null,
         val planMillis: Long = 0L,
         val deliver: Boolean = false,
+        val extensionChoice: Boolean? = null,
     )
 
-    private data class Receipt(val owner: Long, val requestId: String, val action: String, val millis: Long)
+    private data class Receipt(val owner: Long, val requestId: String, val action: String, val millis: Long,
+        val extensionChoice: Boolean?)
     val expiresElapsed: Long = Math.addExact(createdElapsed, TTL_MILLIS)
     private var owner = 0L
     private var receipt: Receipt? = null
@@ -59,13 +62,15 @@ internal class LocalPlanSessionPolicy(
     }
 
     fun submit(expectedOwner: Long, requestId: String, action: String, millis: Long,
-        now: Long, current: Boolean): Result {
+        now: Long, current: Boolean, extensionChoice: Boolean? = null): Result {
         val state = read(now, current)
         if (!state.ok) return state
         if (expectedOwner <= 0L || expectedOwner != owner) return result(false, "owner_changed")
         if (!validRequestId(requestId) || action !in ACTIONS) return result(false, "invalid_request")
+        val requestedChoice = extensionChoice.takeIf { planningEnabled && extensionEnabled != null && action != "EXIT" }
+        val requested = Receipt(expectedOwner, requestId, action, millis, requestedChoice)
         receipt?.let {
-            return if (it == Receipt(expectedOwner, requestId, action, millis)) result(true, "submitted")
+            return if (it == requested) result(true, "submitted")
             else result(false, "completed")
         }
         if (action != "EXIT" && now - createdElapsed < waitMillis) return result(false, "wait_pending")
@@ -77,13 +82,14 @@ internal class LocalPlanSessionPolicy(
         }
         if (!valid) return result(false, "invalid_selection")
         // Store before invoking the host: a reentrant call or lost reply cannot dispatch twice.
-        receipt = Receipt(expectedOwner, requestId, action, millis)
+        receipt = requested
         return result(true, "submitted", deliver = true)
     }
 
     private fun result(ok: Boolean, reason: String, deliver: Boolean = false) = Result(
         ok, reason, owner, receipt?.action,
         receipt?.takeIf { it.action == "CONFIRM" }?.millis ?: 0L, deliver,
+        receipt?.extensionChoice?.let { it && extensionEnabled == true },
     )
 
     companion object {

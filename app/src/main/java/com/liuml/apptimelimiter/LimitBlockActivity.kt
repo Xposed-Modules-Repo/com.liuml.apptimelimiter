@@ -1203,6 +1203,7 @@ open class LimitBlockActivity : Activity() {
         val expected = refreshGeneration
         val requestedPackage = targetPackage
         val requestedSession = controlSessionId
+        val requestedRound = extensionRoundId.ifBlank { requestedSession }
         val requestedNonRoot = nonRoot
         val app = applicationContext
         refreshReadInFlight = true
@@ -1231,9 +1232,10 @@ open class LimitBlockActivity : Activity() {
                     )
                 }.getOrNull()?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) }
                 RestrictionRead(rule, snapshot, settings, ChildLockRepository(app).isEnabled(), prerequisites,
-                    repository.ordinaryExtensionAllowed(requestedPackage),
+                    repository.ordinaryExtensionAllowed(requestedPackage) &&
+                        !repository.preOpenExtensionDenied(requestedPackage, requestedRound),
                     repository.extensionRequiresCooldown(requestedPackage),
-                    runCatching { repository.previewExtension(requestedPackage, requestedSession) }.getOrNull())
+                    runCatching { repository.previewExtension(requestedPackage, requestedRound) }.getOrNull())
             }
             handler.post {
                 refreshReadInFlight = false
@@ -1991,7 +1993,7 @@ open class LimitBlockActivity : Activity() {
         val settings = read.settings
         val quota = read.extensionQuota
         val extensionState = com.liuml.apptimelimiter.core.RestrictionActionPolicy.extensionAction(
-            extensionEnabled = read.extensionAllowed,
+            extensionEnabled = read.extensionAllowed && !intent.getBooleanExtra(EXTRA_PRE_OPEN_EXTENSION_DENIED, false),
             stateOffersExtension = state.startsWith("APP_DAILY") || state.startsWith("APP_SESSION") ||
                 state.startsWith("GROUP_") || state.contains("PLAN") ||
                 state.contains("PER_SESSION") || state.contains("SESSION_GRACE"),
@@ -2436,6 +2438,7 @@ open class LimitBlockActivity : Activity() {
         const val EXTRA_SESSION_RESET_AT = "session_reset_at"
         const val EXTRA_REACHED_KINDS = "reached_kinds"
         const val EXTRA_EXTENSION_ROUND_ID = "extension_round_id"
+        const val EXTRA_PRE_OPEN_EXTENSION_DENIED = "pre_open_extension_denied"
         const val EXTRA_EXTENSION_FORFEITED = "extension_forfeited"
         const val EXTRA_DAY_TOKEN = "day_token"
         const val EXTRA_ENGLISH = "english"

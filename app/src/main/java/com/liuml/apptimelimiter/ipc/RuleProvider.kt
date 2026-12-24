@@ -831,6 +831,21 @@ class RuleProvider : ContentProvider() {
                 val session = extras?.getString(RuleContract.KEY_EXTENSION_SESSION_ID).orEmpty()
                 if (!validExtensionIdentifier(session, 160)) return denied("invalid_session")
                 val operation = extras?.getString(RuleContract.KEY_EXTENSION_ACTION).orEmpty()
+                if (operation == "pre_open_opt_out") {
+                    val settings = ruleRepository.getGlobalSettings()
+                    val boot = Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                    val rule = ruleRepository.getRule(pkg)
+                    if (own || settings.protectionMode != ProtectionMode.XPOSED || !rule.enabled ||
+                        ruleRepository.groupForPackage(pkg) != null || boot < 0 ||
+                        extras?.getInt(RuleContract.KEY_EXTENSION_BOOT, -1) != boot ||
+                        extras?.getLong(RuleContract.KEY_PRE_OPEN_GATE_MODE_GENERATION, -1L) != settings.protectionModeGeneration)
+                        return denied("stale_session")
+                    ManagerControlDatabase.get(appContext).saveRoundExtensionDenial(pkg, "", session, boot,
+                        settings.protectionModeGeneration)
+                    return Bundle().apply { putBoolean(RuleContract.KEY_OK, true) }
+                }
+                if (operation !in setOf("close", "forfeit") && ruleRepository.preOpenExtensionDenied(pkg, session))
+                    return denied("extension_opportunity_unavailable")
                 if (operation !in setOf("read", "visible", "open", "opened_visible", "select", "close", "forfeit", "reserve", "start_entry", "reserve_local", "prepare_local", "start_local"))
                     return denied("invalid_extension_action")
                 if (operation == "forfeit" && !own && !ruleRepository.groupExtensionSessionMatches(
@@ -926,6 +941,8 @@ class RuleProvider : ContentProvider() {
                         request.isBlank() || request.length > 96
                     ) return denied("invalid_extension_receipt")
                     val boot = Settings.Global.getInt(appContext.contentResolver, Settings.Global.BOOT_COUNT, -1)
+                    if (ruleRepository.preOpenExtensionDenied(packageName, session))
+                        return denied("extension_opportunity_unavailable")
                     val receipt = runCatching { ruleRepository.opportunityReceipt(packageName, session, day, request, boot) }
                         .getOrNull() ?: if (flow == RuleContract.EXTENSION_FLOW_VERSION_LOCAL) null
                             else ruleRepository.extensionReceipt(packageName, session, day, request)
@@ -1125,6 +1142,11 @@ class RuleProvider : ContentProvider() {
                         record.incident != extras?.getString(RuleContract.KEY_INCIDENT_ID)) return denied("stale_session")
                     val rule = ruleRepository.getRule(pkg)
                     val group = ruleRepository.groupForPackage(pkg)?.takeIf { it.enabled }
+                    val incidentRound = record.incident.takeIf {
+                        it.startsWith("app-launch|") || it.startsWith("group-launch|")
+                    }?.substringAfterLast('|').orEmpty()
+                    if (ruleRepository.preOpenExtensionDenied(pkg, incidentRound.ifBlank { session }))
+                        return denied("extension_opportunity_unavailable")
                     val constraints = buildList {
                         if (group == null && rule.enabled && rule.scheduleEnabled) add(com.liuml.apptimelimiter.core.ScheduleConstraint(rule.scheduleMode, rule.scheduleWindows))
                         if (group?.scheduleEnabled == true) add(com.liuml.apptimelimiter.core.ScheduleConstraint(group.scheduleMode, group.scheduleWindows))
@@ -1373,6 +1395,8 @@ class RuleProvider : ContentProvider() {
                     putBoolean(RuleContract.KEY_OK, true)
                     putString(RuleContract.KEY_EVENT, event)
                     putString(RuleContract.KEY_GROUP_SESSION_ID, update.record.sessionId)
+                    putBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_DENIED,
+                        ruleRepository.preOpenExtensionDenied(packageName, update.record.sessionId))
                     putLong(RuleContract.KEY_GROUP_SESSION_USED_MS, update.record.usedMillis)
                     putBoolean(RuleContract.KEY_GROUP_SESSION_RESTARTED, update.restarted)
                     putBoolean(
@@ -2068,6 +2092,7 @@ class RuleProvider : ContentProvider() {
         val failure: ControlActionResult?,
         val groupUsagePending: Boolean = false,
         val groupDailyRemainingMillis: Long? = null,
+        val extensionEnabled: Boolean = false,
     )
 
     private fun gateResponse(code: ControlActionResult, ticket: Bundle? = null): Bundle = (ticket ?: Bundle()).apply {
@@ -2124,17 +2149,26 @@ class RuleProvider : ContentProvider() {
             val requestedCap = extras?.getLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, -1L)?.takeIf { it >= 0L }
             val cap = GatePolicy.effectiveCap(authority.maxPlanMillis, requestedCap)
             if (cap <= 0L) return gateResponse(ControlActionResult.QUOTA_EXHAUSTED)
+            val requestedRound = extras?.getString(RuleContract.KEY_PRE_OPEN_EXTENSION_ROUND)
+            val extensionRound = if (protocol >= 2 && requestedRound != null) {
+                val round = requestedRound.ifBlank {
+                    if (i.groupId.isEmpty()) session else repository.getGroupPerLaunchSession(i.groupId).sessionId
+                }
+                round.takeIf { validExtensionIdentifier(it, 160) && it.none(Char::isISOControl) }.orEmpty()
+            } else ""
+            if (extensionRound.isNotEmpty() && !gateExtensionRoundCurrent(repository, i, extensionRound, authority.boot))
+                return gateResponse(ControlActionResult.STATE_CHANGED)
             val record = ManagerControlDatabase.PreOpenGateRecord(token, pkgArg, session, i.groupId, i.ruleVersion,
                 i.groupVersion, i.modeGeneration, 0L, authority.waitConfig.sessionPlanningEnabled,
                 authority.waitConfig.allowSkip || !authority.waitConfig.sessionPlanningEnabled, cap, authority.launchLimit,
                 SystemClock.elapsedRealtime(), protocolVersion = protocol, targetUid = authority.targetUid,
-                bootCount = authority.boot, protectionMode = i.protectionMode)
+                bootCount = authority.boot, protectionMode = i.protectionMode, extensionRound = extensionRound)
             val issue = db.transaction {
                 val stored = if (protocol >= 2) db.preOpenGateRecord(token) else null
                 when {
                     stored == null -> db.issuePreOpenGateResult(record, authority.waitConfig)
                     stored.identity != record.identity || stored.targetUid != record.targetUid ||
-                        stored.protocolVersion != protocol -> ManagerControlDatabase.PreOpenGateResult(ControlActionResult.STATE_CHANGED)
+                        stored.protocolVersion != protocol || stored.extensionRound != record.extensionRound -> ManagerControlDatabase.PreOpenGateResult(ControlActionResult.STATE_CHANGED)
                     else -> db.preOpenGate(token, record.createdElapsed, record.bootCount)
                         ?.let { ManagerControlDatabase.PreOpenGateResult(ControlActionResult.SUCCESS, it) }
                         ?: ManagerControlDatabase.PreOpenGateResult(ControlActionResult.EXPIRED)
@@ -2214,13 +2248,23 @@ class RuleProvider : ContentProvider() {
             when (method) {
             RuleContract.METHOD_CLAIM_PRE_OPEN_GATE -> db.claimPreOpenGate(token, callerUid, manager,
                 requested, resultAuthority.identity, transactionNow, resultAuthority.boot)
-            RuleContract.METHOD_SUBMIT_PRE_OPEN_GATE -> db.submitPreOpenGate(token, callerUid, manager,
+            RuleContract.METHOD_SUBMIT_PRE_OPEN_GATE -> {
+                val action = extras?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).orEmpty()
+                if (currentRecord.completedAction == null && action != "CANCEL" && record.extensionRound.isNotEmpty() &&
+                    !gateExtensionRoundCurrent(repository, record.identity, record.extensionRound, resultAuthority.boot))
+                    return@transaction ManagerControlDatabase.PreOpenGateResult(ControlActionResult.STATE_CHANGED)
+                db.submitPreOpenGate(token, callerUid, manager,
                 requested, resultAuthority.identity, extras?.getLong(RuleContract.KEY_GATE_OWNER_GENERATION, -1L) ?: -1L,
                 extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty(),
                 extras?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).orEmpty(),
                 extras?.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, 0L) ?: 0L,
                 resultAuthority.maxPlanMillis, resultAuthority.failure, transactionNow, resultAuthority.boot,
-                groupUsagePending = resultAuthority.groupUsagePending)
+                groupUsagePending = resultAuthority.groupUsagePending,
+                extensionChoice = extras?.takeIf { it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE) }
+                    ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE),
+                extensionEnabled = resultAuthority.extensionEnabled && !db.roundExtensionDenied(record.packageName,
+                    record.groupId, record.extensionRound, record.bootCount, record.protectionModeGeneration))
+            }
             RuleContract.METHOD_QUERY_PRE_OPEN_GATE_RESULT -> db.queryPreOpenGateResult(token, callerUid, manager,
                 requested, resultAuthority.identity, extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty(), transactionNow, resultAuthority.boot)
             RuleContract.METHOD_CONSUME_PRE_OPEN_GATE -> {
@@ -2235,6 +2279,16 @@ class RuleProvider : ContentProvider() {
             putString(RuleContract.KEY_GATE_REQUEST_ID, extras?.getString(RuleContract.KEY_GATE_REQUEST_ID).orEmpty())
             putBoolean(RuleContract.KEY_GROUP_USAGE_PENDING, resultAuthority.groupUsagePending)
         }
+    }
+
+    private fun gateExtensionRoundCurrent(repository: RuleRepository, identity: GatePolicy.Identity,
+        round: String, boot: Int): Boolean {
+        if (identity.groupId.isEmpty()) return identity.protectionMode == ProtectionMode.XPOSED.name ||
+            round == identity.sessionId
+        val group = repository.groupForPackage(identity.packageName) ?: return false
+        return group.id == identity.groupId && if (group.perLaunchEnabled) {
+            repository.groupExtensionSessionMatches(group, round, boot)
+        } else round == identity.sessionId
     }
 
     private fun gateIdentityIsCurrent(repository: RuleRepository, identity: GatePolicy.Identity): Boolean {
@@ -2266,6 +2320,13 @@ class RuleProvider : ContentProvider() {
         putBoolean(RuleContract.KEY_PRE_OPEN_GATE_PLANNING_ENABLED, record.planningEnabled)
         putBoolean(RuleContract.KEY_PRE_OPEN_GATE_ALLOW_SKIP, record.allowSkip)
         putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, GatePolicy.effectiveCap(authority.maxPlanMillis, record.maxPlanMillis))
+        if (record.protocolVersion >= 2 && record.extensionRound.isNotEmpty()) {
+            putBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED, authority.extensionEnabled &&
+                !db.roundExtensionDenied(record.packageName, record.groupId, record.extensionRound,
+                    record.bootCount, record.protectionModeGeneration))
+            putString(RuleContract.KEY_PRE_OPEN_EXTENSION_ROUND, record.extensionRound)
+            record.extensionChoice?.let { putBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE, it) }
+        }
         putString(RuleContract.KEY_PRE_OPEN_GATE_ACTION, record.completedAction)
         putLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, record.planMillis)
         putString(RuleContract.KEY_GATE_APP_LABEL, authority.appLabel)
@@ -2503,6 +2564,7 @@ class RuleProvider : ContentProvider() {
         }
         val boot = Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, -1)
         fun findReceipt() = runCatching { repository.opportunityReceipt(pkg, session, day, request, boot) }.getOrNull()
+        if (repository.preOpenExtensionDenied(pkg, session)) return denied("extension_opportunity_unavailable")
         findReceipt()?.let { return receiptBundle(it) }
         if (day != LocalDate.now().toString()) return denied("invalid_day_token")
         if (!isVisibleSession()) return denied("stale_session")
@@ -2659,7 +2721,9 @@ class RuleProvider : ContentProvider() {
             val cap = caps.minOrNull()
             if (cap != null && cap <= 0L && failure == null) failure = ControlActionResult.QUOTA_EXHAUSTED
             return GateAuthority(identity, config, rule.dailyLaunchLimit.takeIf { personal && rule.dailyLaunchLimitEnabled },
-                cap, used, launches, app?.loadLabel(ctx.packageManager)?.toString() ?: pkg, group?.name, app?.uid ?: -1, boot, failure, groupUsagePending, groupRemaining)
+                cap, used, launches, app?.loadLabel(ctx.packageManager)?.toString() ?: pkg, group?.name, app?.uid ?: -1, boot, failure, groupUsagePending, groupRemaining,
+                extensionEnabled = settings.extensionEnabled &&
+                    (group?.perLaunchEnabled == true || personal && rule.allowOrdinaryExtension))
         } finally { Binder.restoreCallingIdentity(cleared) }
     }
 

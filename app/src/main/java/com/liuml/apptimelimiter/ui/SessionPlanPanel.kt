@@ -13,6 +13,8 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.Toast
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
@@ -59,6 +61,7 @@ class SessionPlanPanel(
     limitSliderToAllowance: Boolean = false,
     private val groupUsagePending: Boolean = false,
     private val onRetryGroupUsage: (() -> Unit)? = null,
+    extensionChoiceEnabled: Boolean? = null,
 ) : ControlPanelView(context, colors, english, fullPage) {
     private val waitHandler = Handler(Looper.getMainLooper())
     private val createdAtElapsed = SystemClock.elapsedRealtime()
@@ -75,6 +78,8 @@ class SessionPlanPanel(
     private var pendingDraft: Long? = null
     private var busy = false
     private var renderedWaitReady = false
+    private val canChooseExtension = extensionChoiceEnabled?.takeIf { fullPage && planningEnabled }
+    private var extensionCheck: CheckBox? = null
     private var waitLabel: TextView? = null
     private var waitProgress: ProgressBar? = null
     private var customValue: TextView? = null
@@ -132,6 +137,7 @@ class SessionPlanPanel(
             ui.text("等待结束后点击“继续打开”", "Tap Continue after the wait ends"),
             ControlPanelStyle.TextRole.HELPER,
         ), ui.matchWrap(bottomMargin = 8))
+        canChooseExtension?.let(::buildExtensionChoice)
         if (groupUsagePending && onRetryGroupUsage != null) {
             startButton = addAction(ui.text("重试核对用量", "Retry checking usage"), primary = true) {
                 requestAction(onRetryGroupUsage)
@@ -172,6 +178,41 @@ class SessionPlanPanel(
     }
 
     /** Returns true when Back was consumed; this View never dismisses its container. */
+    fun extensionChoiceDraft(): Boolean? = canChooseExtension?.let { it && extensionCheck?.isChecked == true }
+
+    fun restoreExtensionChoice(choice: Boolean?) {
+        if (canChooseExtension == true && choice != null) extensionCheck?.isChecked = choice
+    }
+
+    private fun buildExtensionChoice(enabled: Boolean) {
+        val label = ui.text("允许本次延时", "Allow extension for this session")
+        val hint = ui.text("未开启延时功能", "Extensions are disabled")
+        val check = CheckBox(context).apply {
+            text = label
+            setTextColor(colors.textPrimary)
+            buttonTintList = ColorStateList.valueOf(if (enabled) colors.primary else colors.outline)
+            isChecked = enabled
+            minHeight = ui.dp(48)
+        }
+        extensionCheck = check
+        if (enabled) {
+            body.addView(check, ui.matchWrap(bottomMargin = 8))
+        } else {
+            check.isEnabled = false
+            check.isClickable = false
+            check.isFocusable = false
+            check.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            check.alpha = 0.55f
+            val row = LinearLayout(context).apply {
+                isFocusable = true
+                contentDescription = "$label, " + ui.text("未选中", "Unchecked") + ", $hint"
+                addView(check, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                setOnClickListener { Toast.makeText(context, hint, Toast.LENGTH_SHORT).show() }
+            }
+            body.addView(row, ui.matchWrap(bottomMargin = 8))
+        }
+    }
+
     fun handleBack(): Boolean {
         skipWhenReady()
         return true
@@ -317,6 +358,7 @@ class SessionPlanPanel(
             ui.setActionEnabled(button, ready && SessionPlanDurationPolicy.durationAllowed(duration, maxAllowedMillis))
         }
         slider?.isEnabled = !busy
+        if (canChooseExtension == true) extensionCheck?.isEnabled = !busy
         val allowed = SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis)
         val durationLabel = if (selectedMillis % 60_000L == 0L) {
             ui.text("${selectedMillis / 60_000L} 分钟", "${selectedMillis / 60_000L} min")

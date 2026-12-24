@@ -258,13 +258,15 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         val expiresElapsed: Long = createdElapsed + GatePolicy.TICKET_TTL_MILLIS,
         val resultConsumed: Boolean = false,
         val requests: List<PreOpenGateReceipt> = emptyList(),
+        val extensionRound: String = "",
+        val extensionChoice: Boolean? = null,
     ) {
         val identity get() = GatePolicy.Identity(packageName, sessionId, ruleVersion, groupId,
             groupVersion, protectionModeGeneration, protectionMode)
     }
 
     data class PreOpenGateReceipt(val requestId: String, val ownerGeneration: Long, val action: String,
-        val durationMillis: Long, val code: ControlActionResult)
+        val durationMillis: Long, val code: ControlActionResult, val extensionChoice: Boolean? = null)
     data class PreOpenGateResult(val code: ControlActionResult, val record: PreOpenGateRecord? = null)
 
     fun dailyGateCount(packageName: String, day: LocalDate = LocalDate.now()): Long = transaction {
@@ -378,7 +380,8 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         requestedIdentity: GatePolicy.Identity, currentIdentity: GatePolicy.Identity,
         ownerGeneration: Long, requestId: String, action: String, durationMillis: Long,
         authoritativeMaxPlanMillis: Long?, authorityFailure: ControlActionResult?, now: Long, boot: Int,
-        day: LocalDate = LocalDate.now(), groupUsagePending: Boolean = false): PreOpenGateResult = transaction {
+        day: LocalDate = LocalDate.now(), groupUsagePending: Boolean = false,
+        extensionChoice: Boolean? = null, extensionEnabled: Boolean = true): PreOpenGateResult = transaction {
         val record = preOpenGateRecord(token) ?: return@transaction PreOpenGateResult(ControlActionResult.EXPIRED)
         gateAccess(record, callerUid, manager, requestedIdentity, currentIdentity, now, boot)?.let {
             return@transaction PreOpenGateResult(it)
@@ -388,8 +391,10 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
             return@transaction PreOpenGateResult(ControlActionResult.UNAVAILABLE)
         if (ownerGeneration <= 0L || ownerGeneration != record.ownerGeneration)
             return@transaction PreOpenGateResult(ControlActionResult.STATE_CHANGED, record)
+        val submittedChoice = extensionChoice.takeUnless { action == "CANCEL" || record.extensionRound.isBlank() }
         record.requests.firstOrNull { it.requestId == requestId }?.let {
-            val matches = it.ownerGeneration == ownerGeneration && it.action == action && it.durationMillis == durationMillis
+            val matches = it.ownerGeneration == ownerGeneration && it.action == action && it.durationMillis == durationMillis &&
+                it.extensionChoice == submittedChoice
             return@transaction PreOpenGateResult(if (matches) it.code else ControlActionResult.STATE_CHANGED, record)
         }
         if (record.completedAction != null) return@transaction PreOpenGateResult(ControlActionResult.STATE_CHANGED, record)
@@ -406,8 +411,8 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         val completed = if (validation == ControlActionResult.SUCCESS) finishPreOpenGate(record,
             if (action == "USE_REMAINDER") "CONFIRM" else action,
             if (action == "USE_REMAINDER") GatePolicy.effectiveCap(authoritativeMaxPlanMillis, record.maxPlanMillis) else durationMillis,
-            now, day) else PreOpenGateResult(validation, record)
-        val receipt = PreOpenGateReceipt(requestId, ownerGeneration, action, durationMillis, completed.code)
+            now, day, submittedChoice?.let { it && extensionEnabled }) else PreOpenGateResult(validation, record)
+        val receipt = PreOpenGateReceipt(requestId, ownerGeneration, action, durationMillis, completed.code, submittedChoice)
         val saved = (completed.record ?: record).copy(requests = record.requests + receipt)
         savePreOpenGate(saved)
         PreOpenGateResult(completed.code, saved)
@@ -452,7 +457,7 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
     }
 
     private fun finishPreOpenGate(record: PreOpenGateRecord, action: String, duration: Long,
-        now: Long, day: LocalDate): PreOpenGateResult {
+        now: Long, day: LocalDate, extensionChoice: Boolean? = null): PreOpenGateResult {
         if (action == "CANCEL") {
             releaseGateLaunch(record, now, day)
         } else {
@@ -478,9 +483,37 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
             val count = DailyGateCountPolicy.completed(readDailyGateCount(record.packageName), day.toString())
             writeDailyGateCount(preferences(DAILY_GATE_COUNT_NAMESPACE), record.packageName, count)
         }
-        val completed = record.copy(completedAction = action, planMillis = if (action == "CONFIRM") duration else 0L)
+        if (action != "CANCEL" && extensionChoice == false) {
+            saveRoundExtensionDenial(record.packageName, record.groupId, record.extensionRound,
+                record.bootCount, record.protectionModeGeneration)
+        }
+        val completed = record.copy(completedAction = action, planMillis = if (action == "CONFIRM") duration else 0L,
+            extensionChoice = extensionChoice)
         savePreOpenGate(completed)
         return PreOpenGateResult(ControlActionResult.SUCCESS, completed)
+    }
+
+    private fun extensionDenialKey(pkg: String, group: String) =
+        if (group.isBlank()) "app:$pkg" else "group:$group"
+
+    @Synchronized
+    fun roundExtensionDenied(pkg: String, group: String, round: String, boot: Int, mode: Long): Boolean {
+        if (round.isBlank() || boot < 0) return false
+        return db.rawQuery("SELECT value FROM state WHERE namespace=? AND key=?",
+            arrayOf(PRE_OPEN_EXTENSION_NAMESPACE, extensionDenialKey(pkg, group))).use {
+            if (!it.moveToFirst()) false else (PreOpenGateStorageCodec.decode(it.getString(0)).value as? Set<*>)
+                ?.contains("$boot|$mode|$round") == true
+        }
+    }
+
+    internal fun saveRoundExtensionDenial(pkg: String, group: String, round: String, boot: Int, mode: Long) = transaction {
+        require(boot >= 0 && round.isNotBlank() && round.length <= 160)
+        val prefs = preferences(PRE_OPEN_EXTENSION_NAMESPACE)
+        val key = extensionDenialKey(pkg, group)
+        val entry = "$boot|$mode|$round"
+        val recent = prefs.getStringSet(key, emptySet()).orEmpty()
+        if (entry !in recent) check(prefs.edit().putStringSet(key, (recent
+            .filter { it.startsWith("$boot|$mode|") }.takeLast(15) + entry).toMutableSet()).commit())
     }
 
     /** V1 keeps its one-shot consume contract; V2 is queried without consuming its receipt. */
@@ -532,9 +565,12 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
                 ownerGeneration = json.optLong("owner", 0L),
                 expiresElapsed = json.optLong("expires", json.getLong("createdElapsed") + GatePolicy.TICKET_TTL_MILLIS),
                 resultConsumed = json.optBoolean("consumed", false),
+                extensionRound = json.optString("extensionRound"),
+                extensionChoice = json.takeIf { it.has("extensionChoice") }?.getBoolean("extensionChoice"),
                 requests = (0 until requests.length()).map { index -> requests.getJSONObject(index).let {
                     PreOpenGateReceipt(it.getString("id"), it.getLong("owner"), it.getString("action"),
-                        it.getLong("duration"), ControlActionResult.valueOf(it.getString("code")))
+                        it.getLong("duration"), ControlActionResult.valueOf(it.getString("code")),
+                        it.takeIf { row -> row.has("extensionChoice") }?.getBoolean("extensionChoice"))
                 } })
         }
     }.getOrNull()
@@ -549,9 +585,11 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
         .put("action", record.completedAction ?: "").put("planMillis", record.planMillis)
         .put("protocol", record.protocolVersion).put("targetUid", record.targetUid).put("boot", record.bootCount)
         .put("mode", record.protectionMode).put("owner", record.ownerGeneration).put("expires", record.expiresElapsed)
-        .put("consumed", record.resultConsumed).put("requests", JSONArray(record.requests.map {
+        .put("consumed", record.resultConsumed)
+        .put("extensionRound", record.extensionRound)
+        .put("extensionChoice", record.extensionChoice).put("requests", JSONArray(record.requests.map {
             JSONObject().put("id", it.requestId).put("owner", it.ownerGeneration).put("action", it.action)
-                .put("duration", it.durationMillis).put("code", it.code.name)
+                .put("duration", it.durationMillis).put("code", it.code.name).put("extensionChoice", it.extensionChoice)
         })).toString()
 
     fun releaseDailyLaunch(packageName: String, day: LocalDate, nowElapsed: Long, requestId: String): Boolean = transaction {
@@ -665,6 +703,7 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
 
     companion object {
         private const val DAILY_LAUNCH_NAMESPACE = "daily_launch_quota_v1"
+        private const val PRE_OPEN_EXTENSION_NAMESPACE = "pre_open_extension_v1"
         private const val PRE_OPEN_GATE_NAMESPACE = "pre_open_gate_v1"
         private const val DAILY_GATE_COUNT_NAMESPACE = "daily_gate_count_v1"
         @Volatile private var instance: ManagerControlDatabase? = null

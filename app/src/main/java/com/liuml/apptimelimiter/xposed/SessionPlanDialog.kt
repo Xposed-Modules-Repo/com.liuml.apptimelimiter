@@ -29,7 +29,7 @@ internal class SessionPlanDialog private constructor(
     private val valid: () -> Boolean,
     private val trace: (String) -> Unit, private val onVisibility: (Boolean) -> Unit,
     private val onPresentationClosed: () -> Unit,
-    private val onStart: (Long) -> Unit, private val onWithoutPlan: () -> Unit,
+    private val onStart: (Long, Boolean?) -> Unit, private val onWithoutPlan: (Boolean?) -> Unit,
     private val onExit: () -> Unit,
     private val diagnosticCycle: Long?,
 ) {
@@ -56,7 +56,7 @@ internal class SessionPlanDialog private constructor(
             main.postDelayed(this, 2_000L)
         }
     }
-    private var pending: Pair<String, Long>? = null
+    private var pending: Triple<String, Long, Boolean?>? = null
     private var draft: Long? = snapshot.getLong("draftMillis", -1L).takeIf { it > 0L }
     private val sessionId = snapshot.getString("sessionId").orEmpty()
     private val session = LocalPlanBridge.Session(
@@ -64,7 +64,7 @@ internal class SessionPlanDialog private constructor(
         // never abort the in-process local dialog: -1 makes the binder path reject every caller.
         managerUid,
         snapshot, { !closed && valid() },
-        { action, millis -> pending = action to millis; if (foreground) deliver() },
+        { action, millis, extensionChoice -> pending = Triple(action, millis, extensionChoice); if (foreground) deliver() },
         { closeFromPresentation() },
         canChoose = { !initial || hostPaused },
     )
@@ -150,8 +150,8 @@ internal class SessionPlanDialog private constructor(
         pending = null
         dismiss()
         when (decision.first) {
-            "CONFIRM" -> onStart(decision.second)
-            "SKIP" -> onWithoutPlan()
+            "CONFIRM" -> onStart(decision.second, decision.third)
+            "SKIP" -> onWithoutPlan(decision.third)
             else -> onExit()
         }
     }
@@ -231,7 +231,9 @@ internal class SessionPlanDialog private constructor(
             trace: (String) -> Unit = {}, isCurrent: () -> Boolean = { true },
             onPresentationClosed: () -> Unit = {},
             diagnosticCycle: Long? = null,
-            onStart: (Long) -> Unit, onWithoutPlan: () -> Unit, onExit: () -> Unit,
+            onStart: (Long, Boolean?) -> Unit, onWithoutPlan: (Boolean?) -> Unit, onExit: () -> Unit,
+            extensionEnabled: Boolean? = null,
+            extensionDraft: Boolean? = null,
         ): SessionPlanDialog? {
             // Degraded (INITIAL) and REPLAN prompts are both legitimate hosts of this dialog.
             // Only the activity lifecycle may block it; see SessionPlanDialogGatePolicy.
@@ -247,6 +249,10 @@ internal class SessionPlanDialog private constructor(
                     putStringArrayList("usageLines", ArrayList(usageLines))
                     putLong("maxPlanMillis", maxAllowedMillis ?: -1L)
                     putLong("draftMillis", draftMillis ?: -1L)
+                    if (mode == SessionPlanDialogMode.INITIAL) extensionEnabled?.let {
+                        putBoolean(com.liuml.apptimelimiter.ipc.RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED, it)
+                        extensionDraft?.let { draft -> putBoolean(LocalPlanBridge.KEY_DRAFT_EXTENSION, draft) }
+                    }
                     putString("feedback", feedback)
                     putBoolean("replan", mode == SessionPlanDialogMode.REPLAN)
                     putBoolean("allowSkip", allowSkip)

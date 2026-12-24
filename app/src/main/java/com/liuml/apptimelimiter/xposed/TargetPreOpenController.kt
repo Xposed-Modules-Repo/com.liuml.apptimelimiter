@@ -33,6 +33,7 @@ internal class TargetPreOpenController(
     private val recoverInBackground: (Activity, (Boolean) -> Unit) -> Unit,
     private val trace: (String) -> Unit,
     private val diagnosticCycle: Long?,
+    private val extensionRound: String? = null,
 ) {
     var active = true
         private set
@@ -179,7 +180,7 @@ internal class TargetPreOpenController(
             var legacyReply = useLegacy
             var state = if (useLegacy) client.read(token)?.takeIf { it.getBoolean(RuleContract.KEY_OK) }
                 ?: client.createLegacy(token, identity.sessionId, maxPlanMillis, legacyWaitSeconds)
-                else client.create(token, identity.sessionId, maxPlanMillis)
+                else client.create(token, identity.sessionId, maxPlanMillis, extensionRound = extensionRound)
             if (!BuildConfig.MODERN_XPOSED_ENABLED && !useLegacy && state == null) {
                 val capabilities = client.capabilities()
                 if (capabilities?.getBoolean(RuleContract.KEY_OK) == true &&

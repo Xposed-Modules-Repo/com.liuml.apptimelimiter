@@ -62,6 +62,8 @@ open class LocalPlanActivity : Activity() {
     private var english = false
     private var panel: SessionPlanPanel? = null
     private var draft: Long? = null
+    private var draftExtension: Boolean? = null
+    private var requestedExtension: Boolean? = null
     private var requestId = ""
     private var requestedAction = ""
     private var requestedMillis = 0L
@@ -95,6 +97,8 @@ open class LocalPlanActivity : Activity() {
         bridge = runCatching { intent.getBundleExtra(EXTRA_BRIDGE)?.getBinder(EXTRA_BRIDGE) }.getOrNull()
         sessionId = runCatching { intent.getStringExtra(EXTRA_SESSION_ID).orEmpty() }.getOrDefault("")
         if (saved?.getString(EXTRA_SESSION_ID) == sessionId) {
+            draftExtension = saved.takeIf { it.containsKey("savedDraftExtension") }?.getBoolean("savedDraftExtension")
+            requestedExtension = saved.takeIf { it.containsKey("savedRequestExtension") }?.getBoolean("savedRequestExtension")
             draft = saved.getLong("savedDraft", -1L).takeIf { it > 0L }
             requestId = saved.getString("savedRequest").orEmpty()
             requestedAction = saved.getString("savedAction").orEmpty()
@@ -206,6 +210,7 @@ open class LocalPlanActivity : Activity() {
         runCatching {
             val view = LocalPlanPanelFactory.create(this, snapshot, sameTask, ::requestClose, ::submit)
             draft?.let(view::restoreDraft)
+            view.restoreExtensionChoice(draftExtension)
             panel = view
             draft = view.draftMillis()
             setContentView(view)
@@ -231,8 +236,10 @@ open class LocalPlanActivity : Activity() {
     private fun submit(action: String, millis: Long) {
         if (!resumed || busy || failed || owner <= 0L || (sameTask && (!hasWindowFocus() || !verifyTask()))) return
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         requestId = UUID.randomUUID().toString()
         requestedAction = action
+        requestedExtension = draftExtension.takeUnless { action == "EXIT" }
         requestedMillis = millis
         requestedOwner = owner
         busy = true
@@ -249,6 +256,7 @@ open class LocalPlanActivity : Activity() {
             putString(LocalPlanBridge.KEY_REQUEST_ID, requestId)
             putString(LocalPlanBridge.KEY_ACTION, requestedAction)
             putLong(LocalPlanBridge.KEY_MILLIS, requestedMillis)
+            requestedExtension?.let { putBoolean(com.liuml.apptimelimiter.ipc.RuleContract.KEY_PRE_OPEN_EXTENSION_CHOICE, it) }
         }
         request(LocalPlanBridge.SUBMIT, extras) { result ->
             submitInFlight = false
@@ -299,12 +307,14 @@ open class LocalPlanActivity : Activity() {
 
     private fun saveDraftToSession() {
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         val binder = bridge ?: return
         if (owner <= 0L || requestedAction.isNotEmpty() || failed) return
         val extras = Bundle().apply {
             putString(LocalPlanBridge.KEY_SESSION_ID, sessionId)
             putLong(LocalPlanBridge.KEY_OWNER, owner)
             draft?.let { putLong(LocalPlanBridge.KEY_DRAFT_MILLIS, it) }
+            draftExtension?.let { putBoolean(LocalPlanBridge.KEY_DRAFT_EXTENSION, it) }
         }
         LocalPlanBridge.request(binder, LocalPlanBridge.DRAFT, extras, main) { /* no UI ownership after Pause */ }
     }
@@ -321,8 +331,11 @@ open class LocalPlanActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         outState.putString(EXTRA_SESSION_ID, sessionId)
         draft?.let { outState.putLong("savedDraft", it) }
+        draftExtension?.let { outState.putBoolean("savedDraftExtension", it) }
+        requestedExtension?.let { outState.putBoolean("savedRequestExtension", it) }
         outState.putString("savedRequest", requestId)
         outState.putString("savedAction", requestedAction)
         outState.putLong("savedMillis", requestedMillis)
@@ -353,6 +366,8 @@ open class LocalPlanActivity : Activity() {
         closeAfterSubmit = false
         panel = null
         draft = null
+        draftExtension = null
+        requestedExtension = null
         requestId = ""
         requestedAction = ""
         requestedMillis = 0L
@@ -422,6 +437,7 @@ open class LocalPlanActivity : Activity() {
         failed = true
         main.removeCallbacks(refresh)
         draft = panel?.draftMillis() ?: draft
+        draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         panel = null
         val message = when (reason) {
             "exit_failed" -> text("未能退出目标应用，请重试或手动关闭。", "Could not exit the target app. Retry or close it manually.")
