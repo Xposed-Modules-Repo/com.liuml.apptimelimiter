@@ -52,6 +52,8 @@ internal class TargetPreOpenController(
     private var failure: String? = null
     private var busy = false
     private var receipt: Bundle? = null
+    private var receiptRead: Runnable? = null
+    private var receiptReadHost = WeakReference<Activity>(null)
     private var deadline = 0L
     private var retryCount = 0
     private var bridgeRequested = false
@@ -89,6 +91,7 @@ internal class TargetPreOpenController(
     }
 
     fun pause(current: Activity) {
+        if (receiptReadHost.get() === current) stopReceiptRead()
         if (!active || activity.get() !== current) return
         paused = true
         trace("target_paused;task=$taskId")
@@ -100,17 +103,62 @@ internal class TargetPreOpenController(
     fun resume(current: Activity) {
         if (!active) return
         if (current.taskId == taskId && activity.get() === current && !paused) return
-        val result = receipt?.takeIf { current.taskId == taskId && paused && openingDay == LocalDate.now() }
-        if (result == null) {
-            cancel()
-            onExit(current)
-            return
+        val openingMatches = current.taskId == taskId && paused && openingDay == LocalDate.now()
+        val bridged = receipt
+        when (ControlGateResultPolicy.resumeSource(openingMatches, bridged != null, issued && !legacy)) {
+            ControlGateResultPolicy.ResumeSource.BRIDGED -> completeResume(current, checkNotNull(bridged), "bridge")
+            ControlGateResultPolicy.ResumeSource.PROVIDER -> readReceiptOnResume(current)
+            ControlGateResultPolicy.ResumeSource.REJECT ->
+                rejectResume(current, if (openingMatches) "receipt_missing" else "opening_changed")
         }
+    }
+
+    private fun readReceiptOnResume(current: Activity) {
+        if (receiptReadHost.get() === current && receiptRead != null) return
+        stopReceiptRead()
+        val host = WeakReference(current)
+        val timeout = Runnable {
+            val resumed = host.get()
+            if (resumed == null) cancel() else rejectResume(resumed, "timeout")
+        }
+        receiptRead = timeout
+        receiptReadHost = host
+        main.postDelayed(timeout, LocalPlanBridge.REQUEST_TIMEOUT_MILLIS)
+        io.execute {
+            val result = client.read(token)
+            main.post {
+                if (!active || receiptRead !== timeout) return@post
+                stopReceiptRead()
+                val resumed = host.get()
+                when {
+                    resumed == null || resumed.isFinishing || resumed.isDestroyed -> cancel()
+                    openingDay != LocalDate.now() -> rejectResume(resumed, "opening_changed")
+                    result != null && accepts(result) -> completeResume(resumed, result, "provider")
+                    else -> rejectResume(resumed, "receipt_unverified")
+                }
+            }
+        }
+    }
+
+    private fun stopReceiptRead() {
+        receiptRead?.let(main::removeCallbacks)
+        receiptRead = null
+        receiptReadHost = WeakReference(null)
+    }
+
+    private fun rejectResume(current: Activity, reason: String) {
+        trace("decision_resume_rejected;reason=$reason")
+        cancel()
+        onExit(current)
+    }
+
+    private fun completeResume(current: Activity, result: Bundle, source: String) {
         active = false
+        stopReceiptRead()
         stopRetries()
         io.shutdown()
         activity.clear()
-        trace("decision_complete;action=${result.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION)}")
+        trace("decision_complete;source=$source;action=${result.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION)}")
         onComplete(current, result)
     }
 
@@ -127,6 +175,7 @@ internal class TargetPreOpenController(
         }
         return Bundle().apply {
             putBoolean(LocalPlanBridge.KEY_OK, true)
+            putBoolean(PreOpenGateClient.KEY_READ_RECEIPT_ON_RESUME, issued && !legacy)
             putString("state", when {
                 issued -> "READY"
                 failure != null -> failure
@@ -141,10 +190,9 @@ internal class TargetPreOpenController(
         if (!result.getBoolean(RuleContract.KEY_OK) || result.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN) != token)
             return false
         val actual = identityOf(result)
-        return ControlGateResultPolicy.accepts(identity, actual,
+        return actual == identity && ControlGateResultPolicy.isAdmission(
             result.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION),
-            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, -1L)) &&
-            result.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION) in setOf("CONFIRM", "SKIP")
+            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, -1L))
     }
 
     private fun identityOf(result: Bundle) = ControlSessionIdentity(result.getString("package").orEmpty(),
@@ -242,6 +290,7 @@ internal class TargetPreOpenController(
     fun cancel() {
         if (!active) return
         active = false
+        stopReceiptRead()
         stopRetries()
         if (attempted) io.execute {
             // The page may have claimed the lease. The target must never revoke that owner.

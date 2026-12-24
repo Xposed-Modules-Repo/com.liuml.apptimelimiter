@@ -18,6 +18,7 @@ Time Stop lets you control how long and how often you use Android apps. Set a da
 ## Planning, budgets, and focus
 
 - In the development candidate, clear **Allow extension for this session** on the full-screen plan page to disable ordinary extensions for the current round.
+- A development patch addresses an LSPosed issue where the same-task plan page stayed open after the decision was saved. Device verification is pending.
 - Set a session length before opening an app. Optional replanning lets you change it mid-session without spending an extension.
 - Cap daily launches or gradually reduce the daily time budget. The last allowed launch follows the usual timing and extension rules.
 - Set custom focus and break lengths in the Pomodoro timer, with an app exclusion list for focus periods.

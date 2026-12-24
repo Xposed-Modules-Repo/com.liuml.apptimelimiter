@@ -103,6 +103,11 @@ class PreOpenGateClient(
         call(RuleContract.METHOD_QUERY_PRE_OPEN_GATE_RESULT, it)
     }
 
+    companion object {
+        // Target-controller capability in the same-task bridge READY reply. Old targets omit it.
+        const val KEY_READ_RECEIPT_ON_RESUME = "read_receipt_on_resume"
+    }
+
     private fun request(token: String) = Bundle().apply {
         putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
         putInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 2)

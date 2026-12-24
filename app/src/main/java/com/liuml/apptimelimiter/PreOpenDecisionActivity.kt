@@ -7,6 +7,7 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import com.liuml.apptimelimiter.core.ControlGateResultPolicy
 import com.liuml.apptimelimiter.data.RuleRepository
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
@@ -29,6 +30,8 @@ open class PreOpenDecisionActivity : Activity() {
     private val sameTask get() = this is TaskPreOpenDecisionActivity
     private var taskGate: android.os.IBinder? = null
     private var taskGateReady = false
+    private var taskReadsReceiptOnResume = false
+    private var reloadReadyTask = false
     private var loadingGate = false
     private val poll = Runnable { pollTaskGate("READ") }
     private val verifyWindow = Runnable { verifyTask() }
@@ -88,6 +91,9 @@ open class PreOpenDecisionActivity : Activity() {
         }
         val saved = savedInstanceState?.takeIf { it.getString("state_token") == token }
         ticketCancelled = saved?.getBoolean("ticket_cancelled") == true
+        taskReadsReceiptOnResume = sameTask && saved?.getBoolean(PreOpenGateClient.KEY_READ_RECEIPT_ON_RESUME) == true
+        taskGateReady = taskReadsReceiptOnResume
+        reloadReadyTask = taskGateReady
         draftExtension = saved?.takeIf { it.containsKey("draft_extension") }?.getBoolean("draft_extension")
         requestedExtension = saved?.takeIf { it.containsKey("requested_extension") }?.getBoolean("requested_extension")
         draft = (saved?.getLong("draft", -1) ?: intent.getLongExtra("pre_open_plan_draft", -1)).takeIf { it > 0 }
@@ -136,7 +142,11 @@ open class PreOpenDecisionActivity : Activity() {
             val code = result.getString("state")
             when (code) {
                 "WAIT" -> main.postDelayed(poll, 250L)
-                "READY" -> { taskGateReady = true; loadTicket() }
+                "READY" -> {
+                    taskGateReady = true
+                    taskReadsReceiptOnResume = result.getBoolean(PreOpenGateClient.KEY_READ_RECEIPT_ON_RESUME)
+                    loadTicket()
+                }
                 else -> showFailure(PreOpenPanelFactory.exitOnlyFeedback(code, english),
                     retry = code == null || code == "UNAVAILABLE")
             }
@@ -145,6 +155,17 @@ open class PreOpenDecisionActivity : Activity() {
 
     private fun finishWithReceipt(receipt: Bundle) {
         if (!sameTask) {
+            finishedAction = true
+            finish()
+            return
+        }
+        // The target may be frozen under this Activity. It can read the committed ticket after Android resumes it.
+        if (taskReadsReceiptOnResume && receipt.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION) >= 2 &&
+            receipt.getBoolean(RuleContract.KEY_OK) && receipt.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN) == token &&
+            receipt.getString("package") == target && ControlGateResultPolicy.isAdmission(
+                receipt.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION),
+                receipt.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, -1L))) {
+            if (!verifyTask()) return
             finishedAction = true
             finish()
             return
@@ -382,7 +403,13 @@ open class PreOpenDecisionActivity : Activity() {
         if (isFinishing || !verifyTask()) return
         resumed = true
         if (exitAttempt != null) { busy = true; observeExit() }
-        else if (sameTask && !taskGateReady && !ticketCancelled) pollTaskGate("READ")
+        else if (sameTask && !ticketCancelled) {
+            if (!taskGateReady) pollTaskGate("READ")
+            else if (reloadReadyTask) {
+                reloadReadyTask = false
+                loadTicket()
+            }
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -479,6 +506,7 @@ open class PreOpenDecisionActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("state_token", token)
         outState.putBoolean("ticket_cancelled", ticketCancelled)
+        outState.putBoolean(PreOpenGateClient.KEY_READ_RECEIPT_ON_RESUME, taskReadsReceiptOnResume)
         outState.putLong("draft", panel?.draftMillis() ?: draft ?: -1L)
         (panel?.extensionChoiceDraft() ?: draftExtension)?.let { outState.putBoolean("draft_extension", it) }
         requestedExtension?.let { outState.putBoolean("requested_extension", it) }
