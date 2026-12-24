@@ -283,8 +283,6 @@ internal class RuntimeLimiter(
     }
     private var dailyLaunchAdmission: com.liuml.apptimelimiter.core.DailyLaunchQuotaPolicy.Admission? = null
     private var dailyLaunchAdmissionRequest: String? = null
-    private var activePreOpenGateToken: String? = null
-    private var preOpenGateHandoffActive = false
     private var lastHookHeartbeatAtElapsedMillis = Long.MIN_VALUE
     private var lastHookStatusReportAtElapsedMillis = Long.MIN_VALUE
     private var lastReportedModeGeneration = Long.MIN_VALUE
@@ -314,8 +312,6 @@ internal class RuntimeLimiter(
     private var sessionPlanWarningShown = false
     private var sessionPlanWarningVibrated = false
     private var sessionPlanDialog: SessionPlanDialog? = null
-    private var degradedSessionPlanDialog: android.app.Dialog? = null
-    private var degradedSessionPlanHost = WeakReference<Activity>(null)
     private var activeSessionPlanDialogMode: SessionPlanDialogMode? = null
     private var activeSessionPlanPromptId: String? = null
     private var sessionPlanPromptSequence = 0L
@@ -449,7 +445,22 @@ internal class RuntimeLimiter(
         if (taskControlOriginId == activity.taskId && taskControlVisible) {
             taskControlKey?.let(::clearTaskControl)
         }
-        if (!processWasForeground && !resumedDuringHandoff && sessionPlanDialog == null) {
+        // Exit removes the covered task. A subsequent task must receive its own opening.
+        unifiedGate?.takeUnless { it.ownsTask(activity) }?.let {
+            it.cancel()
+            unifiedGate = null
+            sessionPlanPromptHandled = false
+        }
+        sessionPlanDialog?.takeIf {
+            activeSessionPlanDialogMode == SessionPlanDialogMode.INITIAL && (!it.isShowing || !it.ownsTask(activity))
+        }?.let {
+            it.dismiss()
+            sessionPlanDialog = null
+            activeSessionPlanDialogMode = null
+            activeSessionPlanPromptId = null
+            sessionPlanPromptHandled = false
+        }
+        if (!processWasForeground && !resumedDuringHandoff && sessionPlanDialog == null && unifiedGate?.active != true) {
             foregroundAdmitted = false
             sessionPlanPromptHandled = false
             sessionPlanPromptAttempts = 0
@@ -611,47 +622,24 @@ internal class RuntimeLimiter(
                 replan.dismiss()
             }
         }
-        val departedDuringGate = processBackgroundedAtElapsedMillis != NOT_RUNNING
+        if (activeSessionPlanDialogMode == SessionPlanDialogMode.INITIAL) {
+            sessionPlanDialog?.let { plan ->
+                freezeForegroundForOverlay(activity, rule)
+                if (!plan.resume(activity)) failClosedSessionPlanPrompt(activity, rule)
+                return
+            }
+        }
         unifiedGate?.takeIf { it.active }?.let { gate ->
-            val cooldownMillis = rule.configuredCooldownMillis()
-            val withinOriginalRound = !departedDuringGate ||
-                com.liuml.apptimelimiter.core.PreOpenProviderWait.recoverSubmittedDecision(
-                    gate.hasSubmittedDecision(), processBackgroundedAtElapsedMillis, SystemClock.elapsedRealtime(),
-                    com.liuml.apptimelimiter.core.SessionRestPolicy.intervalMillis(cooldownMillis > 0L, cooldownMillis),
-                )
-            if (!rule.enabled || !withinOriginalRound ||
-                !gate.matches(rule.version, rule.groupId, rule.groupVersion, rule.protectionModeGeneration)
-            ) {
+            if (!rule.enabled || !gate.matches(rule.version, rule.groupId, rule.groupVersion, rule.protectionModeGeneration)) {
                 gate.cancel()
                 unifiedGate = null
                 sessionPlanPromptHandled = false
-                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "old_gate_invalidated;withinOriginalRound=$withinOriginalRound")
-            } else if (departedDuringGate && rule.groupPerLaunchEnabled) {
-                val priorRound = sharedGroupSessionId
-                openingGroupRoundConfirmed = syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.ENTER)
-                if (!openingGroupRoundConfirmed || priorRound.isBlank() || sharedGroupSessionId != priorRound) {
-                    gate.cancel()
-                    unifiedGate = null
-                    sessionPlanPromptHandled = false
-                }
+            } else {
+                freezeForegroundForOverlay(activity, rule)
+                gate.resume(activity)
+                return
             }
         }
-        if (unifiedGate?.active == true) {
-            freezeForegroundForOverlay(activity, rule)
-            if (departedDuringGate) {
-                processBackgroundedAtElapsedMillis = NOT_RUNNING
-                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "submitted_decision_lookup_after_background")
-            }
-            unifiedGate?.resume(activity, recoverSubmittedDecision = departedDuringGate)
-            return
-        }
-        degradedSessionPlanDialog?.let { dialog ->
-            if (degradedSessionPlanHost.get() === activity && dialog.isShowing &&
-                rule.preOpenGateEnabled && !foregroundAdmitted
-            ) return
-            cancelSessionPlan(dismissDialog = true, resetPrompt = true)
-        }
-
         val ruleSummary = "${rule.protectionMode}/${rule.protectionModeGeneration}/${rule.enabled}/${rule.sessionPlanningEnabled}/${rule.dailyEnabled}/${rule.dailyLimitMillis}/${rule.systemTodayUsedMillis}/${rule.systemUsageMeasuredAtElapsedMillis}/${rule.systemUsagePending}/${rule.perLaunchEnabled}/${rule.perLaunchLimitMillis}/${rule.groupEnabled}/${rule.groupId}/${rule.groupDailyEnabled}/${rule.groupDailyLimitMillis}/${rule.groupTodayUsedMillis}/${rule.groupPerLaunchEnabled}/${rule.groupPerLaunchLimitMillis}/${rule.groupScheduleEnabled}/${rule.groupScheduleMode}/${ScheduleCodec.encode(rule.groupScheduleWindows)}/${rule.groupCooldownEnabled}/${rule.groupCooldownMillis}/${rule.groupVersion}/${rule.scheduleEnabled}/${rule.scheduleMode}/${ScheduleCodec.encode(rule.scheduleWindows)}/${rule.cooldownEnabled}/${rule.cooldownMillis}/${rule.version}/${rule.exitWarningEnabled}/${rule.fullScreenExitWarningEnabled}/${rule.exitWarningVibrationEnabled}/${rule.languageMode}/${rule.themeMode}/${rule.themeColor}/${rule.timeQuotesEnabled}/${rule.builtInTimeQuotesEnabled}/${TimeQuotePolicy.encode(rule.customTimeQuotes)}/${rule.extensionMillis}/${rule.limitEnforcementMode}/${rule.diagnosticsEnabled}/${rule.source}"
         if (lastRuleSummary != ruleSummary) {
             lastRuleSummary = ruleSummary
@@ -676,24 +664,20 @@ internal class RuntimeLimiter(
         restorePersonalCycle(activity, rule)
         recoverPersonalExtensionReceipt(activity, rule)
         val restSettled = completeRestCycleIfNeeded(activity, rule, recoverFromStore = true)
-        val gateReturn = !restSettled && completePreOpenGateOnResume(activity, rule)
-        if (gateReturn && !foregroundAdmitted && rule.preOpenGateEnabled) return
-        if (!gateReturn) {
-            val wasBackgrounded = processBackgroundedAtElapsedMillis != NOT_RUNNING
-            if (restSettled) {
-                processBackgroundedAtElapsedMillis = NOT_RUNNING
-                recoveredPersonalRestGapMillis = 0L
-                extensionGrantedWhileBackgrounded = false
-            } else {
-                startNewPerLaunchCycleAfterRestIfNeeded(activity, rule)
-            }
-            if (wasBackgrounded) savePersonalCycle(activity, rule)
+        val wasBackgrounded = processBackgroundedAtElapsedMillis != NOT_RUNNING
+        if (restSettled) {
+            processBackgroundedAtElapsedMillis = NOT_RUNNING
+            recoveredPersonalRestGapMillis = 0L
+            extensionGrantedWhileBackgrounded = false
+        } else {
+            startNewPerLaunchCycleAfterRestIfNeeded(activity, rule)
         }
+        if (wasBackgrounded) savePersonalCycle(activity, rule)
         if (rule.groupPerLaunchEnabled &&
             (!processWasForeground || sharedGroupSessionId.isBlank() || !openingGroupRoundConfirmed)) {
             openingGroupRoundConfirmed = syncGroupPerLaunchSession(activity, rule, SharedGroupSessionAction.ENTER)
         }
-        if (!gateReturn) restoreOpeningAdmission(activity, rule, !rule.groupPerLaunchEnabled || openingGroupRoundConfirmed)
+        restoreOpeningAdmission(activity, rule, !rule.groupPerLaunchEnabled || openingGroupRoundConfirmed)
         if (!restoreRoundExtension(activity, rule) && extensionRound(rule).isBlank()) {
             syncFreePageExtension(activity)
         }
@@ -989,25 +973,14 @@ internal class RuntimeLimiter(
 
     private fun finalizeProcessBackground(activity: Activity) {
         if (!resumedActivities.isEmpty) return
+        if (unifiedGate?.active == true || sessionPlanDialog?.ownsTaskHandoff == true) return
         discardDailyLaunchCall()
-        unifiedGate?.takeIf { it.active }?.let {
-            if (it.hasSubmittedDecision()) {
-                diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "submitted_decision_retained_on_background")
-            } else {
-                it.cancel()
-                unifiedGate = null
-                sessionPlanPromptHandled = false
-            }
-        }
         if (sessionPlanDialog != null && activeSessionPlanDialogMode == SessionPlanDialogMode.REPLAN) {
             // Replanning owns the same frozen plan across Home, rotation and manager handoff.
-            // Do not treat time spent choosing as a new launch/rested usage cycle.
             sessionPlanDialog?.pause(activity)
             return
         }
-        if (sessionPlanDialog != null || degradedSessionPlanDialog != null) {
-            cancelSessionPlan(dismissDialog = true, resetPrompt = true)
-        }
+        if (sessionPlanDialog != null) cancelSessionPlan(dismissDialog = true, resetPrompt = true)
         if (parentAuthPending || parentOverrideAwaitingTargetResume) {
             diagnostic(
                 activity,
@@ -1307,7 +1280,7 @@ internal class RuntimeLimiter(
                 sessionPlanPromptAttempts = 0
                 diagnostic(activity, event = "PRE_OPEN_CONTROL", message = "presentation=local_plan")
                 if (!showLocalSessionPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, gateUsageLines,
-                        degradedReason = null)) failClosedSessionPlanPrompt(activity, rule)
+                        degradedReason = if (rule.source == "provider") null else rule.source)) failClosedSessionPlanPrompt(activity, rule)
                 return
             }
             val identity = com.liuml.apptimelimiter.core.ControlSessionIdentity(packageName, "$processSessionId:gate:$sessionPlanPromptSequence",
@@ -1322,10 +1295,8 @@ internal class RuntimeLimiter(
                 currentResumedActivity()?.let { processResumedActivity(it, true, it, false) }
             }
             gate = TargetPreOpenController(activity, identity,
-                com.liuml.apptimelimiter.core.ControlPresentation.EMBEDDED_FIRST,
-                rule.themeMode, rule.themeColor, isEnglish(activity, rule), gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold },
-                legacy = { current -> launchPreOpenDecisionActivity(current, rule, mode, promptId, gateWaitSeconds,
-                    gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold }, gateUsageLines) },
+                maxPlanMillis = gateQuota.remainingMillis.takeIf { gateQuota.hasThreshold },
+                legacyWaitSeconds = gateWaitSeconds,
                 onComplete = complete@{ current, result ->
                     if (!callbackIsCurrent(current)) {
                         abandonStaleCallback()
@@ -1360,7 +1331,7 @@ internal class RuntimeLimiter(
                     }
                     unifiedGate = null
                     sessionPlanPromptHandled = false
-                    leaveTargetByUser(current, "pre_open_control_exit")
+                    failClosedSessionPlanPrompt(current, lastLoadedRule ?: rule)
                 }, trace = { message ->
                     // Gate timing must not depend on a diagnostics IPC to the unavailable Provider.
                     val reason = when (message.substringBefore(';')) {
@@ -1378,29 +1349,6 @@ internal class RuntimeLimiter(
                 providerKnownUnavailable = rule.source != "provider",
                 recoverInBackground = { current, done ->
                     requestProviderAccessRecovery(current, force = true) { recovered, _ -> done(recovered) }
-                },
-                recheckAuthority = recheck@{ current ->
-                    if (!callbackIsCurrent(current)) return@recheck false
-                    val latest = readRule(current, reloadFallback = true, requireProvider = true)
-                    if (latest.source != "provider") return@recheck false
-                    if (!latest.enabled || latest.protectionMode != ProtectionMode.XPOSED ||
-                        !gate.matches(latest.version, latest.groupId, latest.groupVersion, latest.protectionModeGeneration)
-                    ) {
-                        gate.cancel()
-                        abandonStaleCallback()
-                        return@recheck false
-                    }
-                    if (enforceBlockingConditions(current, latest, openedDuringBlockedTime = true, launchStatsPersisted = true)) {
-                        gate.cancel()
-                        if (unifiedGate === gate) unifiedGate = null
-                        return@recheck false
-                    }
-                    true
-                },
-                onVisibility = ::reportControlSurface,
-                onDecisionShown = { host, usageMissing ->
-                    diagnostic(host, event = "PRE_OPEN_GATE_SHOWN",
-                        message = "cycle=$perLaunchCycleGeneration;presentation=provider_dialog;usageRowsMissing=$usageMissing")
                 },
                 diagnosticCycle = perLaunchCycleGeneration.takeIf { diagnosticsEnabled })
             unifiedGate = gate
@@ -1448,151 +1396,6 @@ internal class RuntimeLimiter(
         return required
     }
 
-    /**
-     * Provider could not issue a ticket: hand off to the local dialog instead of exiting.
-     *
-     * @return true when the fallback panel was rendered. A false result is the only situation in
-     * which the pre-open prompt may be reported as skipped, because the user then saw nothing.
-     */
-    private fun degradeToLocalDialog(
-        activity: Activity,
-        rule: HookRule,
-        mode: SessionPlanDialogMode,
-        gateWaitSeconds: Long,
-        promptId: String,
-        gateUsageLines: List<String>,
-        reason: String,
-    ): Boolean {
-        if (mode == SessionPlanDialogMode.INITIAL &&
-            (requiresPreOpenAuthority(activity, rule) || !rule.enabled || rule.protectionMode != ProtectionMode.XPOSED)
-        ) {
-            diagnostic(activity, level = "WARN", event = "PRE_OPEN_LOCAL_AUTHORITY_REQUIRED",
-                message = "source=${rule.source}; reason=$reason")
-            return false
-        }
-        unifiedGate = null
-        sessionPlanPromptHandled = true
-        sessionPlanPromptAttempts = 0
-        activeSessionPlanDialogMode = mode
-        activeSessionPlanPromptId = promptId
-        return runCatching {
-            showLocalSessionPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, gateUsageLines, degradedReason = reason)
-        }.getOrElse { failure ->
-            lastSessionPlanDialogFailure = failure.javaClass.simpleName + ":" + failure.message?.take(160)
-            false
-        }
-    }
-
-    /**
-     * Bridge-free plan prompt used when the provider is unreachable.
-     *
-     * Deliberately avoids LocalPlanBridge, module resources, package lookup and binder calls: the
-     * degraded path runs exactly when none of those are available. Launch counting stays
-     * "unknown" (A-13 semantics: neither charged nor treated as exhausted).
-     */
-    private fun showDegradedPlanDialog(
-        activity: Activity,
-        rule: HookRule,
-        mode: SessionPlanDialogMode,
-        gateWaitSeconds: Long,
-        promptId: String,
-        feedback: String? = null,
-    ): Boolean {
-        val english = isEnglish(activity, rule)
-        diagnostic(activity, event = "PRE_OPEN_WAIT_SOURCE",
-            message = "source=local;waitedMs=${gateWaitSeconds * 1_000L};promptId=$promptId;presentation=degraded_local_dialog")
-        diagnostic(activity, level = "WARN", event = "DEGRADED_LAUNCH_COUNT_UNKNOWN",
-            message = "promptId=$promptId;mode=$mode;source=xsharedpreferences;daily_launch_count=unknown")
-        val mirror = mirrorUsage(activity, packageName, System.currentTimeMillis())
-        diagnostic(activity, event = "USAGE_FROM_MIRROR",
-            message = "state=${mirror.state};age_ms=${mirror.ageMillis};day=${mirror.day};usedMs=${mirror.usedMillis};target=$packageName")
-        freezeForegroundForOverlay(activity, rule)
-        val shownCap = currentPlanCap(activity, rule)
-        val dialog = DegradedSessionPlanDialog.show(
-            activity = activity,
-            colors = com.liuml.apptimelimiter.ui.TargetUiPalette.resolve(activity, rule.themeMode, rule.themeColor),
-            english = english,
-            maxAllowedMillis = shownCap.millis,
-            usageState = mirror.state,
-            usedMillis = mirror.usedMillis,
-            dailyLimitMillis = rule.dailyLimitMillis.takeIf { rule.dailyEnabled && !rule.groupEnabled },
-            waitSeconds = if (mode == SessionPlanDialogMode.INITIAL) gateWaitSeconds else 0L,
-            planningEnabled = rule.sessionPlanningEnabled,
-            allowSkip = rule.preOpenSkipAllowed || !rule.sessionPlanningEnabled,
-            feedback = feedback,
-            onStart = { durationMillis ->
-                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
-                if (host != null) {
-                    degradedSessionPlanDialog = null
-                    activeSessionPlanDialogMode = null
-                    activeSessionPlanPromptId = null
-                    restoreReplanWarningOnResume = false
-                    replanDraftMillis = null
-                    if (!requestSessionPlan(host, durationMillis, authorityConfirmed = durationMillis in 1L..59_999L,
-                            localPresentation = "degraded_local_dialog", shownCap = shownCap, expectedRule = rule)) return@show
-                    resumePermanentQuotaEnforcement(host)
-                    resumePreOpenGateMediaIfAllowed(host, rule, mode)
-                    if (mode == SessionPlanDialogMode.INITIAL) {
-                        completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
-                    }
-                    diagnostic(host, event = "PRE_OPEN_GATE_CONFIRMED",
-                        message = "promptId=$promptId;durationMs=$sessionPlanRemainingMs;presentation=degraded_local_dialog")
-                }
-            },
-            onWithoutPlan = {
-                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
-                if (host != null) {
-                    degradedSessionPlanDialog = null
-                    activeSessionPlanDialogMode = null
-                    activeSessionPlanPromptId = null
-                    restoreReplanWarningOnResume = false
-                    val latest = validateInitialSkip(host, rule) ?: return@show
-                    if (latest.dailyLaunchLimitEnabled || latest.groupEnabled) {
-                        failClosedSessionPlanPrompt(host, latest)
-                        return@show
-                    }
-                    resumeAfterInitialGateSkip(host, latest)
-                    resumePreOpenGateMediaIfAllowed(host, rule, mode)
-                    if (mode == SessionPlanDialogMode.INITIAL) {
-                        completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L).coerceAtMost(Int.MAX_VALUE.toLong())
-                    }
-                    diagnostic(host, event = "PRE_OPEN_GATE_SKIPPED",
-                        message = "promptId=$promptId;reason=user_declined;presentation=degraded_local_dialog")
-                }
-            },
-            onExit = {
-                val host = currentResumedActivity()?.takeIf { it === activity && activeSessionPlanPromptId == promptId }
-                if (host != null) {
-                    degradedSessionPlanDialog = null
-                    activeSessionPlanDialogMode = null
-                    activeSessionPlanPromptId = null
-                    restoreReplanWarningOnResume = false
-                    cancelSessionPlan(dismissDialog = false)
-                    leaveTargetByUser(host, "session_plan_dialog")
-                    diagnostic(host, event = "PRE_OPEN_GATE_CANCELLED", message = "promptId=$promptId")
-                }
-            },
-        )
-        degradedSessionPlanDialog = dialog
-        degradedSessionPlanHost = WeakReference(activity)
-        if (dialog != null) {
-            sessionPlanPromptHandled = true
-            sessionPlanPromptAttempts = 0
-            diagnostic(activity, event = "SESSION_PLAN_PROMPT",
-                message = "mode=$mode；promptId=$promptId；pid=${Process.myPid()}；process=$processName；host=${activity.javaClass.name}；presentation=degraded_local_dialog")
-            diagnostic(activity, event = "PRE_OPEN_GATE_SHOWN",
-                message = "cycle=$perLaunchCycleGeneration;mode=$mode;presentation=degraded_local_dialog;usageRows=omitted")
-        } else {
-            activeSessionPlanDialogMode = null
-            activeSessionPlanPromptId = null
-            lastSessionPlanDialogFailure = lastSessionPlanDialogFailure.ifBlank { "dialog_returned_null" }
-            diagnostic(activity, level = "ERROR", event = "SESSION_PLAN_PROMPT_FAILED",
-                message = "无法显示计划弹窗；mode=$mode；promptId=$promptId；presentation=degraded_local_dialog；cause=${lastSessionPlanDialogFailure}")
-        }
-        return dialog != null
-    }
-
-    /** Renders the local plan dialog when the provider cannot issue a gate ticket. */
     private fun showLocalSessionPlanDialog(
         activity: Activity,
         rule: HookRule,
@@ -1604,16 +1407,15 @@ internal class RuntimeLimiter(
         replanFeedback: String? = null,
     ): Boolean {
         lastSessionPlanDialogFailure = ""
-        if (degradedReason != null) {
-            // The gate ticket could not be issued: render the local dialog instead of closing the
-            // target app. The provider therefore records no launch, so the count stays unknown.
+        val usageLines = if (degradedReason != null) {
             diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_DEGRADED",
-                message = "cycle=$perLaunchCycleGeneration;reason=$degradedReason;presentation=local_dialog_degraded;daily_launch_count=unknown")
-        }
-        if (degradedReason != null) {
-            // No provider, no bridge: the degraded prompt must not depend on any cross-process API.
-            return showDegradedPlanDialog(activity, rule, mode, gateWaitSeconds, promptId, replanFeedback)
-        }
+                message = "cycle=$perLaunchCycleGeneration;reason=$degradedReason;presentation=task_activity;daily_launch_count=unknown")
+            val mirror = mirrorUsage(activity, packageName, System.currentTimeMillis())
+            diagnostic(activity, event = "USAGE_FROM_MIRROR",
+                message = "state=${mirror.state};age_ms=${mirror.ageMillis};day=${mirror.day};usedMs=${mirror.usedMillis};target=$packageName")
+            listOf(MirrorUsagePolicy.summaryText(isEnglish(activity, rule), mirror.state, mirror.usedMillis,
+                rule.dailyLimitMillis.takeIf { rule.dailyEnabled && !rule.groupEnabled }))
+        } else gateUsageLines
         freezeForegroundForOverlay(activity, rule)
         val replanCap = if (mode == SessionPlanDialogMode.REPLAN) currentPlanCap(activity, rule) else null
         val shownCap = replanCap ?: currentPlanCap(activity, rule)
@@ -1636,9 +1438,10 @@ internal class RuntimeLimiter(
             waitSeconds = if (mode == SessionPlanDialogMode.INITIAL) gateWaitSeconds else 0L,
             allowSkip = mode == SessionPlanDialogMode.REPLAN || rule.preOpenSkipAllowed || !rule.sessionPlanningEnabled,
             planningEnabled = rule.sessionPlanningEnabled,
-            usageLines = gateUsageLines,
+            usageLines = usageLines,
             preferEmbedded = rule.controlPresentation == com.liuml.apptimelimiter.core.ControlPresentation.EMBEDDED_FIRST,
             draftMillis = replanDraftMillis,
+            diagnosticCycle = perLaunchCycleGeneration.takeIf { diagnosticsEnabled },
             onVisibility = ::reportControlSurface,
             trace = { message ->
                 if (message.startsWith("session_plan_show_failed=")) {
@@ -1689,7 +1492,11 @@ internal class RuntimeLimiter(
                 restoreReplanWarningOnResume = false
                 replanDraftMillis = null
                 requestSessionPlan(activity, durationMillis, authorityConfirmed = durationMillis in 1L..59_999L,
-                    localPresentation = "local_dialog", launchRequestId = promptId, shownCap = shownCap,
+                    localPresentation = when {
+                        degradedReason != null -> "degraded_local_dialog"
+                        mode == SessionPlanDialogMode.INITIAL -> "task_activity"
+                        else -> "local_dialog"
+                    }, launchRequestId = promptId, shownCap = shownCap,
                     expectedRule = rule, onStarted = { host ->
                         resumePermanentQuotaEnforcement(host)
                         resumePreOpenGateMediaIfAllowed(host, rule, mode)
@@ -1756,8 +1563,8 @@ internal class RuntimeLimiter(
             )
             diagnostic(
                 activity,
-                event = "PRE_OPEN_GATE_SHOWN",
-                message = "cycle=$perLaunchCycleGeneration;mode=$mode;presentation=local_dialog;usageRows=${if (rule.systemUsagePending) "unavailable" else "from_snapshot"}",
+                event = if (mode == SessionPlanDialogMode.INITIAL) "PRE_OPEN_GATE_ACTIVITY_STARTED" else "PRE_OPEN_GATE_SHOWN",
+                message = "cycle=$perLaunchCycleGeneration;mode=$mode;presentation=${if (mode == SessionPlanDialogMode.INITIAL) "task_activity" else "local_dialog"};usageRows=${if (rule.systemUsagePending) "unavailable" else "from_snapshot"}",
             )
         } else {
             activeSessionPlanDialogMode = null
@@ -1798,188 +1605,6 @@ internal class RuntimeLimiter(
             }
         }
         return sessionPlanDialog != null
-    }
-
-    private fun launchPreOpenDecisionActivity(
-        activity: Activity,
-        rule: HookRule,
-        mode: SessionPlanDialogMode,
-        promptId: String,
-        waitSeconds: Long,
-        maxPlanMillis: Long?,
-        gateUsageLines: List<String>,
-    ): Boolean {
-        val token = java.util.UUID.randomUUID().toString()
-        val extras = Bundle().apply {
-            putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
-            putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, processSessionId)
-            putLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS, waitSeconds.coerceIn(0L, 300L))
-            putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, maxPlanMillis ?: -1L)
-        }
-        val issue = runCatching {
-            activity.contentResolver.call(
-                RuleContract.CONTENT_URI,
-                RuleContract.METHOD_CREATE_PRE_OPEN_GATE,
-                packageName,
-                extras,
-            )
-        }
-        val issued = issue.getOrNull()
-        if (issued?.getBoolean(RuleContract.KEY_OK) != true) {
-            val latest = readRule(activity, reloadFallback = true)
-            if (latest.dailyLaunchLimitEnabled && latest.dailyLaunchUsed >= latest.dailyLaunchLimit) {
-                val blocked = latest.copy(dailyLaunchLimitReached = true)
-                forceExit(activity, blocked, thresholdStatus(activity, blocked))
-            }
-            // A ticket we could not obtain is a broken channel, never a declined prompt: the
-            // target keeps running and the fallback panel is rendered from cached rules. Only a
-            // fallback that also fails leaves the user without a page.
-            if (exitScheduled) return true
-            if (issued != null && issued.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 0) >= 2) {
-                diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_DENIED",
-                    message = "code=${issued.getString(RuleContract.KEY_GATE_RESULT_CODE).orEmpty()}")
-                failClosedSessionPlanPrompt(activity, latest)
-                return true
-            }
-            val failureKind = if (issue.exceptionOrNull() != null) {
-                com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.Failure.PROVIDER_UNREACHABLE
-            } else {
-                com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.Failure.TICKET_REJECTED
-            }
-            val failure = com.liuml.apptimelimiter.core.PreOpenFallbackPolicy.decideAfterFailure(failureKind)
-            val error = issue.exceptionOrNull()?.let { "${it.javaClass.simpleName}:${it.message?.take(120)}" }.orEmpty()
-            val degraded = failure.degrade && degradeToLocalDialog(
-                activity, latest, mode, waitSeconds, promptId, gateUsageLines, failure.reason,
-            )
-            if (degraded) return true
-            // No prompt is not the same as no enforcement: the plan step may be skipped, the
-            // quota/schedule/launch limits may not. Hand control back to the normal checks so a
-            // broken provider cannot turn into a free pass.
-            val enforced = runCatching {
-                enforceBlockingConditions(activity, latest, openedDuringBlockedTime = true, launchStatsPersisted = true)
-            }.getOrElse { failureError ->
-                diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_SKIPPED",
-                    message = "promptId=$promptId;reason=degrade_failed;enforcement=error;" +
-                        "cause=${failure.reason};error=${failureError.javaClass.simpleName}")
-                false
-            }
-            diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_SKIPPED",
-                message = "promptId=$promptId;reason=degrade_failed;presentation=none;" +
-                    "enforcement=${if (enforced) "continued" else "none"};cause=${failure.reason};error=$error")
-            return true
-        }
-        val exitBridge = runCatching {
-            com.liuml.apptimelimiter.ipc.TargetTaskExitBridge(
-                activity, ModuleUid.resolve(activity),
-            ) {
-                !activity.isFinishing && !activity.isDestroyed
-            }
-        }.getOrNull() ?: run {
-            runCatching {
-                activity.contentResolver.call(
-                    RuleContract.CONTENT_URI,
-                    RuleContract.METHOD_CANCEL_PRE_OPEN_GATE,
-                    null,
-                    Bundle().apply { putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token) },
-                )
-            }
-            diagnostic(activity, level = "WARN", event = "PRE_OPEN_GATE_CANCELLED",
-                message = "promptId=$promptId;reason=exit_bridge_unavailable")
-            return false
-        }
-        val bridge = Bundle().apply {
-            putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, exitBridge)
-            putString(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.MODE, exitBridge.windowMode.name)
-            putInt(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.TASK_ID, exitBridge.boundTaskId)
-        }
-        return runCatching {
-            activePreOpenGateToken = token
-            preOpenGateHandoffActive = true
-            activity.startActivity(PreOpenDecisionActivity.createIntent(activity, token, bridge).apply {
-                if (diagnosticsEnabled) putExtra(PreOpenDecisionActivity.EXTRA_DIAGNOSTIC_CYCLE, perLaunchCycleGeneration)
-            })
-            diagnostic(activity, event = "PRE_OPEN_GATE_ACTIVITY_STARTED",
-                message = "promptId=$promptId;waitSeconds=$waitSeconds;session=${processSessionId.take(48)}")
-            true
-        }.getOrElse { error ->
-            activePreOpenGateToken = null
-            preOpenGateHandoffActive = false
-            runCatching {
-                activity.contentResolver.call(RuleContract.CONTENT_URI,
-                    RuleContract.METHOD_CANCEL_PRE_OPEN_GATE, null, Bundle().apply {
-                        putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
-                    })
-            }
-            diagnostic(activity, level = "ERROR", event = "PRE_OPEN_GATE_ACTIVITY_START_FAILED",
-                message = "exception=${error.javaClass.simpleName}")
-            false
-        }
-    }
-
-    /** Consumes a completed Activity decision only when the original target resumes. */
-    private fun completePreOpenGateOnResume(activity: Activity, rule: HookRule): Boolean {
-        val token = activePreOpenGateToken ?: return false
-        preOpenGateHandoffActive = false
-        processBackgroundedAtElapsedMillis = NOT_RUNNING
-        val result = runCatching {
-            activity.contentResolver.call(
-                RuleContract.CONTENT_URI,
-                RuleContract.METHOD_CONSUME_PRE_OPEN_GATE,
-                packageName,
-                Bundle().apply { putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token) },
-            )
-        }.getOrNull()
-        activePreOpenGateToken = null
-        val valid = result?.getBoolean(RuleContract.KEY_OK) == true &&
-            result.getString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID) == processSessionId &&
-            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_RULE_VERSION) == rule.version &&
-            result.getString(RuleContract.KEY_PRE_OPEN_GATE_GROUP_ID).orEmpty() == rule.groupId &&
-            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_GROUP_VERSION) == rule.groupVersion &&
-            result.getLong(RuleContract.KEY_PRE_OPEN_GATE_MODE_GENERATION) == rule.protectionModeGeneration
-        if (!valid) {
-            sessionPlanPromptHandled = false
-            diagnostic(activity, level = "ERROR", event = "PRE_OPEN_GATE_RESULT_INVALID",
-                message = "session_or_version_mismatch")
-            failClosedSessionPlanPrompt(activity, rule)
-            return true
-        }
-        val action = result?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION)
-        if (action == "CONFIRM" || action == "SKIP") {
-            // Gate completion already committed the launch. The resume only restores this entry.
-            rememberDailyLaunchAdmission(rule, "$token-launch")
-        }
-        when (action) {
-            "CONFIRM" -> {
-                sessionPlanPromptHandled = true
-                sessionPlanPromptAttempts = 0
-                val duration = result.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS)
-                if (!requestSessionPlan(activity, duration, authorityConfirmed = true)) return true
-                completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L)
-                    .coerceAtMost(Int.MAX_VALUE.toLong())
-                resumePreOpenGateMediaIfAllowed(activity, rule, SessionPlanDialogMode.INITIAL)
-                diagnostic(activity, event = "PRE_OPEN_GATE_CONFIRMED",
-                    message = "presentation=fullscreen_activity;durationMs=$sessionPlanRemainingMs")
-            }
-            "SKIP" -> {
-                sessionPlanPromptHandled = true
-                sessionPlanPromptAttempts = 0
-                completedPreOpenDecisionCount = (completedPreOpenDecisionCount + 1L)
-                    .coerceAtMost(Int.MAX_VALUE.toLong())
-                resumeAfterInitialGateSkip(activity, rule)
-                resumePreOpenGateMediaIfAllowed(activity, rule, SessionPlanDialogMode.INITIAL)
-                diagnostic(activity, event = "PRE_OPEN_GATE_SKIPPED", message = "presentation=fullscreen_activity;reason=user_skip_fullscreen")
-            }
-            "CANCEL" -> {
-                sessionPlanPromptHandled = false
-                sessionPlanPromptAttempts = 0
-                diagnostic(activity, event = "PRE_OPEN_GATE_CANCELLED", message = "presentation=fullscreen_activity")
-            }
-            else -> {
-                sessionPlanPromptHandled = false
-                failClosedSessionPlanPrompt(activity, rule)
-            }
-        }
-        return true
     }
 
     private fun requestSessionPlan(
@@ -2291,9 +1916,6 @@ internal class RuntimeLimiter(
         if (dismissDialog) {
             sessionPlanDialog?.dismiss()
             sessionPlanDialog = null
-            degradedSessionPlanDialog?.dismiss()
-            degradedSessionPlanDialog = null
-            degradedSessionPlanHost.clear()
             activeSessionPlanDialogMode = null
         }
         if (resetPrompt) sessionPlanPromptHandled = false
@@ -2475,8 +2097,6 @@ internal class RuntimeLimiter(
         dailyLaunchEntryGeneration++
         unifiedGate?.cancel()
         unifiedGate = null
-        activePreOpenGateToken = null
-        preOpenGateHandoffActive = false
         cancelSessionPlan(dismissDialog = true, resetPrompt = true)
         diagnostic(activity, event = "OPENING_ADMISSION_INVALIDATED",
             message = "reason=$reason;oldCycle=$oldCycle;cycle=$perLaunchCycleGeneration;hadAdmission=$hadAdmission")

@@ -5,6 +5,8 @@ internal class LocalPlanSessionPolicy(
     val createdElapsed: Long,
     private val maxPlanMillis: Long?,
     private val allowSkip: Boolean,
+    private val waitMillis: Long = 0L,
+    private val planningEnabled: Boolean = true,
 ) {
     data class Result(
         val ok: Boolean,
@@ -66,8 +68,9 @@ internal class LocalPlanSessionPolicy(
             return if (it == Receipt(expectedOwner, requestId, action, millis)) result(true, "submitted")
             else result(false, "completed")
         }
+        if (action != "EXIT" && now - createdElapsed < waitMillis) return result(false, "wait_pending")
         val valid = when (action) {
-            "CONFIRM" -> millis in 1L..MAX_PLAN_MILLIS && (maxPlanMillis == null || millis <= maxPlanMillis)
+            "CONFIRM" -> planningEnabled && millis in 1L..MAX_PLAN_MILLIS && (maxPlanMillis == null || millis <= maxPlanMillis)
             "SKIP" -> allowSkip && millis == 0L
             "EXIT" -> millis == 0L
             else -> false

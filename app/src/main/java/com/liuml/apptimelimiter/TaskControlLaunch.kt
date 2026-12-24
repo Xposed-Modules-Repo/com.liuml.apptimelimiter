@@ -11,6 +11,8 @@ import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
 
 class TaskLimitBlockActivity : LimitBlockActivity()
 class TaskFocusBlockActivity : FocusBlockActivity()
+class TaskLocalPlanActivity : LocalPlanActivity()
+class TaskPreOpenDecisionActivity : PreOpenDecisionActivity()
 
 /** The activity is bound to the source task and can follow its fullscreen/freeform changes. */
 internal object TaskControlLaunch {

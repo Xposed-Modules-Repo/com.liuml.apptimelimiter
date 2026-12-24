@@ -58,6 +58,16 @@ class PreOpenGateClient(
         }?.also { rememberOwner(token, it) }
     }
 
+    internal fun createLegacy(token: String, sessionId: String, maxPlanMillis: Long?, waitSeconds: Long): Bundle? =
+        call(RuleContract.METHOD_CREATE_PRE_OPEN_GATE, Bundle().apply {
+            putString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN, token)
+            putString(RuleContract.KEY_PRE_OPEN_GATE_SESSION_ID, sessionId)
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_MAX_PLAN_MILLIS, maxPlanMillis ?: -1L)
+            putLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS, waitSeconds)
+        })
+
+    internal fun cancelLegacy(token: String): Bundle? = call(RuleContract.METHOD_CANCEL_PRE_OPEN_GATE, request(token))
+
     fun read(token: String): Bundle? = call(RuleContract.METHOD_GET_PRE_OPEN_GATE, request(token))
 
     fun cancel(token: String): Bundle? {

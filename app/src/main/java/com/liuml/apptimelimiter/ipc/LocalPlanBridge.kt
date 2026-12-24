@@ -51,11 +51,11 @@ object LocalPlanBridge {
         private val isCurrent: () -> Boolean,
         private val onDecision: (String, Long) -> Unit,
         private val onPresentationClosed: () -> Unit,
+        private val canChoose: () -> Boolean = { true },
     ) {
         private val main = Handler(Looper.getMainLooper())
         private val display: Bundle
         private val policy: LocalPlanSessionPolicy
-        private val pendingTransport = AtomicInteger()
 
         init {
             requireMain()
@@ -70,38 +70,11 @@ object LocalPlanBridge {
             }
             policy = LocalPlanSessionPolicy(SystemClock.elapsedRealtime(),
                 display.takeIf { it.containsKey("maxPlanMillis") }?.getLong("maxPlanMillis")?.takeIf { it >= 0L },
-                display.getBoolean("allowSkip", false))
+                display.getBoolean("allowSkip", false), display.getLong("waitSeconds") * 1_000L,
+                display.getBoolean("planningEnabled", true))
         }
 
-        val binder: IBinder = object : Binder() {
-            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-                if (code != TRANSACTION || flags and IBinder.FLAG_ONEWAY == 0 ||
-                    Binder.getCallingUid() != managerUid || data.dataSize() > MAX_PARCEL_BYTES) return false
-                return runCatching {
-                    data.enforceInterface(DESCRIPTOR)
-                    val receiver = ResultReceiver.CREATOR.createFromParcel(data)
-                    val method = data.readString().orEmpty()
-                    val deadline = data.readLong()
-                    val extras = data.readBundle(LocalPlanBridge::class.java.classLoader) ?: Bundle()
-                    if (data.dataAvail() != 0) return@runCatching false
-                    if (pendingTransport.incrementAndGet() > 16) {
-                        pendingTransport.decrementAndGet()
-                        receiver.send(0, failure("busy"))
-                        return@runCatching true
-                    }
-                    val posted = main.post {
-                        try {
-                            val now = SystemClock.elapsedRealtime()
-                            val result = if (now >= deadline || deadline - now > REQUEST_TIMEOUT_MILLIS)
-                                failure("timeout") else remote(method, extras)
-                            runCatching { receiver.send(if (result.getBoolean(KEY_OK)) 1 else 0, result) }
-                        } finally { pendingTransport.decrementAndGet() }
-                    }
-                    if (!posted) pendingTransport.decrementAndGet()
-                    posted
-                }.getOrDefault(false)
-            }
-        }
+        val binder = endpoint(managerUid, ::remote)
 
         fun readLocal(): Bundle {
             requireMain()
@@ -117,6 +90,7 @@ object LocalPlanBridge {
 
         fun submitLocal(owner: Long, requestId: String, action: String, millis: Long): Bundle {
             requireMain()
+            if (action != "EXIT" && !canChoose()) return failure("target_not_paused")
             val result = policy.submit(owner, requestId, action, millis, SystemClock.elapsedRealtime(), current())
             if (result.deliver) {
                 if (runCatching { onDecision(action, millis) }.isFailure) {
@@ -183,6 +157,41 @@ object LocalPlanBridge {
         }
     }
 
+    internal fun endpoint(managerUid: Int, remote: (String, Bundle) -> Bundle): IBinder {
+        val main = Handler(Looper.getMainLooper())
+        val pendingTransport = AtomicInteger()
+        return object : Binder() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code != TRANSACTION || flags and IBinder.FLAG_ONEWAY == 0 ||
+                    Binder.getCallingUid() != managerUid || data.dataSize() > MAX_PARCEL_BYTES) return false
+                return runCatching {
+                    data.enforceInterface(DESCRIPTOR)
+                    val receiver = ResultReceiver.CREATOR.createFromParcel(data)
+                    val method = data.readString().orEmpty()
+                    val deadline = data.readLong()
+                    val extras = data.readBundle(LocalPlanBridge::class.java.classLoader) ?: Bundle()
+                    if (data.dataAvail() != 0) return@runCatching false
+                    if (pendingTransport.incrementAndGet() > 16) {
+                        pendingTransport.decrementAndGet()
+                        receiver.send(0, failure("busy"))
+                        return@runCatching true
+                    }
+                    val posted = main.post {
+                        try {
+                            val now = SystemClock.elapsedRealtime()
+                            val result = if (now >= deadline || deadline - now > REQUEST_TIMEOUT_MILLIS)
+                                failure("timeout") else runCatching { remote(method, extras) }.getOrElse { failure("invalid_request") }
+                            runCatching { receiver.send(if (result.getBoolean(KEY_OK)) 1 else 0, result) }
+                        } finally { pendingTransport.decrementAndGet() }
+                    }
+                    if (!posted) pendingTransport.decrementAndGet()
+                    posted
+                }.getOrDefault(false)
+            }
+        }
+
+    }
+
     /** Never waits for Binder or a reply on the caller thread. callback runs once on handler. */
     @JvmStatic
     fun request(binder: IBinder, method: String, extras: Bundle, handler: Handler, callback: (Bundle) -> Unit) {
@@ -243,7 +252,8 @@ object LocalPlanBridge {
                 putString(key, value)
             }
         }
-        listOf("english", "allowSkip", "replan").forEach { if (initial.containsKey(it)) putBoolean(it, initial.getBoolean(it)) }
+        listOf("english", "allowSkip", "replan", "planningEnabled").forEach { if (initial.containsKey(it)) putBoolean(it, initial.getBoolean(it)) }
+        putLong("waitSeconds", initial.getLong("waitSeconds").coerceIn(0L, 300L))
         listOf("maxPlanMillis", KEY_DRAFT_MILLIS).forEach { if (initial.containsKey(it)) putLong(it, initial.getLong(it)) }
         if (initial.containsKey("usageLines")) {
             val lines = initial.getStringArrayList("usageLines")

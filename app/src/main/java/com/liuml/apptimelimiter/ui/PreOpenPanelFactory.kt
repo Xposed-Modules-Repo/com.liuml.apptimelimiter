@@ -9,7 +9,7 @@ import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot
 
 /**
- * Both hosts render exactly this ticket snapshot and forward the same finite actions.
+ * Both protection modes render this snapshot and forward the same finite actions.
  *
  * Usage sentences reach the panel **already formatted**. This factory runs inside the target
  * application's process, where the module's string ids do not exist, so the panel must never see a
@@ -22,7 +22,7 @@ import com.liuml.apptimelimiter.ipc.PreOpenGateSnapshot
  */
 object PreOpenPanelFactory {
     fun create(context: Context, ticket: Bundle, colors: TargetUiColors, english: Boolean,
-        submit: (String, Long) -> Unit, exit: () -> Unit, retryUsage: () -> Unit): SessionPlanPanel {
+        submit: (String, Long) -> Unit, exit: () -> Unit, retryUsage: () -> Unit, fullPage: Boolean = false): SessionPlanPanel {
         val snapshot = PreOpenGateSnapshot.fromBundle(ticket)
         val pending = isUsagePending(ticket)
         val planning = ticket.getBoolean(RuleContract.KEY_PRE_OPEN_GATE_PLANNING_ENABLED)
@@ -47,7 +47,7 @@ object PreOpenPanelFactory {
             onExit = exit, onClose = exit, waitSeconds = wait,
             allowSkip = ticket.getBoolean(RuleContract.KEY_PRE_OPEN_GATE_ALLOW_SKIP),
             planningEnabled = planning, waitDeadlineElapsed = created + wait * 1000L,
-            groupUsagePending = pending, onRetryGroupUsage = retryUsage).apply { setActionState(false) }
+            groupUsagePending = pending, onRetryGroupUsage = retryUsage, fullPage = fullPage).apply { setActionState(false) }
     }
 
     internal fun isUsagePending(ticket: Bundle?): Boolean =

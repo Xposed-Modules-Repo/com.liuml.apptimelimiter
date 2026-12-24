@@ -16,13 +16,36 @@ import android.widget.TextView
 import com.liuml.apptimelimiter.ipc.LocalPlanBridge
 import com.liuml.apptimelimiter.ui.LocalPlanPanelFactory
 import com.liuml.apptimelimiter.ui.PlanPopup
+import com.liuml.apptimelimiter.ui.PlanPageWindow
+import com.liuml.apptimelimiter.ui.ControlPanelView
+import com.liuml.apptimelimiter.ui.TargetUiColors
+import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
 import com.liuml.apptimelimiter.ui.TargetUiPalette
 import java.util.UUID
 import com.liuml.apptimelimiter.security.ControlActivityGuard
 
 /** Display-only host. It neither requests a manager allowance nor applies a target plan. */
-class LocalPlanActivity : Activity() {
+open class LocalPlanActivity : Activity() {
+    private val sameTask get() = this is TaskLocalPlanActivity
+    private var exitBridge: IBinder? = null
+    private val exitTimeout = Runnable {
+        if (closing && !isFinishing && !isDestroyed) {
+            closing = false
+            showFailure("exit_failed")
+        }
+    }
+    private fun verifyTask(first: Boolean = false): Boolean =
+        !sameTask || TaskControlLaunch.matches(this, first).also { if (!it) finish() }
+
+    override fun onMultiWindowModeChanged(inMultiWindow: Boolean, config: android.content.res.Configuration) {
+        super.onMultiWindowModeChanged(inMultiWindow, config)
+        verifyTask()
+    }
+
+    private fun configure(colors: TargetUiColors) {
+        if (sameTask) PlanPageWindow.configure(window, colors) else PlanPopup.configure(window, colors)
+    }
     private val main = Handler(Looper.getMainLooper())
     private var bridge: IBinder? = null
     private var sessionId = ""
@@ -44,6 +67,7 @@ class LocalPlanActivity : Activity() {
     private var requestedMillis = 0L
     private var requestedOwner = 0L
     private var expiresElapsed = 0L
+    private var decisionVisibilityLogged = false
     private val refresh = Runnable { refreshVisibleSession() }
     private val closeFallback = Runnable {
         if (closing && !completed && !isFinishing && !isDestroyed) finish()
@@ -51,7 +75,13 @@ class LocalPlanActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!ControlActivityGuard.admit(this, savedInstanceState != null)) return
+        if (!ControlActivityGuard.admit(this, savedInstanceState != null, requireResultCaller = sameTask) ||
+            (sameTask && !ControlActivityGuard.admitTaskCaller(this, intent.getStringExtra("package"))) ||
+            !verifyTask(savedInstanceState == null)) {
+            finish()
+            return
+        }
+        exitBridge = intent.getBundleExtra(TargetTaskExitBridge.EXTRA)?.getBinder(TargetTaskExitBridge.EXTRA)
         if (android.os.Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(
                 android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
@@ -79,6 +109,7 @@ class LocalPlanActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (isFinishing || !verifyTask()) return
         resumed = true
         if (!failed && !closing && !completed) loadSession()
     }
@@ -126,6 +157,10 @@ class LocalPlanActivity : Activity() {
                 showFailure("session_changed")
                 return@runCatching false
             }
+            if (sameTask && (snapshot.getBoolean("replan", true) || snapshot.getString("package") != callingPackage)) {
+                showFailure("session_changed")
+                return@runCatching false
+            }
             boot = receivedBoot
             expiresElapsed = expires
             english = snapshot.getBoolean("english", english)
@@ -145,24 +180,56 @@ class LocalPlanActivity : Activity() {
         closeAfterSubmit = false
         main.removeCallbacks(refresh)
         main.removeCallbacks(closeFallback)
-        finish()
+        if (sameTask && action == "EXIT") exitTask() else finish()
         return true
+    }
+
+    private fun exitTask() {
+        val binder = exitBridge
+        closing = true
+        main.postDelayed(exitTimeout, TargetTaskExitBridge.CONFIRMATION_TIMEOUT_MILLIS)
+        if (binder != null && TargetTaskExitBridge.request(binder, main) { result ->
+                if (isDestroyed || isFinishing || !closing) return@request
+                main.removeCallbacks(exitTimeout)
+                if (result == TargetTaskExitBridge.CLOSED) finish()
+                else {
+                    closing = false
+                    showFailure("exit_failed")
+                }
+            }) return
+        main.removeCallbacks(exitTimeout)
+        closing = false
+        showFailure("exit_failed")
     }
 
     private fun showPanel(snapshot: Bundle) {
         runCatching {
-            val view = LocalPlanPanelFactory.create(this, snapshot, ::requestClose, ::submit)
+            val view = LocalPlanPanelFactory.create(this, snapshot, sameTask, ::requestClose, ::submit)
             draft?.let(view::restoreDraft)
             panel = view
             draft = view.draftMillis()
             setContentView(view)
-            PlanPopup.configure(window, LocalPlanPanelFactory.colors(this, snapshot))
+            configure(LocalPlanPanelFactory.colors(this, snapshot))
+            if (sameTask) view.post(::reportDecisionVisible)
             scheduleRefresh()
         }.onFailure { showFailure("unavailable") }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && sameTask) reportDecisionVisible()
+    }
+
+    private fun reportDecisionVisible() {
+        if (decisionVisibilityLogged || !resumed || !hasWindowFocus() || panel?.isShown != true) return
+        decisionVisibilityLogged = true
+        val cycle = intent.getLongExtra(PreOpenDecisionActivity.EXTRA_DIAGNOSTIC_CYCLE, -1L)
+        android.util.Log.i("AppTimeLimiter", "PRE_OPEN_GATE_SHOWN package=$callingPackage cycle=$cycle " +
+            "presentation=local_task_activity;task=$taskId")
+    }
+
     private fun submit(action: String, millis: Long) {
-        if (!resumed || busy || failed || owner <= 0L) return
+        if (!resumed || busy || failed || owner <= 0L || (sameTask && (!hasWindowFocus() || !verifyTask()))) return
         draft = panel?.draftMillis() ?: draft
         requestId = UUID.randomUUID().toString()
         requestedAction = action
@@ -186,6 +253,14 @@ class LocalPlanActivity : Activity() {
         request(LocalPlanBridge.SUBMIT, extras) { result ->
             submitInFlight = false
             if (completed || closing) return@request
+            if (sameTask && result.getString(LocalPlanBridge.KEY_REASON) in setOf("wait_pending", "target_not_paused")) {
+                requestedAction = ""
+                requestedOwner = 0L
+                busy = false
+                panel?.setActionState(false, text("请等待本次使用可以开始。", "Wait until this session can start."))
+                scheduleRefresh()
+                return@request
+            }
             if (!accept(result)) {
                 if (closeAfterSubmit) closePresentation()
                 return@request
@@ -257,6 +332,10 @@ class LocalPlanActivity : Activity() {
     }
 
     override fun onNewIntent(intent: Intent) {
+        if (sameTask) {
+            super.onNewIntent(intent)
+            return
+        }
         saveDraftToSession()
         super.onNewIntent(intent)
         setIntent(intent)
@@ -310,6 +389,7 @@ class LocalPlanActivity : Activity() {
     }
 
     private fun closePresentation() {
+        if (sameTask) { if (!closing) exitTask(); return }
         if (completed || closing) return
         closing = true
         closeAfterSubmit = false
@@ -344,6 +424,7 @@ class LocalPlanActivity : Activity() {
         draft = panel?.draftMillis() ?: draft
         panel = null
         val message = when (reason) {
+            "exit_failed" -> text("未能退出目标应用，请重试或手动关闭。", "Could not exit the target app. Retry or close it manually.")
             "expired" -> text("本次计划选择已超时，请关闭页面后重新选择。", "This plan selection expired. Close this page and choose again.")
             "dead_process" -> text("目标进程已结束，本次计划已失效。", "The target process ended. This plan is no longer available.")
             "timeout", "transport_failed", "busy" -> text("暂时无法确认选择结果。可重试读取结果或关闭页面。", "The result is unavailable. Retry reading it or close this page.")
@@ -355,6 +436,17 @@ class LocalPlanActivity : Activity() {
 
     private fun showMessage(message: String, retry: Boolean = false) {
         val colors = TargetUiPalette.resolve(this)
+        if (sameTask) {
+            val view = ControlPanelView(this, colors, english, fullPage = true)
+            view.setAppIdentity(callingPackage)
+            view.titleView.text = text("打开前决策", "Before opening")
+            view.descriptionView.text = message
+            if (retry) view.addAction(text("重新读取结果", "Read result again")) { failed = false; loadSession() }
+            view.addAction(text("退出应用", "Exit app")) { closePresentation() }
+            setContentView(view)
+            configure(colors)
+            return
+        }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
@@ -372,7 +464,7 @@ class LocalPlanActivity : Activity() {
                 setOnClickListener { closePresentation() }
             })
         })
-        PlanPopup.configure(window, colors)
+        configure(colors)
     }
 
     private fun text(zh: String, en: String) = if (english) en else zh

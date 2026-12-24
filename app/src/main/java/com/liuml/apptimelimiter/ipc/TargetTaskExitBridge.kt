@@ -11,6 +11,7 @@ import com.liuml.apptimelimiter.core.TargetWindowMode
 class TargetTaskExitBridge(
     activity: Activity,
     private val managerUid: Int,
+    private val onConfirmedClosed: (() -> Unit)? = null,
     private val stillCurrent: () -> Boolean,
 ) : Binder() {
     private val context = activity.applicationContext
@@ -18,6 +19,7 @@ class TargetTaskExitBridge(
     val windowMode: TargetWindowMode = activityMode(activity)
     private val handler = Handler(Looper.getMainLooper())
     private var closing = false
+    private var confirmedClosed = false
     private var unverifiedCallerLogged = false
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
@@ -36,12 +38,13 @@ class TargetTaskExitBridge(
         data.enforceInterface(DESCRIPTOR)
         val receiver = ResultReceiver.CREATOR.createFromParcel(data)
         handler.post {
+            if (confirmedClosed) { receiver.send(CLOSED, null); return@post }
             if (!stillCurrent()) { receiver.send(FAILED, null); return@post }
             val manager = context.getSystemService(ActivityManager::class.java)
                 ?: run { receiver.send(FAILED, null); return@post }
             val task = runCatching { manager.appTasks.singleOrNull { taskId(it.taskInfo) == boundTaskId } }
                 .getOrElse { receiver.send(FAILED, null); return@post }
-            if (task == null) { receiver.send(CLOSED, null); return@post }
+            if (task == null) { confirmClosed(receiver); return@post }
             val info = runCatching { task.taskInfo }.getOrNull()
             // A target at the top does not prove ownership of the task below it.
             val owner = info?.baseActivity?.packageName
@@ -58,7 +61,7 @@ class TargetTaskExitBridge(
             fun confirm(attempt: Int) {
                 val remaining = runCatching { manager.appTasks.any { taskId(it.taskInfo) == boundTaskId } }.getOrNull()
                 when {
-                    remaining == false -> receiver.send(CLOSED, null)
+                    remaining == false -> confirmClosed(receiver)
                     // finishAndRemoveTask is asynchronous on some OEM task managers.
                     // Keep the capability in-flight long enough to observe the removal
                     // instead of reporting a false failure that invites repeated taps.
@@ -69,6 +72,14 @@ class TargetTaskExitBridge(
             confirm(0)
         }
         return true
+    }
+
+    private fun confirmClosed(receiver: ResultReceiver) {
+        if (!confirmedClosed && onConfirmedClosed != null) {
+            confirmedClosed = true
+            runCatching(onConfirmedClosed)
+        }
+        receiver.send(CLOSED, null)
     }
 
     companion object {

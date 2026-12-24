@@ -18,6 +18,11 @@
         <item name="android:colorAccent">#FFFFFF</item>
     </style>
 
+    <style name="Theme.AppTimeLimiter.PlanPage" parent="Theme.AppTimeLimiter.BreakPage">
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:windowIsTranslucent">false</item>
+    </style>
+
     <style name="Theme.AppTimeLimiter.PlanPopup" parent="android:style/Theme.Material.Light.Dialog.NoActionBar">
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:windowDisablePreview">true</item>

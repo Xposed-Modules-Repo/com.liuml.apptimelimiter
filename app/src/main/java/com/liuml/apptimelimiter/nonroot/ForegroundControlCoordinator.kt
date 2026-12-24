@@ -1859,6 +1859,11 @@ class ForegroundControlCoordinator(
             scheduleEvaluation(packageName, 0L)
             return
         }
+        if (result.targetTask?.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED) {
+            pauseSession(packageName, SystemClock.elapsedRealtime())
+            fallbackTargetExit(packageName, result.settings, "pre_open_windowed_unavailable", retry = false)
+            return
+        }
         val attempts = (planPromptAttempts[packageName] ?: 0) + 1
         planPromptAttempts[packageName] = attempts
         transitionUiState(NonRootUiExecutionState.PLAN_PENDING, packageName, "pre_open_ticket_issuing")
@@ -1963,10 +1968,15 @@ class ForegroundControlCoordinator(
         sessions[packageName] = handled
         persistSession(handled, "pre_open_gate_pending")
         preOpenGateTokens[packageName] = ticket
+        if (taskBindingSnapshot?.windowMode == com.liuml.apptimelimiter.core.TargetWindowMode.WINDOWED) {
+            transitionUiState(NonRootUiExecutionState.IDLE, packageName, "pre_open_windowed_unavailable")
+            fallbackTargetExit(packageName, result.settings, "pre_open_windowed_unavailable", retry = false)
+            return
+        }
         transitionUiState(NonRootUiExecutionState.PLAN_PENDING, packageName, "pre_open_activity_launch")
         if (runCatching { service.startActivity(gateIntent); true }.getOrDefault(false)) {
             transitionUiState(NonRootUiExecutionState.PLAN_VISIBLE, packageName, "pre_open_activity_started")
-            log(packageName, "PRE_OPEN_GATE_SHOWN", "engine=accessibility;presentation=fullscreen_activity;waitSeconds=$waitSeconds")
+            log(packageName, "PRE_OPEN_GATE_ACTIVITY_STARTED", "engine=accessibility;presentation=fullscreen_activity;waitSeconds=$waitSeconds")
             return
         }
         preOpenGateTokens.remove(packageName)

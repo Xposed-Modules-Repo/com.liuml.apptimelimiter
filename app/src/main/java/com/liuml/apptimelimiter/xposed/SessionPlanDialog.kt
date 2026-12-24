@@ -6,6 +6,9 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import com.liuml.apptimelimiter.LocalPlanActivity
+import com.liuml.apptimelimiter.TaskLocalPlanActivity
+import com.liuml.apptimelimiter.TaskControlLaunch
+import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 import com.liuml.apptimelimiter.ipc.LocalPlanBridge
@@ -28,7 +31,16 @@ internal class SessionPlanDialog private constructor(
     private val onPresentationClosed: () -> Unit,
     private val onStart: (Long) -> Unit, private val onWithoutPlan: () -> Unit,
     private val onExit: () -> Unit,
+    private val diagnosticCycle: Long?,
 ) {
+    private val initial = !snapshot.getBoolean("replan")
+    private val taskId = if (initial) initialActivity.taskId else -1
+    private val managerUid = ModuleUid.resolve(initialActivity)
+    private var covering = false
+    private var hostPaused = false
+    private val openingDay = java.time.LocalDate.now()
+    fun ownsTask(current: Activity) = current.taskId == taskId
+    val ownsTaskHandoff: Boolean get() = initial && covering && !closed
     private var activity = WeakReference(initialActivity)
     private var popup: Dialog? = null
     private var panel: SessionPlanPanel? = null
@@ -50,10 +62,11 @@ internal class SessionPlanDialog private constructor(
     private val session = LocalPlanBridge.Session(
         // A target process may be denied visibility of the module package (Android 11+). That must
         // never abort the in-process local dialog: -1 makes the binder path reject every caller.
-        ModuleUid.resolve(initialActivity),
+        managerUid,
         snapshot, { !closed && valid() },
         { action, millis -> pending = action to millis; if (foreground) deliver() },
         { closeFromPresentation() },
+        canChoose = { !initial || hostPaused },
     )
 
     val isShowing: Boolean get() = !closed
@@ -62,13 +75,26 @@ internal class SessionPlanDialog private constructor(
     fun pause(current: Activity) {
         if (activity.get() !== current || closed) return
         foreground = false
+        if (initial && !hostPaused) {
+            hostPaused = true
+            trace("target_paused;task=$taskId")
+        }
         draft = panel?.draftMillis() ?: draft
         session.updateDraft(draft)
         clearPopup()
     }
 
     fun resume(current: Activity): Boolean {
-        if (closed || !valid()) { dismiss(); return false }
+        if (closed || !valid() || (initial && current.taskId != taskId)) { dismiss(); return false }
+        if (initial) {
+            activity = WeakReference(current)
+            if (!covering) return launchTaskPage(current)
+            if (!hostPaused) return true
+            foreground = true
+            if (pending == null || openingDay != java.time.LocalDate.now()) { dismiss(); return false }
+            deliver()
+            return true
+        }
         val changed = activity.get() !== current
         activity = WeakReference(current)
         foreground = true
@@ -140,6 +166,28 @@ internal class SessionPlanDialog private constructor(
         if (foreground) activity.get()?.let(::launchExternal)
     }
 
+    private fun launchTaskPage(current: Activity): Boolean {
+        if (managerUid < 0) { dismiss(); return false }
+        foreground = false
+        covering = true
+        return runCatching {
+            val exit = TargetTaskExitBridge(current, managerUid, onConfirmedClosed = ::dismiss) { ownsTaskHandoff }
+            val intent = LocalPlanActivity.createIntent(current, session.binder, sessionId)
+                .putExtra("package", current.packageName)
+                .putExtra(TargetTaskExitBridge.EXTRA, Bundle().apply { putBinder(TargetTaskExitBridge.EXTRA, exit) })
+            diagnosticCycle?.let {
+                intent.putExtra(com.liuml.apptimelimiter.PreOpenDecisionActivity.EXTRA_DIAGNOSTIC_CYCLE, it)
+            }
+            TaskControlLaunch.start(current, intent, TaskLocalPlanActivity::class.java)
+            trace("initial_presentation=task_activity")
+            true
+        }.getOrElse {
+            trace("initial_task_start_failed=${it.javaClass.simpleName}")
+            dismiss()
+            false
+        }
+    }
+
     private fun launchExternal(current: Activity): Boolean {
         // Multi-resume may keep the target Activity resumed while the manager gains focus.
         // A selected action is applied only at an explicit target resume continuation.
@@ -182,6 +230,7 @@ internal class SessionPlanDialog private constructor(
             feedback: String? = null,
             trace: (String) -> Unit = {}, isCurrent: () -> Boolean = { true },
             onPresentationClosed: () -> Unit = {},
+            diagnosticCycle: Long? = null,
             onStart: (Long) -> Unit, onWithoutPlan: () -> Unit, onExit: () -> Unit,
         ): SessionPlanDialog? {
             // Degraded (INITIAL) and REPLAN prompts are both legitimate hosts of this dialog.
@@ -201,8 +250,12 @@ internal class SessionPlanDialog private constructor(
                     putString("feedback", feedback)
                     putBoolean("replan", mode == SessionPlanDialogMode.REPLAN)
                     putBoolean("allowSkip", allowSkip)
+                    if (mode == SessionPlanDialogMode.INITIAL) {
+                        putLong("waitSeconds", waitSeconds)
+                        putBoolean("planningEnabled", planningEnabled)
+                    }
                 }, isCurrent, trace, onVisibility, onPresentationClosed,
-                    onStart, onWithoutPlan, onExit)
+                    onStart, onWithoutPlan, onExit, diagnosticCycle)
                     .let { dialog ->
                         if (dialog.resume(activity)) {
                             dialog

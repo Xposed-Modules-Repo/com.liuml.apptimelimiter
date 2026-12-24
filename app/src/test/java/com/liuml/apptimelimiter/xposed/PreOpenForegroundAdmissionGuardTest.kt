@@ -12,7 +12,7 @@ class PreOpenForegroundAdmissionGuardTest {
 
     @Test
     fun newForegroundClearsBothAdmissionAndPreviousPromptState() {
-        val newEntry = source.substringAfter("if (!processWasForeground && !resumedDuringHandoff && sessionPlanDialog == null) {")
+        val newEntry = source.substringAfter("if (!processWasForeground && !resumedDuringHandoff && sessionPlanDialog == null && unifiedGate?.active != true) {")
             .substringBefore('}')
         assertTrue("A new entry clears the previous admission", "foregroundAdmitted = false" in newEntry)
         assertTrue("A skip from the old entry cannot suppress the new gate", "sessionPlanPromptHandled = false" in newEntry)
@@ -30,11 +30,10 @@ class PreOpenForegroundAdmissionGuardTest {
         val resume = source.substringAfter("private fun processResumedActivity(")
             .substringBefore("fun onActivityPaused(")
         val settle = resume.indexOf("completeRestCycleIfNeeded(activity, rule")
-        val gateReturn = resume.indexOf("completePreOpenGateOnResume(activity, rule")
         val restore = resume.indexOf("restoreOpeningAdmission(activity, rule")
         val limits = resume.indexOf("enforceBlockingConditions(", restore.coerceAtLeast(0))
         val timing = resume.indexOf("scheduleDeadline(activity, rule)", limits.coerceAtLeast(0))
-        assertTrue("Settlement precedes either route for reusing the old opening", settle >= 0 && gateReturn > settle && restore > gateReturn)
+        assertTrue("Settlement precedes reusing admission from an old opening", settle >= 0 && restore > settle)
         assertTrue("A valid same-round receipt restores admission before limit evaluation and the timer",
             restore >= 0 && limits > restore && timing > limits)
     }
@@ -43,8 +42,8 @@ class PreOpenForegroundAdmissionGuardTest {
     fun skipInEveryInitialContainerArmsQuotaAndResumesAnyExistingPlan() {
         val skip = source.substringAfter("private fun resumeAfterInitialGateSkip(")
             .substringBefore("private fun beginAdmittedForeground(")
-        assertTrue("The unified, local, degraded and standalone paths share the skip transition",
-            Regex("resumeAfterInitialGateSkip\\((?:current|host|activity),").findAll(source).count() == 4)
+        assertTrue("The authority and local task pages share the skip transition",
+            Regex("resumeAfterInitialGateSkip\\((?:current|host|activity),").findAll(source).count() == 2)
         val admission = skip.indexOf("beginAdmittedForeground")
         val deadline = skip.indexOf("resumePermanentQuotaEnforcement")
         val plan = skip.indexOf("resumeSessionPlan")

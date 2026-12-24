@@ -30,7 +30,7 @@ class PreOpenWaitSourceGuardTest {
 
     @Test
     fun theProviderPathLogsItsAuthoritativeWait() {
-        val source = repoFile("app/src/main/java/com/liuml/apptimelimiter/xposed/TargetPreOpenController.kt").readText()
+        val source = repoFile("app/src/main/java/com/liuml/apptimelimiter/PreOpenDecisionActivity.kt").readText()
         assertTrue(source.contains("PRE_OPEN_WAIT_SOURCE source=provider"))
     }
 

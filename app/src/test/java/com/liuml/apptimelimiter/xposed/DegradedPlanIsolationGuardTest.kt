@@ -1,66 +1,37 @@
 package com.liuml.apptimelimiter.xposed
 
+import java.io.File
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
-/**
- * The degraded pre-open prompt runs when every manager-side capability is unavailable.
- * Touching any of these APIs in that file reintroduces the `dialog_returned_null` fail-open.
- */
 class DegradedPlanIsolationGuardTest {
+    private val root = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
+        .map { File(it, "app/src/main/java/com/liuml/apptimelimiter") }
+        .first { it.isDirectory }
 
-    private val forbidden = listOf(
-        "getApplicationInfo",
-        "createPackageContext",
-        "bindService",
-        "contentResolver",
-        "R.string.",
-        "LocalPlanBridge",
-        "getString(R.string",
-    )
-
-    @Test
-    fun theDegradedDialogNeverTouchesCrossProcessApis() {
-        val source = repoFile("app/src/main/java/com/liuml/apptimelimiter/xposed/DegradedSessionPlanDialog.kt").readText()
-        forbidden.forEach { token ->
-            assertFalse("degraded dialog must not use $token", source.contains(token))
-        }
+    @Test fun localPageStillRequiresTrustworthyRuleAndUsageEvidence() {
+        val hook = File(root, "xposed/AppTimeLimitHook.kt").readText()
+        val opening = hook.substringAfter("private fun showSessionPlanPrompt(")
+            .substringBefore("private fun requiresPreOpenAuthority(")
+        val authorityCheck = opening.indexOf("if (!requiresPreOpenAuthority(activity, rule")
+        val localPage = opening.indexOf("showLocalSessionPlanDialog", authorityCheck)
+        val provider = opening.indexOf("TargetPreOpenController(", localPage)
+        assertTrue(authorityCheck >= 0 && localPage > authorityCheck && provider > localPage)
+        val local = opening.substring(authorityCheck, provider)
+        assertTrue("failClosedSessionPlanPrompt(activity, rule)" in local)
+        assertFalse("DegradedSessionPlanDialog" in hook)
     }
 
-    @Test
-    fun theDegradedBranchOfTheHookUsesTheBridgeFreeDialog() {
-        val source = repoFile("app/src/main/java/com/liuml/apptimelimiter/xposed/AppTimeLimitHook.kt").readText()
-        val start = source.indexOf("private fun showDegradedPlanDialog(")
-        assertTrue("showDegradedPlanDialog missing", start > 0)
-        val end = source.indexOf("private fun showLocalSessionPlanDialog(", start)
-        val body = source.substring(start, end)
-        assertTrue(body.contains("DegradedSessionPlanDialog.show("))
-        assertFalse(body.contains("LocalPlanBridge"))
-        assertFalse(body.contains("getApplicationInfo"))
-    }
-
-    @Test
-    fun aFailedDegradedPromptStillRunsTheNormalEnforcement() {
-        val source = repoFile("app/src/main/java/com/liuml/apptimelimiter/xposed/AppTimeLimitHook.kt").readText()
-        val at = source.indexOf("reason=degrade_failed;presentation=none;")
-        assertTrue("degrade-failed diagnostic missing", at > 0)
-        val window = source.substring((at - 1_200).coerceAtLeast(0), at)
-        assertTrue(
-            "a failed degraded prompt must fall back to enforceBlockingConditions",
-            window.contains("enforceBlockingConditions(activity, latest"),
-        )
-        assertTrue("the diagnostic must state whether enforcement continued", window.contains("enforcement="))
-    }
-
-    private fun repoFile(relative: String): File {
-        var dir: File? = File(System.getProperty("user.dir")).absoluteFile
-        while (dir != null) {
-            val candidate = File(dir, relative)
-            if (candidate.isFile) return candidate
-            dir = dir.parentFile
-        }
-        error("cannot locate $relative from ${System.getProperty("user.dir")}")
+    @Test fun localInitialChoiceOnlyLaunchesInsideTheTargetTask() {
+        val source = File(root, "xposed/SessionPlanDialog.kt").readText()
+        val initial = source.substringAfter("fun resume(current: Activity)")
+            .substringBefore("if (external)")
+        assertTrue("launchTaskPage(current)" in initial)
+        assertTrue("if (!hostPaused) return true" in initial)
+        val launch = source.substringAfter("private fun launchTaskPage(")
+            .substringBefore("private fun launchExternal(")
+        assertTrue("TaskControlLaunch.start(current, intent, TaskLocalPlanActivity::class.java)" in launch)
+        assertFalse("current.startActivity(" in launch)
     }
 }

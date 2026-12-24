@@ -102,4 +102,27 @@ class LocalPlanSessionPolicyTest {
         assertFalse(replay.deliver)
         assertEquals(20_000L, replay.planMillis)
     }
+
+    @Test fun openingWaitSurvivesOwnerReplacementAndStillAllowsImmediateExit() {
+        val waiting = LocalPlanSessionPolicy(1_000L, 60_000L, allowSkip = false, waitMillis = 5_000L)
+        val initial = waiting.claim(1_000L, true).owner
+        val rotated = waiting.claim(5_800L, true).owner
+        assertEquals("owner_changed", waiting.submit(initial, "request-rotate", "CONFIRM", 60_000L, 6_000L, true).reason)
+        assertEquals("wait_pending", waiting.submit(rotated, "request-confirm", "CONFIRM", 60_000L, 5_999L, true).reason)
+        assertEquals("invalid_selection", waiting.submit(rotated, "request-skip", "SKIP", 0L, 6_000L, true).reason)
+        assertTrue(waiting.submit(rotated, "request-confirm", "CONFIRM", 60_000L, 6_000L, true).deliver)
+        assertFalse(waiting.submit(rotated, "request-confirm", "CONFIRM", 60_000L, 6_100L, true).deliver)
+
+        val exit = LocalPlanSessionPolicy(1_000L, null, allowSkip = true, waitMillis = 5_000L)
+        val owner = exit.claim(1_000L, true).owner
+        assertTrue(exit.submit(owner, "request-exit", "EXIT", 0L, 1_001L, true).deliver)
+    }
+
+    @Test fun waitOnlyOpeningNeverAcceptsAPlan() {
+        val waitOnly = LocalPlanSessionPolicy(1_000L, null, allowSkip = true, waitMillis = 3_000L,
+            planningEnabled = false)
+        val owner = waitOnly.claim(1_000L, true).owner
+        assertEquals("invalid_selection", waitOnly.submit(owner, "request-plan", "CONFIRM", 60_000L, 4_000L, true).reason)
+        assertTrue(waitOnly.submit(owner, "request-skip", "SKIP", 0L, 4_000L, true).deliver)
+    }
 }

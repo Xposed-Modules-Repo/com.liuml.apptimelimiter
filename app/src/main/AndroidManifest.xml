@@ -80,7 +80,18 @@
             android:launchMode="singleTask"
             android:noHistory="false"
             android:taskAffinity="${applicationId}.preopen"
-            android:theme="@style/Theme.AppTimeLimiter.PlanPopup" />
+            android:resizeableActivity="true"
+            android:theme="@style/Theme.AppTimeLimiter.PlanPage" />
+
+        <activity android:name=".TaskPreOpenDecisionActivity" android:exported="true"
+            android:launchMode="standard" android:resizeableActivity="true"
+            android:screenOrientation="behind"
+            android:theme="@style/Theme.AppTimeLimiter.PlanPage" />
+
+        <activity android:name=".TaskLocalPlanActivity" android:exported="true"
+            android:launchMode="standard" android:resizeableActivity="true"
+            android:screenOrientation="behind"
+            android:theme="@style/Theme.AppTimeLimiter.PlanPage" />
 
         <activity android:name=".TaskLimitBlockActivity"
             android:exported="true" android:launchMode="standard"
