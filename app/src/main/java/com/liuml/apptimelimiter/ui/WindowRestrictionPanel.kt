@@ -4,7 +4,6 @@ import android.content.Context
 import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy
 
 /** The restriction surface shared by target windows and independent Activity hosts. */
@@ -16,7 +15,7 @@ class WindowRestrictionPanel(
     onPin: () -> Unit,
     onExtend: () -> Unit,
 ) : FrameLayout(context) {
-    internal val content = ControlPanelView(context, colors, english)
+    internal val content = ControlPanelView(context, colors, english, compact = true)
     private var extensionChoice: ExtensionChoiceControls? = null
     private var selectionOwnsHeading = false
     private var restrictionHeading: CharSequence = ""
@@ -25,6 +24,7 @@ class WindowRestrictionPanel(
         visibility = View.GONE
         isFocusable = true
         minimumHeight = content.ui.dp(48)
+        setTextColor(colors.primary)
         setOnClickListener {
             restrictionDetailsExpanded = !restrictionDetailsExpanded
             renderRestrictionDetails()
@@ -36,6 +36,10 @@ class WindowRestrictionPanel(
         setPadding(content.ui.dp(14), content.ui.dp(10), content.ui.dp(14), content.ui.dp(10))
         visibility = View.GONE
         background = content.ui.background(colors.surfaceContainer)
+    }
+    private val cooldown = content.ui.textView("", ControlPanelStyle.TextRole.VALUE).apply {
+        visibility = View.GONE
+        fontFeatureSettings = "tnum"
     }
     private val hint = content.ui.textView("", ControlPanelStyle.TextRole.HELPER).apply { visibility = View.GONE }
     private val temporaryAccessTitle = content.ui.textView(
@@ -65,6 +69,7 @@ class WindowRestrictionPanel(
         setOnKeyListener { _, key, _ -> key == KeyEvent.KEYCODE_BACK }
         content.statusView.text = if (english) "TIME STOP · RESTRICTED" else "时停 · 使用受限"
         content.setAppIdentity(context.packageName.takeUnless { it == "com.liuml.apptimelimiter" })
+        content.addBeforeUsage(cooldown, content.ui.matchWrap(bottomMargin = 6))
         content.body.addView(restrictionDetails, content.ui.matchWrap())
         content.body.addView(quote, content.ui.matchWrap(topMargin = 10))
         content.body.addView(hint, content.ui.matchWrap(topMargin = 12, bottomMargin = 12))
@@ -120,16 +125,10 @@ class WindowRestrictionPanel(
         onConfirm: () -> Unit,
         onCancel: () -> Unit,
     ) {
-        extensionChoice?.let { old ->
-            content.headerActions.removeView(old.entry)
-            content.body.removeView(old.selection)
-        }
         val controls = ExtensionChoiceControls(context, content.ui, onOpen, onSelect, onConfirm, onCancel)
         extensionChoice = controls
-        content.headerActions.addView(controls.entry, LinearLayout.LayoutParams(
-            content.ui.dp(48), content.ui.dp(48),
-        ))
-        content.addBeforeUsage(controls.selection, content.ui.matchWrap(topMargin = 8, bottomMargin = 8))
+        content.setCompactExtensionControls(controls.entry, controls.selection)
+        content.showCompactExtensionControls(entry = false, selection = false)
         extendButton.visibility = View.GONE
         extendDetail.visibility = View.GONE
         content.ui.setActionPrimary(exitButton, true)
@@ -143,7 +142,12 @@ class WindowRestrictionPanel(
             selectionOwnsHeading = selection
             renderRestrictionHeading()
         }
-        extensionChoice?.render(state)
+        val controls = extensionChoice ?: return
+        controls.render(state)
+        content.showCompactExtensionControls(
+            entry = state is ExtensionChoiceControls.State.Entry && controls.entry.visibility == View.VISIBLE,
+            selection = controls.selection.visibility == View.VISIBLE,
+        )
     }
 
     internal fun setRestrictionHeading(title: CharSequence) {
@@ -173,6 +177,11 @@ class WindowRestrictionPanel(
         temporaryAccessTitle.visibility = if (RestrictionPagePresentationPolicy.showTemporaryAccess(
                 allowPin = pinButton.visibility == View.VISIBLE, allowExtension = extendButton.visibility == View.VISIBLE,
             )) View.VISIBLE else View.GONE
+    }
+
+    internal fun setCooldownCountdown(countdown: String?) {
+        cooldown.visibility = if (countdown == null) View.GONE else View.VISIBLE
+        if (cooldown.text.toString() != countdown.orEmpty()) cooldown.text = countdown.orEmpty()
     }
 
     fun setRestrictionDetails(details: String?) {

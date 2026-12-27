@@ -126,6 +126,22 @@ enum class ExitRecoveryAction {
  * happen before the pending-exit guard is evaluated.
  */
 object ExitReentryPolicy {
+    enum class TaskResume { UNCHANGED, REJECT_EXITING_TASK, RECHECK_NEW_TASK }
+
+    fun onTaskScopedExitResume(
+        activeExitTaskId: Int?,
+        resumedTaskId: Int,
+        guardedUntilElapsed: Long?,
+        nowElapsed: Long,
+    ): TaskResume = when {
+        // An unknown task ID cannot release the existing exit hold.
+        resumedTaskId < 0 -> TaskResume.UNCHANGED
+        activeExitTaskId == resumedTaskId || (guardedUntilElapsed != null && nowElapsed < guardedUntilElapsed) ->
+            TaskResume.REJECT_EXITING_TASK
+        activeExitTaskId != null -> TaskResume.RECHECK_NEW_TASK
+        else -> TaskResume.UNCHANGED
+    }
+
     fun onActivityResumed(
         exitScheduled: Boolean,
         newlyRegistered: Boolean,

@@ -94,6 +94,16 @@ class ChildLockPoliciesTest {
     }
 
     @Test
+    fun `confirmed restriction allows a PIN read only on return to the covered task`() {
+        assertTrue(ParentControlSessionPolicy.isTaskRestrictionReturn(42, 42, true, "restriction:quota", "quota", "quota"))
+        assertFalse(ParentControlSessionPolicy.isTaskRestrictionReturn(43, 42, true, "restriction:quota", "quota", "quota"))
+        assertFalse(ParentControlSessionPolicy.isTaskRestrictionReturn(42, 42, false, "restriction:quota", "quota", "quota"))
+        assertFalse(ParentControlSessionPolicy.isTaskRestrictionReturn(42, 42, true, "focus:quota", "quota", "quota"))
+        assertFalse(ParentControlSessionPolicy.isTaskRestrictionReturn(42, 42, true, "restriction:quota", "quota", "old_quota"))
+        assertFalse(ParentControlSessionPolicy.isTaskRestrictionReturn(-1, -1, true, "restriction:quota", "quota", "quota"))
+    }
+
+    @Test
     fun `foreground bootstrap accepts only matching configured caller`() {
         assertTrue(
             ParentAuthBootstrapPolicy.isAllowed(

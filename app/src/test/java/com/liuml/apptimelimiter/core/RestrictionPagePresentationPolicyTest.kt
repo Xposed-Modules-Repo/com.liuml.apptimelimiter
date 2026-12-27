@@ -11,7 +11,24 @@ class RestrictionPagePresentationPolicyTest {
             RuleDecisionSnapshot(cooldownRemainingMillis = 298_250L, appDailyRemainingMillis = 0L),
             null, "暂停", "", false,
         )
-        assertTrue(copy.message.contains("04:59"))
+        assertTrue(copy.details.orEmpty().contains("04:59"))
+        assertTrue(copy.cooldown == null)
+        assertFalse(copy.message.contains("04:59"))
+        assertFalse(copy.message.contains("后可用"))
+        assertFalse(copy.details.orEmpty().contains(copy.title))
+    }
+
+    @Test
+    fun `primary cooldown uses a single countdown even with a forecast`() {
+        val copy = RestrictionPagePresentationPolicy.copy(
+            RuleDecisionSnapshot(cooldownRemainingMillis = 4_400L),
+            AvailabilityForecast(java.time.ZonedDateTime.parse("2026-01-01T00:00:05Z"), AvailabilityReason.COOLDOWN),
+            "Paused", "", true,
+        )
+        assertTrue(copy.cooldown.orEmpty().contains("00:05"))
+        assertFalse(copy.message.contains("00:00:05"))
+        assertFalse(copy.message.contains("usable after"))
+        assertTrue(copy.details == null)
     }
 
     @Test

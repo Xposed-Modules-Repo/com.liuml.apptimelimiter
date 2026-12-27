@@ -544,6 +544,8 @@ class RuleRepository(context: Context) {
                         .put("boot", opportunityClaim?.bootCount).put("day", dayToken)
                         .put("touched", SystemClock.elapsedRealtime())
                         .put("receipt_millis", duration).put("receipt_deadline", deadline)
+                        .put("receipt_authority", extensionAuthorityIdentity(packageName))
+                        .put("receipt_group_id", groupForPackage(packageName)?.id.orEmpty())
                         .apply {
                             if (roundRow?.optBoolean("shared_handoff") == true) {
                                 put("shared_handoff", true)
@@ -737,7 +739,8 @@ class RuleRepository(context: Context) {
             if (forfeiting || row?.optBoolean("forfeited") == true) next.put("forfeited", true)
             if (row != null && current.phase == ExtensionOpportunity.Phase.CLOSED) {
                 // A compatibility read may assume ownership after a successful claim.
-                for (key in listOf("package", "request", "day", "receipt_millis", "receipt_deadline")) {
+                for (key in listOf("package", "request", "day", "receipt_millis", "receipt_deadline",
+                    "receipt_authority", "receipt_group_id")) {
                     if (row.has(key)) next.put(key, row.get(key))
                 }
             }
@@ -773,14 +776,33 @@ class RuleRepository(context: Context) {
             if (row.optInt("boot", -1) != boot || (group == null && row.optString("package") != pkg)) {
                 return@synchronized null
             }
-            ExtensionReceipt(row.optLong("receipt_millis"), row.optLong("receipt_deadline"))
+            val grantingPackage = row.optString("package")
+            val recordedAuthority = row.optString("receipt_authority")
+            if (recordedAuthority.isNotEmpty() &&
+                (grantingPackage.isBlank() || recordedAuthority != extensionAuthorityIdentity(grantingPackage) ||
+                    row.optString("receipt_group_id") != group?.id.orEmpty() ||
+                    groupForPackage(grantingPackage)?.id.orEmpty() != group?.id.orEmpty())
+            ) return@synchronized null
+            // A shared receipt also continues the current opening for a peer. Keep this separate
+            // from sameOpening: a peer did not make the original claim or acquire its admission.
+            ExtensionReceipt(
+                row.optLong("receipt_millis"), row.optLong("receipt_deadline"),
+                sameOpening = grantingPackage == pkg && recordedAuthority.isNotEmpty(),
+                sharedGroupOpening = grantingPackage != pkg && recordedAuthority.isNotEmpty() &&
+                    group?.enabled == true && group.perLaunchEnabled,
+            )
                 .takeIf { it.durationMillis > 0L && it.deadlineElapsedMillis > now }
         }
 
     private fun extensionGrantIdentity(packageName: String, sessionId: String, day: String): String =
         "$day|$sessionId|${extensionAuthorityIdentity(packageName)}"
 
-    data class ExtensionReceipt(val durationMillis: Long, val deadlineElapsedMillis: Long)
+    data class ExtensionReceipt(
+        val durationMillis: Long,
+        val deadlineElapsedMillis: Long,
+        val sameOpening: Boolean = false,
+        val sharedGroupOpening: Boolean = false,
+    )
 
     fun extensionReceipt(packageName: String, sessionId: String, day: String, requestId: String): ExtensionReceipt? =
         synchronized(STORAGE_LIFECYCLE_LOCK) {

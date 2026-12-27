@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -27,6 +28,7 @@ open class ControlPanelView(
     palette: TargetUiColors,
     english: Boolean,
     private val fullPage: Boolean = true,
+    private val compact: Boolean = false,
 ) : LinearLayout(context) {
     val ui = ControlPanelStyle(context, palette, english)
     val statusView = ui.textView("", ControlPanelStyle.TextRole.LABEL)
@@ -52,16 +54,20 @@ open class ControlPanelView(
     private val headerScroll = CappedScrollView(context)
     private val actionScroll = CappedScrollView(context)
     private val bodyScroll = ScrollView(context)
+    private val bodyHost = FrameLayout(context)
+    private val pickerScroll = ScrollView(context).apply { visibility = GONE }
+    private val pinnedAction = FrameLayout(context).apply { visibility = GONE }
     private val bodyParams = ui.matchWrap()
     private var identityKey: Pair<String?, String?>? = null
 
     init {
         orientation = VERTICAL
         isClickable = true
-        val horizontal = ui.dp(18)
-        val vertical = ui.dp(12)
+        val shortWindow = resources.configuration.screenHeightDp in 1..420
+        val horizontal = ui.dp(if (compact && shortWindow) 12 else 18)
+        val vertical = ui.dp(if (compact && shortWindow) 6 else 12)
         setPadding(horizontal, vertical, horizontal, vertical)
-        background = ui.background(palette.surface, if (fullPage) 0f else 24f)
+        background = ui.background(palette.surface, if (fullPage) 0f else if (compact) 8f else 24f)
         if (fullPage) {
             ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
                 val safe = insets.getInsets(
@@ -76,7 +82,8 @@ open class ControlPanelView(
         val identity = LinearLayout(context).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(appIcon, LayoutParams(ui.dp(40), ui.dp(40)))
+            val iconSize = ui.dp(if (compact) 32 else 40)
+            addView(appIcon, LayoutParams(iconSize, iconSize))
             addView(LinearLayout(context).apply {
                 orientation = VERTICAL
                 setPadding(ui.dp(10), 0, ui.dp(8), 0)
@@ -86,7 +93,16 @@ open class ControlPanelView(
             addView(headerActions, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         }
         header.addView(identity, ui.matchWrap())
-        header.addView(titleView, ui.matchWrap(topMargin = 10, bottomMargin = 8))
+        if (compact) {
+            header.addView(divider(), LayoutParams(LayoutParams.MATCH_PARENT, ui.dp(1)).apply {
+                topMargin = ui.dp(if (shortWindow) 4 else 8)
+                bottomMargin = ui.dp(2)
+            })
+            titleView.textSize = if (shortWindow) 23f else 28f
+            body.addView(titleView, ui.matchWrap(topMargin = 8, bottomMargin = 6))
+        } else {
+            header.addView(titleView, ui.matchWrap(topMargin = 10, bottomMargin = 8))
+        }
         headerScroll.addView(header, ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         body.addView(descriptionView, ui.matchWrap(bottomMargin = 10))
         body.addView(usageRegion, ui.matchWrap(bottomMargin = 12))
@@ -97,15 +113,30 @@ open class ControlPanelView(
         }
         val actionContent = LinearLayout(context).apply {
             orientation = VERTICAL
+            if (compact) addView(divider(), LayoutParams(LayoutParams.MATCH_PARENT, ui.dp(1)))
             addView(feedbackView, ui.matchWrap(bottomMargin = 8))
             addView(actions, ui.matchWrap())
         }
         actionScroll.addView(actionContent, ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(headerScroll, ui.matchWrap())
-        addView(bodyScroll, bodyParams)
+        if (compact) {
+            bodyHost.addView(bodyScroll, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            bodyHost.addView(pickerScroll, FrameLayout.LayoutParams(
+                LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM,
+            ))
+            addView(bodyHost, bodyParams)
+            addView(pinnedAction, ui.matchWrap(topMargin = 4))
+        } else {
+            addView(bodyScroll, bodyParams)
+        }
         addView(actionScroll, ui.matchWrap(topMargin = 8))
         setAppIdentity(null)
         setUsageLines(emptyList())
+    }
+
+    private fun divider() = View(context).apply {
+        setBackgroundColor(ui.colors.outline)
+        importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
     fun setAppIdentity(packageName: String?, displayName: String? = null) {
@@ -155,6 +186,19 @@ open class ControlPanelView(
         body.addView(view, body.indexOfChild(descriptionView), params)
     }
 
+    internal fun setCompactExtensionControls(entry: View, selection: View) {
+        pinnedAction.removeAllViews()
+        pinnedAction.addView(entry, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        pickerScroll.removeAllViews()
+        pickerScroll.addView(selection, ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+    }
+
+    internal fun showCompactExtensionControls(entry: Boolean, selection: Boolean) {
+        pinnedAction.visibility = if (entry) VISIBLE else GONE
+        pickerScroll.visibility = if (selection) VISIBLE else GONE
+        bodyScroll.visibility = if (selection) GONE else VISIBLE
+    }
+
     private class UsageRegion(context: Context) : android.widget.FrameLayout(context) {
         var reserveHeight = false
         private var measuredWidthSpec: Int? = null
@@ -198,8 +242,9 @@ open class ControlPanelView(
         val available = (limit - paddingTop - paddingBottom - ui.dp(8)).coerceAtLeast(0)
         // Headers and actions can themselves scroll at large font sizes. Reserve room for the
         // middle section, and never give buttons a fixed text-clipping height.
-        headerScroll.maximumHeight = (available * .30f).toInt()
-        actionScroll.maximumHeight = (available * .45f).toInt()
+        val selecting = pickerScroll.visibility == VISIBLE
+        headerScroll.maximumHeight = (available * if (selecting) .20f else .30f).toInt()
+        actionScroll.maximumHeight = (available * if (selecting) .30f else .45f).toInt()
         // Mutate the installed parameters without requesting another traversal from onMeasure.
         bodyParams.height = LayoutParams.WRAP_CONTENT
         bodyParams.weight = 0f
@@ -208,6 +253,7 @@ open class ControlPanelView(
         if (mode == MeasureSpec.EXACTLY || measuredHeight > limit) {
             bodyParams.height = 0
             bodyParams.weight = 1f
+            bodyHost.forceLayout()
             bodyScroll.forceLayout()
             super.onMeasure(widthMeasureSpec, MeasureSpec.makeMeasureSpec(limit, MeasureSpec.EXACTLY))
         }

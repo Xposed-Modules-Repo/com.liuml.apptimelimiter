@@ -216,6 +216,18 @@ object ManagerUnlockSessionPolicy {
 }
 
 object ParentControlSessionPolicy {
+    /** Allows a read-only Provider probe when resuming the task covered by the confirmed page. */
+    fun isTaskRestrictionReturn(
+        resumedTask: Int,
+        coveredTask: Int,
+        pageVisible: Boolean,
+        pageKey: String?,
+        restriction: String?,
+        visibleRestriction: String,
+    ): Boolean = resumedTask >= 0 && resumedTask == coveredTask && pageVisible &&
+        !restriction.isNullOrBlank() && pageKey == "restriction:$restriction" &&
+        visibleRestriction == restriction
+
     fun ownsSessionUi(
         authenticationPending: Boolean,
         overrideAwaitingResume: Boolean,

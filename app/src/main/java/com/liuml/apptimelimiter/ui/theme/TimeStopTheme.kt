@@ -304,9 +304,9 @@ fun TimeStopTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             shapes = Shapes(
-                extraSmall = RoundedCornerShape(8.dp), small = RoundedCornerShape(12.dp),
-                medium = RoundedCornerShape(16.dp), large = RoundedCornerShape(20.dp),
-                extraLarge = RoundedCornerShape(24.dp),
+                extraSmall = RoundedCornerShape(4.dp), small = RoundedCornerShape(6.dp),
+                medium = RoundedCornerShape(8.dp), large = RoundedCornerShape(12.dp),
+                extraLarge = RoundedCornerShape(16.dp),
             ),
             typography = Typography(
                 headlineLarge = TextStyle(fontSize = 32.sp, lineHeight = 38.sp, fontWeight = FontWeight.Bold),

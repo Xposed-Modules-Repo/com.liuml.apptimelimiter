@@ -122,6 +122,20 @@ class ControlRuntimeStore(private val prefs: SharedPreferences, private val boot
         save(old.copy(state = machine.state()), transactionNow)
     }
 
+    /** Re-enter the restriction only for its exact owner after authority confirms no live allowance. */
+    fun reenterRestrictionAfterOverride(
+        token: ControlSessionToken,
+        incident: String,
+        now: Long,
+        allowanceExists: Boolean?,
+    ): Boolean = authority {
+        if (allowanceExists != false) return@authority false
+        val current = read(token, now) ?: return@authority false
+        if (current.incident != incident || current.state != ControlRuntimeState.OVERRIDE_ACTIVE)
+            return@authority false
+        transition(token, incident, ControlRuntimeState.EXECUTING_RESTRICTION, now)
+    }
+
     private fun readCurrent(pkg: String, now: Long): Record? = runCatching {
         if (database == null && prefs in poisoned) return null
         val json = JSONObject(prefs.getString(pkg, null) ?: return null)

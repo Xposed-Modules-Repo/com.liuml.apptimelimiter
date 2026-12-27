@@ -244,4 +244,23 @@ class LimitEnforcementPolicyTest {
         assertEquals(0L, expired.cooldownEndsAtMillis)
         assertEquals(LimitBlockReason.QUOTA, missing.reason)
     }
+
+    @Test fun quickRelaunchAfterVisibilityExitReevaluatesTheNewTask() {
+        assertEquals(ExitReentryPolicy.TaskResume.RECHECK_NEW_TASK,
+            ExitReentryPolicy.onTaskScopedExitResume(2051, 2053, null, 750L))
+        assertEquals(ExitReentryPolicy.TaskResume.UNCHANGED,
+            ExitReentryPolicy.onTaskScopedExitResume(2051, -1, null, 750L))
+    }
+
+    @Test fun lateActivityInExitingTaskRemainsGuardedAfterNewTaskTakesOver() {
+        assertEquals(ExitReentryPolicy.TaskResume.REJECT_EXITING_TASK,
+            ExitReentryPolicy.onTaskScopedExitResume(2051, 2051, 2_000L, 750L))
+        assertEquals(ExitReentryPolicy.TaskResume.REJECT_EXITING_TASK,
+            ExitReentryPolicy.onTaskScopedExitResume(null, 2051, 2_000L, 1_999L))
+        assertEquals(ExitReentryPolicy.TaskResume.UNCHANGED,
+            ExitReentryPolicy.onTaskScopedExitResume(null, 2051, 2_000L, 2_000L))
+        assertEquals(ExitReentryPolicy.TaskResume.UNCHANGED,
+            ExitReentryPolicy.onTaskScopedExitResume(null, 2053, null, 750L))
+    }
+
 }

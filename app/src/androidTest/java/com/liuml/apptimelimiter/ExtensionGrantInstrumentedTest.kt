@@ -332,10 +332,21 @@ class ExtensionGrantInstrumentedTest {
             val receipt = requireNotNull(repoB.opportunityReceipt(peer, round, day, "handoff-claim", boot))
 
             assertEquals(round, enter(packageName, "a", now + 6, round))
-            assertEquals(receipt, repository.activeExtensionForRound(packageName, round, boot, now + 7))
+            assertEquals(receipt.copy(sharedGroupOpening = true),
+                repository.activeExtensionForRound(packageName, round, boot, now + 7))
+            assertEquals(receipt.copy(sameOpening = true),
+                repoB.activeExtensionForRound(peer, round, boot, now + 7))
+            assertNull(repository.activeExtensionForRound("com.example.extensiongrant.stranger", round, boot, now + 7))
+            assertNull(repository.activeExtensionForRound(packageName, "wrong-round", boot, now + 7))
+            assertNull(repository.activeExtensionForRound(packageName, round, boot + 1, now + 7))
+            assertNull(repository.activeExtensionForRound(packageName, round, boot, receipt.deadlineElapsedMillis))
             assertNull(cooldown(a, now + 7))
             assertEquals(4, repository.extensionRemainingCount(packageName, day))
             assertTrue(requireNotNull(cooldown(a, receipt.deadlineElapsedMillis)).cooldownStarted)
+            val group = requireNotNull(repository.getGroup(groupId))
+            assertTrue(repository.saveGroup(group.copy(packageNames = setOf(peer))))
+            assertNull(repository.activeExtensionForRound(packageName, round, boot, now + 7))
+            assertNull(repoB.activeExtensionForRound(peer, round, boot, now + 7))
         } finally {
             repository.deleteGroup(groupId)
         }

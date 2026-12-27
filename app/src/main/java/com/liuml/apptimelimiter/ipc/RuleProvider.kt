@@ -1108,6 +1108,8 @@ class RuleProvider : ContentProvider() {
                             ruleRepository.activeExtensionForRound(pkg, round, boot, SystemClock.elapsedRealtime())?.let {
                                 putLong(RuleContract.KEY_EXTENSION_RECEIPT_MILLIS, it.durationMillis)
                                 putLong(RuleContract.KEY_EXTENSION_RECEIPT_DEADLINE, it.deadlineElapsedMillis)
+                                putBoolean(RuleContract.KEY_EXTENSION_RECEIPT_SAME_OPENING, it.sameOpening)
+                                putBoolean(RuleContract.KEY_EXTENSION_RECEIPT_SHARED_GROUP_OPENING, it.sharedGroupOpening)
                             }
                         }
                     }
@@ -1532,6 +1534,24 @@ class RuleProvider : ContentProvider() {
                     }
                 if (record.state == ControlRuntimeState.LIMIT_CLAIMED &&
                     !controlRuntime.transition(identity, record.incident, ControlRuntimeState.EXECUTING_RESTRICTION, now)) return denied("runtime_persist_failed")
+                if (record.state == ControlRuntimeState.OVERRIDE_ACTIVE && record.incident == incidentId &&
+                    identity.protectionMode == ProtectionMode.XPOSED
+                ) {
+                    // A natural deadline does not release the persisted UI owner. Only the same
+                    // session/incident may re-enter, and only after checking the durable allowance.
+                    val allowanceExists = ParentAuthStore.hasPackageAllowance(packageName, identity.ruleVersion,
+                        identity.groupVersion, identity.modeGeneration, now)
+                    if (allowanceExists == false) {
+                        if (!controlRuntime.reenterRestrictionAfterOverride(identity, record.incident, now, allowanceExists))
+                            return denied("runtime_persist_failed")
+                        ParentAuthStore.retireChallengesForEndedOverride(
+                            TemporaryOverrideIdentity(packageName, identity.sessionId, identity.ruleVersion,
+                                identity.groupVersion, identity.modeGeneration), record.incident,
+                        )
+                        diagnosticParentAuth(appContext, ruleRepository.getGlobalSettings().diagnosticsEnabled,
+                            packageName, "PARENT_AUTH_RESTRICTION_REENTERED", "reason=allowance_ended")
+                    }
+                }
                 val current = controlRuntime.read(identity, now) ?: return denied("runtime_unavailable")
                 if (current.state == ControlRuntimeState.EXECUTING_RESTRICTION &&
                     !controlRuntime.transition(identity, record.incident, ControlRuntimeState.RESTRICTION_VISIBLE, now)) return denied("runtime_persist_failed")
@@ -1660,12 +1680,22 @@ class RuleProvider : ContentProvider() {
                     protectionModeGeneration = settings.protectionModeGeneration,
                 )
                 val nowMillis = System.currentTimeMillis()
+                val nowElapsed = SystemClock.elapsedRealtime()
+                when (ParentAuthStore.quotaAvailableForNewChallenge(nowMillis, nowElapsed)) {
+                    false -> return denied("parent_daily_limit_reached")
+                    null -> return denied("parent_quota_unavailable")
+                    true -> Unit
+                }
                 val token = generateBreakSessionToken()
                 val runtimeIdentity = runtimeToken(ruleRepository, packageName, sessionId)
                 val runtime = controlRuntime.claim(runtimeIdentity, incidentId, SystemClock.elapsedRealtime())
                     ?: return denied("control_session_owned")
                 if (!controlRuntime.transition(runtimeIdentity, runtime.incident,
-                        ControlRuntimeState.WAITING_PARENT_AUTH, SystemClock.elapsedRealtime())) return denied("runtime_auth_transition_failed")
+                        ControlRuntimeState.WAITING_PARENT_AUTH, SystemClock.elapsedRealtime())) {
+                    diagnosticParentAuth(appContext, settings.diagnosticsEnabled, packageName,
+                        "PARENT_AUTH_TRANSITION_REJECTED", "state=${runtime.state.name}; sameIncident=${runtime.incident == incidentId}")
+                    return denied("runtime_auth_transition_failed")
+                }
                 val challenge = ParentAuthStore.issue(
                     token = token,
                     identity = identity,
@@ -2196,7 +2226,11 @@ class RuleProvider : ContentProvider() {
         val currentRecord = db.transaction { db.preOpenGate(token, SystemClock.elapsedRealtime(), authority.boot) }
             ?: return gateResponse(ControlActionResult.EXPIRED)
         if (method == RuleContract.METHOD_GET_PRE_OPEN_GATE) {
-            // Includes a completed action and duration for both versions; never consumes or claims.
+            // Completed admissions still need to be observable. A pending ticket whose current
+            // hard constraints changed goes back through the opening rules.
+            if (currentRecord.completedAction == null && authority.failure in
+                setOf(ControlActionResult.STATE_CHANGED, ControlActionResult.QUOTA_EXHAUSTED)
+            ) return gateResponse(ControlActionResult.STATE_CHANGED)
             return gateTicket(currentRecord, authority, db, ctx)
         }
         if (!manager && authority.identity.protectionMode != ProtectionMode.XPOSED.name)

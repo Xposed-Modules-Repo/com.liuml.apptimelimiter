@@ -879,6 +879,10 @@ class ForegroundControlCoordinator(
         if (destroyed || targetPackage.isBlank()) return false
         val nowElapsed = SystemClock.elapsedRealtime()
         val pending = pendingBreakPageAttempt
+        if (pending?.attemptId == attemptId && nowElapsed >= pending.requestedAtElapsedMillis + BREAK_PAGE_CONFIRM_TIMEOUT_MILLIS) {
+            log(targetPackage, "NON_ROOT_BREAK_PAGE_CONFIRM_LATE", "reason=deadline_elapsed", "WARN")
+            return false
+        }
         val confirmation = NonRootUiExecutionPolicy.classifyConfirmation(
             pendingAttemptId = pending?.attemptId,
             pendingPackageName = pending?.packageName,
@@ -888,7 +892,7 @@ class ForegroundControlCoordinator(
         if (confirmation != BreakPageConfirmation.MATCHED) {
             log(
                 targetPackage,
-                "NON_ROOT_PENDING_ACTION_CANCELLED",
+                "NON_ROOT_BREAK_PAGE_CONFIRM_LATE",
                 "stage=break_page_confirmation, confirmation=$confirmation, " +
                     "attempt=${attemptId.take(12)}, pending=${pending?.attemptId?.take(12).orEmpty()}",
                 "WARN",
@@ -1390,6 +1394,7 @@ class ForegroundControlCoordinator(
                 0L,
             )
         }
+        val resumingExtension = window?.sameOpening == true && window.deadlineElapsedMillis > nowElapsed
         val sessionExtension = if (window == null) repository.grantedExtensionMillis(packageName, session.sessionId) else 0L
         val appReminderUsed = maxOf(
             systemSummaries[packageName]?.durationMillis ?: 0L,
@@ -1466,7 +1471,7 @@ class ForegroundControlCoordinator(
                     .dailyLaunchCount(packageName, LocalDate.now())
             }.getOrDefault(DailyLaunchCountPolicy.UNKNOWN)
         } else DailyLaunchCountPolicy.UNKNOWN
-        val alreadyAdmitted = hasNonRootDailyLaunchAdmission(packageName, session.sessionId, detectedAtMillis,
+        val alreadyAdmitted = resumingExtension || hasNonRootDailyLaunchAdmission(packageName, session.sessionId, detectedAtMillis,
             rule.version, settings.protectionModeGeneration, LocalDate.now())
         val snapshot = NonRootRuleSnapshot(
             scheduleBlocked = constraints.isNotEmpty() && !scheduleDecision.allowed,
@@ -1515,6 +1520,7 @@ class ForegroundControlCoordinator(
             // Direct admission resolves the receipt before checking the cap. Already-admitted
             // sessions may display a full counter without applying it again as a restriction.
             decision = NonRootRuleEvaluator.evaluate(snapshot, checkDailyLaunch = rule.preOpenGateEnabled && !alreadyAdmitted),
+            resumingExtension = resumingExtension,
             scheduleNextTransitionMillis = scheduleDecision.millisUntilTransition(
                 scheduleNow,
             ),
@@ -1586,7 +1592,7 @@ class ForegroundControlCoordinator(
         ensureLaunchRecorded(
             packageName = result.packageName,
             evaluatedSession = result.session,
-            usageStatsEnabled = result.settings.usageStatsEnabled,
+            usageStatsEnabled = result.settings.usageStatsEnabled && !result.resumingExtension,
         )
         log(
             result.packageName,
@@ -1634,7 +1640,7 @@ class ForegroundControlCoordinator(
         when (result.decision.blockingReason) {
             null -> {
                 if (result.rule.enabled && result.rule.dailyLaunchLimitEnabled && result.group == null &&
-                    !result.rule.preOpenGateEnabled &&
+                    !result.rule.preOpenGateEnabled && !result.resumingExtension &&
                     !hasNonRootDailyLaunchAdmission(result.packageName, result.session.sessionId,
                         result.foregroundDetectedAtMillis, result.rule.version, result.settings.protectionModeGeneration, LocalDate.now())
                 ) {
@@ -1644,7 +1650,7 @@ class ForegroundControlCoordinator(
                 clearActiveRestriction(result.packageName, "restriction_released")
                 if (
                     (result.group?.preOpenGateEnabled ?: result.rule.preOpenGateEnabled) &&
-                    !result.session.planPromptHandled &&
+                    !result.session.planPromptHandled && !result.resumingExtension &&
                     !uiState.isRestrictionUi &&
                     !runtimeStore.hasActiveRestriction(result.packageName)
                 ) {
@@ -3423,6 +3429,7 @@ class ForegroundControlCoordinator(
         }
         val english = isEnglish(result.settings)
         val attemptId = UUID.randomUUID().toString()
+        val requestElapsed = SystemClock.elapsedRealtime()
         val intent = Intent(appContext, LimitBlockActivity::class.java).apply {
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -3433,6 +3440,7 @@ class ForegroundControlCoordinator(
             putExtra(LimitBlockActivity.EXTRA_TARGET_PACKAGE, result.packageName)
             putExtra(LimitBlockActivity.EXTRA_BREAK_SESSION_TOKEN, token)
             putExtra(LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID, attemptId)
+            putExtra(LimitBlockActivity.EXTRA_VISIBILITY_DEADLINE, requestElapsed + BREAK_PAGE_CONFIRM_TIMEOUT_MILLIS)
             putExtra(LimitBlockActivity.EXTRA_RULE_VERSION, result.rule.version)
             putExtra(LimitBlockActivity.EXTRA_GROUP_VERSION, result.group?.version ?: 0L)
             // Same fingerprints the Hook sends: without them the page compares its version-domain
@@ -3495,7 +3503,7 @@ class ForegroundControlCoordinator(
         val attempt = BreakPageAttempt(
             attemptId = attemptId,
             packageName = result.packageName,
-            requestedAtElapsedMillis = SystemClock.elapsedRealtime(),
+            requestedAtElapsedMillis = requestElapsed,
             foregroundGeneration = foregroundExecutionSnapshot?.generation ?: -1L,
         )
         pendingBreakPageAttempt = attempt
@@ -3586,7 +3594,7 @@ class ForegroundControlCoordinator(
                         stage = "foreground_confirmation_timeout",
                     )
                 },
-                BREAK_PAGE_CONFIRM_TIMEOUT_MILLIS,
+                (requestElapsed + BREAK_PAGE_CONFIRM_TIMEOUT_MILLIS - SystemClock.elapsedRealtime()).coerceAtLeast(0L),
             )
             true
         } catch (error: Throwable) {
@@ -3674,17 +3682,18 @@ class ForegroundControlCoordinator(
         fun canExtend(): Boolean = restrictionExtensionAction(result, cooldownEnd).enabled
         // Defined as a lambda because click callbacks may finish after another window replaced this panel.
         val refreshControls: () -> Unit = {
-            panel.update(if (english) "Usage paused" else "使用已暂停",
-                when (result.decision.blockingReason) {
-                    NonRootBlockReason.SCHEDULE -> if (english) "Outside available hours" else "当前不在可用时段"
-                    NonRootBlockReason.COOLDOWN -> if (english) "Cooldown is active; allowances and schedules will be rechecked after it ends." else "冷却尚未结束；结束后仍需重新检查额度和可用时段。"
-                    else -> result.decision.reachedKinds.joinToString("\n") { kind ->
-                        com.liuml.apptimelimiter.core.RestrictionReason.values().firstOrNull { it.quotaKind == kind }
-                            ?.let { com.liuml.apptimelimiter.core.RestrictionReasonText.label(it, english) }.orEmpty()
-                    }
-                },
-                result.settings.childLockEnabled,
-                false, busy)
+            val copy = com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy.copy(
+                result.decision.restrictionSnapshot, null,
+                if (english) "Usage paused" else "使用已暂停",
+                if (english) "Close this window to leave the restricted app." else "可关闭小窗离开受限应用。",
+                english,
+            )
+            val snapshot = result.decision.restrictionSnapshot
+            val extra = snapshot.limitReason?.alsoActive.orEmpty().joinToString("\n") {
+                com.liuml.apptimelimiter.core.RestrictionReasonText.label(it, english)
+            }
+            panel.setRestrictionDetails(extra.takeIf(String::isNotBlank))
+            panel.update(copy.title, copy.message, result.settings.childLockEnabled, false, busy)
             extensionFlow?.refresh()
         }
         panel = com.liuml.apptimelimiter.ui.WindowRestrictionPanel(service,
@@ -3851,15 +3860,17 @@ class ForegroundControlCoordinator(
             "stage=$stage manufacturer=${Build.MANUFACTURER} detail=${detail.take(240)}",
             "ERROR",
         )
-        if (!shouldNotify) return
+        val explicitAssociationDenial = stage == BreakPageCompatibilityStage.START_EXCEPTION &&
+            (detail.contains("关联启动") || detail.contains("associated startup", ignoreCase = true))
+        if (!shouldNotify || !explicitAssociationDenial) return
         statusRepository.markBreakPageGuidanceShown()
         suppressNextGenericBreakPageToast = true
         Toast.makeText(
             service,
             if (isEnglish(settings)) {
-                "The restriction page may be blocked. Check background pop-up permission in Time Stop settings."
+                "The system blocked the restriction page. Check the associated startup permission."
             } else {
-                "独立限制页可能被系统拦截，请在时停设置中检查后台弹出权限"
+                "系统拦截了限制页，请检查关联启动权限"
             },
             Toast.LENGTH_LONG,
         ).show()
@@ -3871,8 +3882,8 @@ class ForegroundControlCoordinator(
         stage: String,
         retry: Boolean = true,
         showToast: Boolean = true,
-        toastEnglish: String = "Unable to open the restriction page. Close the target window manually and check background pop-up permission.",
-        toastChinese: String = "无法打开限制页，请手动关闭目标窗口，并检查后台弹出权限。",
+        toastEnglish: String = "Unable to open the restriction page. Close the target window manually.",
+        toastChinese: String = "无法打开限制页，请手动关闭目标窗口。",
     ) {
         if (!mayExecuteDisruptiveAction(packageName, "target_exit_fallback:$stage")) return
         val shouldShowToast = showToast && !suppressNextGenericBreakPageToast
@@ -3898,8 +3909,8 @@ class ForegroundControlCoordinator(
         if (shouldShowToast) {
             Toast.makeText(
                 service,
-                if (isEnglish(settings)) "Unable to close the target window safely. Close it manually and check background pop-up permission."
-                else "无法安全关闭目标窗口，请手动关闭，并检查后台弹出权限。不会退出其他应用。",
+                if (isEnglish(settings)) "Unable to close the target window safely. Close it manually."
+                else "无法安全关闭目标窗口，请手动关闭。不会退出其他应用。",
                 Toast.LENGTH_LONG,
             ).show()
         }
@@ -4329,6 +4340,7 @@ class ForegroundControlCoordinator(
         val group: AppGroup?,
         val session: NonRootSessionState,
         val decision: NonRootRuleDecision,
+        val resumingExtension: Boolean,
         val scheduleNextTransitionMillis: Long?,
         val scheduleTransitionAt: Long?,
         val scheduleIncidentToken: String,

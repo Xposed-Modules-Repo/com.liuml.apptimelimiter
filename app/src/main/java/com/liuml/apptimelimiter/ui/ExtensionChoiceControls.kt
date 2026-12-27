@@ -194,21 +194,20 @@ private class ExtensionEntryButton(
     private val entryBackground = ExtensionEntryBackground(ui)
 
     init {
-        text = ui.text("延时", "Extend")
+        text = ui.text("选择延时", "Choose extension")
         isAllCaps = false
         gravity = Gravity.CENTER
         typeface = Typeface.DEFAULT_BOLD
-        setSingleLine(true)
-        setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, TypedValue.COMPLEX_UNIT_SP)
+        setSingleLine(false)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        minHeight = ui.dp(48)
+        minimumHeight = ui.dp(48)
         setTextColor(labelColor)
-        setPadding(ui.dp(7), ui.dp(7), ui.dp(7), ui.dp(7))
+        setPadding(ui.dp(12), ui.dp(9), ui.dp(12), ui.dp(13))
         background = RippleDrawable(
             ColorStateList.valueOf(ColorUtils.setAlphaComponent(labelColor, 64)),
             entryBackground,
-            InsetDrawable(GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.WHITE)
-            }, ui.dp(6)),
+            ui.background(Color.WHITE, 6f),
         )
         stateListAnimator = null
         backgroundTintList = null
@@ -237,35 +236,27 @@ private class ExtensionEntryButton(
 
 private class ExtensionEntryBackground(ui: ControlPanelStyle) : Drawable() {
     var deadlineElapsed: Long? = null
-    private val ringBounds = RectF()
-    private val ringInset = ui.dp(4).toFloat()
-    private val fillInset = ui.dp(6).toFloat()
-    private val surface = ColorUtils.setAlphaComponent(ui.colors.surface, 255)
-    private val ringColor = if (ColorUtils.calculateContrast(Color.WHITE, surface) >=
-        ColorUtils.calculateContrast(Color.BLACK, surface)) Color.WHITE else Color.BLACK
-    private val ringTrack = ColorUtils.setAlphaComponent(ringColor, 70)
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ui.colors.primary }
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = ui.dp(2).toFloat()
-        strokeCap = Paint.Cap.ROUND
-    }
+    private val area = RectF()
+    private val radius = ui.dp(6).toFloat()
+    private val margin = ui.dp(7).toFloat()
+    private val trackHeight = ui.dp(2).toFloat()
+    private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ui.colors.primary }
+    private val progressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = ui.colors.onPrimary }
     private val frame = Runnable { invalidateSelf() }
 
     override fun draw(canvas: Canvas) {
         val remaining = (deadlineElapsed ?: return) - SystemClock.elapsedRealtime()
         if (remaining <= 0L) return
-        ringBounds.set(bounds)
-        ringBounds.inset(fillInset, fillInset)
-        canvas.drawOval(ringBounds, fillPaint)
-        ringBounds.inset(ringInset - fillInset, ringInset - fillInset)
-        val progress = (remaining.toFloat() / ExtensionOpportunity.ENTRY_MILLIS).coerceIn(0f, 1f)
-        ringPaint.color = ringTrack
-        canvas.drawOval(ringBounds, ringPaint)
-        if (progress > 0f) {
-            ringPaint.color = ringColor
-            canvas.drawArc(ringBounds, -90f, 360f * progress, false, ringPaint)
-        }
+        area.set(bounds)
+        canvas.drawRoundRect(area, radius, radius, fill)
+        val width = (area.width() - 2f * margin).coerceAtLeast(0f)
+        val y = area.bottom - margin
+        val left = area.left + margin
+        val fraction = (remaining.toFloat() / ExtensionOpportunity.ENTRY_MILLIS).coerceIn(0f, 1f)
+        progressPaint.alpha = 85
+        canvas.drawRect(left, y, left + width, y + trackHeight, progressPaint)
+        progressPaint.alpha = 255
+        canvas.drawRect(left, y, left + width * fraction, y + trackHeight, progressPaint)
         unscheduleSelf(frame)
         scheduleSelf(frame, SystemClock.uptimeMillis() + 16L)
     }

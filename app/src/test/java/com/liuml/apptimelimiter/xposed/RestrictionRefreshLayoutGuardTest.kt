@@ -9,9 +9,10 @@ class RestrictionRefreshLayoutGuardTest {
         .map { File(it, "app/src/main/java/com/liuml/apptimelimiter/$path") }
         .first { it.isFile }.readText()
 
-    @Test fun restrictionSliderPrecedesVariableUsageRows() {
+    @Test fun restrictionSliderHasItsOwnLayoutAwayFromVariableUsageRows() {
         assertTrue("Usage changes must not move the slider's origin",
-            "content.addBeforeUsage(controls.selection" in source("ui/WindowRestrictionPanel.kt"))
+            "content.setCompactExtensionControls(controls.entry, controls.selection)" in source("ui/WindowRestrictionPanel.kt") &&
+                "pickerScroll.addView(selection" in source("ui/ControlPanelView.kt"))
     }
 
     @Test fun compatibilityPageUsesTheSameReservedUsageRegion() {

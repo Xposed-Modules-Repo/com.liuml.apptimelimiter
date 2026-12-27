@@ -34,6 +34,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.CustomAccessibilityAction
@@ -53,6 +55,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -83,9 +90,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
 import com.liuml.apptimelimiter.ui.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -1772,9 +1779,16 @@ private fun TimeLimiterScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
+            Column(
+                Modifier.fillMaxWidth().windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                ),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = 16.dp, end = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
                         Text(
                             when (selectedSection) {
                                 MainSection.HOME -> "时停"
@@ -1782,7 +1796,7 @@ private fun TimeLimiterScreen(
                                 MainSection.GROUPS -> "应用分组"
                                 MainSection.STATS -> "使用统计"
                             },
-                            fontWeight = FontWeight.SemiBold,
+                            style = MaterialTheme.typography.titleLarge,
                         )
                         Text(
                             when (selectedSection) {
@@ -1795,50 +1809,15 @@ private fun TimeLimiterScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                ),
-                actions = {
                     TextButton(onClick = { showSettings = true }) {
                         FunctionIcon("settings", Modifier.size(20.dp))
                         Spacer(Modifier.size(6.dp))
                         Text("设置")
                     }
-                },
-            )
-        },
-        bottomBar = {
-            NavigationBar(containerColor = MaterialTheme.colorScheme.surface, tonalElevation = 0.dp) {
-                MainSection.entries.forEach { section ->
-                    val selected = selectedSection == section
-                    NavigationBarItem(
-                        selected = selected,
-                        colors = androidx.compose.material3.NavigationBarItemDefaults.colors(
-                            selectedIconColor = MaterialTheme.colorScheme.primary,
-                            selectedTextColor = MaterialTheme.colorScheme.primary,
-                            indicatorColor = Color.Transparent,
-                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                        onClick = {
-                            selectedSection = section
-                            usageRevision++
-                        },
-                        icon = {
-                            FunctionIcon(
-                                when (section) {
-                                    MainSection.HOME -> "home"
-                                    MainSection.APPS -> "apps"
-                                    MainSection.GROUPS -> "groups"
-                                    MainSection.STATS -> "stats"
-                                },
-                                tint = if (selected) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                        label = { Text(section.label) },
-                    )
+                }
+                XingzhouNavigation(selectedSection) { section ->
+                    selectedSection = section
+                    usageRevision++
                 }
             }
         },
@@ -2542,59 +2521,10 @@ private fun TimeLimiterScreen(
                 AppLocaleController.resolvedLanguage(context, currentSettings.languageMode) == SupportedLanguage.ENGLISH,
             )
         }
-        AlertDialog(
-            onDismissRequest = { backupPreview = null },
-            title = {
-                Text(localizedText(context, "导入配置预览", "Import configuration preview"))
-            },
-            text = {
-                Column(
-                    modifier = Modifier.heightIn(max = 480.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        localizedText(
-                            context,
-                            "来源：${preview.backup.sourceVersionName} (${preview.backup.sourceVersionCode})",
-                            "Source: ${preview.backup.sourceVersionName} (${preview.backup.sourceVersionCode})",
-                        ),
-                    )
-                    Text(
-                        localizedText(
-                            context,
-                            "应用规则 ${preview.backup.rules.size} 项 · 分组 ${preview.backup.groups.size} 个",
-                            "${preview.backup.rules.size} app rules · ${preview.backup.groups.size} groups",
-                        ),
-                    )
-                    Text(
-                        localizedText(
-                            context,
-                            "已安装 ${preview.installedRuleCount} 项 · 待安装 ${preview.missingRulePackages.size} 项",
-                            "${preview.installedRuleCount} installed · ${preview.missingRulePackages.size} waiting for installation",
-                        ),
-                    )
-                    Text(
-                        localizedText(
-                            context,
-                            "将替换本机 ${preview.existingRuleCount} 项已保存规则和 ${preview.existingGroupCount} 个分组。管控锁和当前保护方式不会改变。",
-                            "This replaces ${preview.existingRuleCount} saved rules and ${preview.existingGroupCount} groups. Control Lock and the current protection mode will not change.",
-                        ),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    com.liuml.apptimelimiter.backup.PortableBackupDiffView(preview, currentSettings.languageMode)
-                    if (backupPreviewStale) {
-                        Text(previewWording.error("stale_preview"), color = MaterialTheme.colorScheme.error)
-                    }
-                    TextButton(onClick = {
-                        screenScope.launch {
-                            val refreshed = withContext(Dispatchers.IO) { portableBackupRepository.preview(preview.backup) }
-                            refreshed.onSuccess { backupPreview = it; backupPreviewStale = false }
-                                .onFailure { Toast.makeText(context, previewWording.text("刷新失败：", "Refresh failed: ") + previewWording.error(it.message.orEmpty()), Toast.LENGTH_LONG).show() }
-                        }
-                    }) { Text(previewWording.text("刷新预览", "Refresh preview")) }
-                }
-            },
-            confirmButton = {
+        XingzhouInfoSheet(
+            title = localizedText(context, "导入配置预览", "Import configuration preview"),
+            onDismiss = { backupPreview = null },
+            actions = {
                 Button(
                     enabled = !backupPreviewStale,
                     onClick = {
@@ -2642,13 +2572,52 @@ private fun TimeLimiterScreen(
                 ) {
                     Text(localizedText(context, "替换并导入", "Replace and import"))
                 }
-            },
-            dismissButton = {
                 TextButton(onClick = { backupPreview = null }) {
                     Text(localizedText(context, "取消", "Cancel"))
                 }
             },
-        )
+        ) {
+            Text(
+                localizedText(
+                    context,
+                    "来源：${preview.backup.sourceVersionName} (${preview.backup.sourceVersionCode})",
+                    "Source: ${preview.backup.sourceVersionName} (${preview.backup.sourceVersionCode})",
+                ),
+            )
+            Text(
+                localizedText(
+                    context,
+                    "应用规则 ${preview.backup.rules.size} 项 · 分组 ${preview.backup.groups.size} 个",
+                    "${preview.backup.rules.size} app rules · ${preview.backup.groups.size} groups",
+                ),
+            )
+            Text(
+                localizedText(
+                    context,
+                    "已安装 ${preview.installedRuleCount} 项 · 待安装 ${preview.missingRulePackages.size} 项",
+                    "${preview.installedRuleCount} installed · ${preview.missingRulePackages.size} waiting for installation",
+                ),
+            )
+            Text(
+                localizedText(
+                    context,
+                    "将替换本机 ${preview.existingRuleCount} 项已保存规则和 ${preview.existingGroupCount} 个分组。管控锁和当前保护方式不会改变。",
+                    "This replaces ${preview.existingRuleCount} saved rules and ${preview.existingGroupCount} groups. Control Lock and the current protection mode will not change.",
+                ),
+                color = MaterialTheme.colorScheme.error,
+            )
+            com.liuml.apptimelimiter.backup.PortableBackupDiffView(preview, currentSettings.languageMode)
+            if (backupPreviewStale) {
+                Text(previewWording.error("stale_preview"), color = MaterialTheme.colorScheme.error)
+            }
+            TextButton(onClick = {
+                screenScope.launch {
+                    val refreshed = withContext(Dispatchers.IO) { portableBackupRepository.preview(preview.backup) }
+                    refreshed.onSuccess { backupPreview = it; backupPreviewStale = false }
+                        .onFailure { Toast.makeText(context, previewWording.text("刷新失败：", "Refresh failed: ") + previewWording.error(it.message.orEmpty()), Toast.LENGTH_LONG).show() }
+                }
+            }) { Text(previewWording.text("刷新预览", "Refresh preview")) }
+        }
     }
 
     pendingMissingBackupRuleDelete?.let { packageName ->
@@ -3832,6 +3801,48 @@ private enum class MainSection(val label: String) {
 }
 
 @Composable
+private fun XingzhouNavigation(selectedSection: MainSection, onSelect: (MainSection) -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Column {
+            Row(Modifier.fillMaxWidth().selectableGroup().padding(horizontal = 8.dp)) {
+                MainSection.entries.forEach { section ->
+                    val selected = selectedSection == section
+                    Column(
+                        Modifier.weight(1f).selectable(
+                            selected = selected,
+                            role = androidx.compose.ui.semantics.Role.Tab,
+                            onClick = { onSelect(section) },
+                        ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 2.dp, vertical = 7.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                section.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            )
+                        }
+                        HorizontalDivider(
+                            modifier = Modifier.fillMaxWidth(.68f),
+                            thickness = 2.dp,
+                            color = if (selected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                        )
+                    }
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun HomeDashboard(
     modifier: Modifier,
     protection: ProtectionPresentationSnapshot,
@@ -3870,18 +3881,26 @@ private fun HomeDashboard(
                 onClick = onOpenPomodoro,
             )
         }
+        item {
+            DashboardActionCard(
+                iconKey = "apps",
+                title = "管理应用",
+                description = "选择需要管控的应用并设置时间限制",
+                onClick = onManageApps,
+            )
+        }
         if (statsEnabled && !usageAccessGranted) {
             item {
                 UsageAccessCard(onRequestUsageAccess)
             }
         }
         item {
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 DashboardMetricCard(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     iconKey = "timer",
                     symbolColor = MaterialTheme.colorScheme.tertiary,
                     value = formatDashboardDuration(todayTotalMillis),
@@ -3889,7 +3908,7 @@ private fun HomeDashboard(
                     onClick = onOpenStats,
                 )
                 DashboardMetricCard(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                     iconKey = "apps",
                     symbolColor = MaterialTheme.colorScheme.primary,
                     value = "$enabledCount 个",
@@ -3911,14 +3930,6 @@ private fun HomeDashboard(
         }
         item {
             DashboardActionCard(
-                iconKey = "apps",
-                title = "管理应用",
-                description = "选择需要管控的应用并设置时间限制",
-                onClick = onManageApps,
-            )
-        }
-        item {
-            DashboardActionCard(
                 iconKey = "stats",
                 title = "使用统计",
                 description = "查看各应用今天的使用时长记录",
@@ -3926,27 +3937,24 @@ private fun HomeDashboard(
             )
         }
         item {
-            Row(
+            FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 OutlinedButton(
                     onClick = onOpenGuide,
-                    modifier = Modifier.weight(1f),
                 ) {
                     FunctionIcon("help", Modifier.size(20.dp)); Spacer(Modifier.size(6.dp))
                     Text(
                         localizedText(context, "使用指南", "User guide"),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 OutlinedButton(
                     onClick = onOpenLogs,
-                    modifier = Modifier.weight(1f),
                 ) {
                     FunctionIcon("history", Modifier.size(20.dp)); Spacer(Modifier.size(6.dp))
-                    Text("诊断日志", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text("诊断日志")
                 }
             }
         }
@@ -4038,32 +4046,8 @@ private fun DashboardMetricCard(
     label: String,
     onClick: () -> Unit,
 ) {
-    Card(
-        modifier = modifier.heightIn(min = 176.dp).clickable(onClick = onClick),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        ),
-        shape = RoundedCornerShape(24.dp),
-    ) {
-        Column(
-            modifier = Modifier.padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) {
-            FunctionIcon(iconKey, tint = symbolColor)
-            Text(
-                value,
-                style = MaterialTheme.typography.headlineMedium,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                label,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
+    XingzhouDashboardRow(modifier, iconKey, symbolColor, label, onClick) {
+        Text(value, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -4074,30 +4058,39 @@ private fun DashboardActionCard(
     description: String,
     onClick: () -> Unit,
 ) {
+    XingzhouDashboardRow(Modifier.fillMaxWidth(), iconKey, MaterialTheme.colorScheme.primary, title, onClick) {
+        Text(description, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun XingzhouDashboardRow(
+    modifier: Modifier,
+    iconKey: String,
+    tint: Color,
+    title: String,
+    onClick: () -> Unit,
+    supporting: @Composable () -> Unit,
+) {
     Surface(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        shape = RoundedCornerShape(22.dp),
+        modifier = modifier.clickable(role = androidx.compose.ui.semantics.Role.Button, onClick = onClick),
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.small,
     ) {
-        Row(
-            modifier = Modifier.padding(20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp),
-        ) {
-            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(12.dp)) {
-                Box(Modifier.size(46.dp), contentAlignment = Alignment.Center) {
-                    FunctionIcon(iconKey, modifier = Modifier.size(27.dp))
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                FunctionIcon(iconKey, Modifier.size(24.dp), tint)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    supporting()
                 }
+                FunctionIcon("chevron", Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            Column(Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text(
-                    description,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            FunctionIcon("chevron", Modifier.size(18.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
     }
 }
@@ -8430,6 +8423,36 @@ private fun DonationDialog(
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun XingzhouInfoSheet(
+    title: String,
+    onDismiss: () -> Unit,
+    actions: @Composable () -> Unit,
+    body: @Composable () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(Modifier.fillMaxWidth().heightIn(max = 560.dp).padding(horizontal = 20.dp)) {
+            Column(
+                Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(title, style = MaterialTheme.typography.headlineSmall)
+                HorizontalDivider()
+                body()
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) { actions() }
+        }
+    }
+}
+
 @Composable
 private fun AboutDialog(
     onDismiss: () -> Unit,
@@ -8443,23 +8466,18 @@ private fun AboutDialog(
         return
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("关于时停") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
-                Text("Android / LSPosed 应用前台使用时长限制模块。")
-                Text("每轮使用上限、每日累计、每周可用时段和到限后冷却可以组合使用。")
-                Text("反馈邮箱：${FeedbackSender.EMAIL}")
-                TextButton(onClick = onOpenRepository) { Text("打开 GitHub 项目主页") }
-                TextButton(onClick = onJoinQqGroup) { Text("加入 QQ 群：$QQ_GROUP_NUMBER") }
-                TextButton(onClick = onFeedback) { Text("发送问题反馈") }
-                TextButton(onClick = { showSoftwareNotice = true }) { Text("查看软件声明") }
-            }
-        },
-        confirmButton = { Button(onClick = onDismiss) { Text("关闭") } },
-    )
+    XingzhouInfoSheet(title = "关于时停", onDismiss = onDismiss, actions = {
+        Button(onClick = onDismiss) { Text("关闭") }
+    }) {
+        Text("版本 ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+        Text("Android / LSPosed 应用前台使用时长限制模块。")
+        Text("每轮使用上限、每日累计、每周可用时段和到限后冷却可以组合使用。")
+        Text("反馈邮箱：${FeedbackSender.EMAIL}")
+        TextButton(onClick = onOpenRepository) { Text("打开 GitHub 项目主页") }
+        TextButton(onClick = onJoinQqGroup) { Text("加入 QQ 群：$QQ_GROUP_NUMBER") }
+        TextButton(onClick = onFeedback) { Text("发送问题反馈") }
+        TextButton(onClick = { showSoftwareNotice = true }) { Text("查看软件声明") }
+    }
 }
 
 @Composable
@@ -9168,14 +9186,14 @@ private fun EffectiveRuleSummary(
 
 @Composable
 private fun GroupMemberDetailsDialog(app: InstalledApp, group: AppGroup, onDismiss: () -> Unit, onEditGroup: () -> Unit) {
-    AlertDialog(onDismissRequest = onDismiss, title = { Text(app.label) }, text = {
-        Column(Modifier.heightIn(max = 560.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(app.packageName, style = MaterialTheme.typography.bodySmall)
-            EffectiveRuleSummary(app.packageName)
-            Text("此应用属于「${group.name}」。修改分组规则会影响组内成员；移出后按个人规则原有启用状态恢复，递减的每日开关和手动暂停仍保留。")
-        }
-    }, confirmButton = { TextButton(onClick = onEditGroup) { Text("编辑分组规则") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("关闭") } })
+    XingzhouInfoSheet(title = app.label, onDismiss = onDismiss, actions = {
+        Button(onClick = onEditGroup) { Text("编辑分组规则") }
+        TextButton(onClick = onDismiss) { Text("关闭") }
+    }) {
+        Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+        EffectiveRuleSummary(app.packageName)
+        Text("此应用属于「${group.name}」。修改分组规则会影响组内成员；移出后按个人规则原有启用状态恢复，递减的每日开关和手动暂停仍保留。")
+    }
 }
 
 @Composable

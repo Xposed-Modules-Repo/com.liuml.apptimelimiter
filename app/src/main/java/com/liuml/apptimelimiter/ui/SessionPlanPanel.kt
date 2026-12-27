@@ -62,7 +62,7 @@ class SessionPlanPanel(
     private val groupUsagePending: Boolean = false,
     private val onRetryGroupUsage: (() -> Unit)? = null,
     extensionChoiceEnabled: Boolean? = null,
-) : ControlPanelView(context, colors, english, fullPage) {
+) : ControlPanelView(context, colors, english, fullPage, compact = true) {
     private val waitHandler = Handler(Looper.getMainLooper())
     private val createdAtElapsed = SystemClock.elapsedRealtime()
     private val initialWaitMillis = waitSeconds.coerceIn(0L, Long.MAX_VALUE / 1000L) * 1000L
@@ -77,6 +77,7 @@ class SessionPlanPanel(
     private var selectedMillis = defaultDraft()
     private var pendingDraft: Long? = null
     private var busy = false
+    private var validating = false
     private var renderedWaitReady = false
     private val canChooseExtension = extensionChoiceEnabled?.takeIf { fullPage && planningEnabled }
     private var extensionCheck: CheckBox? = null
@@ -161,6 +162,11 @@ class SessionPlanPanel(
         setFeedback(feedback ?: if (groupUsagePending) {
             PreOpenPanelFactory.feedback("UNAVAILABLE", english, groupUsagePending = true)
         } else null)
+        updateActions()
+    }
+
+    fun setValidationInProgress(value: Boolean) {
+        validating = value
         updateActions()
     }
 
@@ -262,13 +268,13 @@ class SessionPlanPanel(
     }
 
     private fun requestAction(action: () -> Unit) {
-        if (busy) return
+        if (busy || validating) return
         setActionState(true)
         action()
     }
 
     private fun select(durationMillis: Long) {
-        if (busy || groupUsagePending || remainingWaitMillis() > 0L || !planningEnabled ||
+        if (busy || validating || groupUsagePending || remainingWaitMillis() > 0L || !planningEnabled ||
             !SessionPlanDurationPolicy.durationAllowed(durationMillis, maxAllowedMillis)) return
         selectedMillis = durationMillis
         slider?.progress = SessionPlanDurationPolicy.normalizeSliderMinutes((selectedMillis / 60_000L).toInt())
@@ -341,10 +347,10 @@ class SessionPlanPanel(
 
     private fun updateActions() {
         renderedWaitReady = remainingWaitMillis() == 0L
-        val ready = renderedWaitReady && !busy
+        val ready = renderedWaitReady && !busy && !validating
         startButton?.let {
             if (groupUsagePending) {
-                ui.setActionEnabled(it, !busy)
+                ui.setActionEnabled(it, !busy && !validating)
             } else {
                 it.text = if (selectedMillis == remainingOnly) ui.text("使用剩余时间", "Use remaining time")
                     else ui.text("开始计划", "Start plan")

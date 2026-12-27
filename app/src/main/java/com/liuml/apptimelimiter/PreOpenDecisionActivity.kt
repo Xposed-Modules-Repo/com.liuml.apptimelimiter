@@ -33,6 +33,12 @@ open class PreOpenDecisionActivity : Activity() {
     private var taskReadsReceiptOnResume = false
     private var reloadReadyTask = false
     private var loadingGate = false
+    private var validating = false
+    private var recheckOnResume = false
+    private var submissionLease: Bundle? = null
+    private val draftTargetTask: Int
+        get() = if (sameTask) taskId else intent.getBundleExtra(EXTRA_BRIDGE)
+            ?.getInt(TargetTaskExitBridge.TASK_ID, -1) ?: -1
     private val poll = Runnable { pollTaskGate("READ") }
     private val verifyWindow = Runnable { verifyTask() }
     private fun verifyTask(first: Boolean = false): Boolean =
@@ -101,6 +107,7 @@ open class PreOpenDecisionActivity : Activity() {
         requestedAction = saved?.getString("requested_action").orEmpty()
         requestedMillis = saved?.getLong("requested_millis") ?: 0L
         requestedOwner = saved?.getLong("requested_owner") ?: 0L
+        submissionLease = saved?.getBundle("submission_lease")
         exitAttempt = (lastNonConfigurationInstance as? ExitAttempt)?.takeIf { it.matches(token, exitBridge) }
         english = UiLanguage.isEnglish(this)
         if (token.length !in 32..64) { finish(); return }
@@ -180,16 +187,21 @@ open class PreOpenDecisionActivity : Activity() {
         }
     }
 
-    private fun loadTicket() {
-        if (busy || (sameTask && !taskGateReady)) return
-        busy = true
+    private fun loadTicket(revalidating: Boolean = false) {
+        if (busy || validating || (sameTask && !taskGateReady)) return
+        validating = true
+        panel?.setValidationInProgress(true)
         val expected = ++generation
         val recoverSubmission = requestId.isNotBlank() && requestedAction in setOf("CONFIRM", "USE_REMAINDER", "SKIP")
+        val oldLease = submissionLease
+        val oldRequest = requestId
+        val oldPackage = oldLease?.getString("package").orEmpty()
+        val oldOwner = owner
         io.execute {
             if (!AuthorityStartup.awaitReady(applicationContext)) {
                 main.post {
                     if (expected != generation || isDestroyed || isFinishing) return@post
-                    busy = false
+                    validating = false
                     showFailure(
                         if (english) {
                             "Time Stop could not verify this session."
@@ -202,6 +214,9 @@ open class PreOpenDecisionActivity : Activity() {
                 return@execute
             }
             val settings = runCatching { RuleRepository(this).getGlobalSettings() }.getOrNull()
+            val queried = if (recoverSubmission && oldLease != null && oldPackage.isNotBlank() &&
+                (!sameTask || oldPackage == target)
+            ) PreOpenGateClient(applicationContext, oldPackage).query(token, oldRequest, oldLease) else null
             val read = call(RuleContract.METHOD_GET_PRE_OPEN_GATE) ?: run {
                 android.os.SystemClock.sleep(350L)
                 call(RuleContract.METHOD_GET_PRE_OPEN_GATE)
@@ -210,36 +225,102 @@ open class PreOpenDecisionActivity : Activity() {
             val v = read?.getInt(RuleContract.KEY_CONTROL_PROTOCOL_VERSION, 1) ?: 1
             val packageMatches = !sameTask || pkg == target
             val alreadyComplete = !read?.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION).isNullOrEmpty()
-            val ticket = if (v >= 2 && packageMatches && pkg.isNotBlank() && !alreadyComplete && !recoverSubmission)
-                PreOpenGateClient(applicationContext, pkg).claim(token, read) else read
+            val ticket = if (v >= 2 && packageMatches && pkg.isNotBlank() && !alreadyComplete &&
+                !recoverSubmission && !revalidating && read?.getBoolean(RuleContract.KEY_OK) == true
+            ) PreOpenGateClient(applicationContext, pkg).claim(token, read) else read
             main.post {
                 if (expected != generation || isDestroyed || isFinishing) return@post
-                busy = false
+                validating = false
+                if (revalidating) traceRecovery("resume", ticket?.getString(RuleContract.KEY_GATE_RESULT_CODE))
+                if (queried?.getBoolean(RuleContract.KEY_OK) == true &&
+                    ControlGateResultPolicy.isAdmission(queried.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION),
+                        queried.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, -1L))
+                ) {
+                    target = oldPackage
+                    finishWithReceipt(queried)
+                    return@post
+                }
                 if (ticket?.getBoolean(RuleContract.KEY_OK) != true || pkg.isBlank() || !packageMatches) {
                     val code = ticket?.getString(RuleContract.KEY_GATE_RESULT_CODE)
+                    if (refreshInvalidTicket(code)) return@post
                     showFailure(PreOpenPanelFactory.exitOnlyFeedback(code, english),
                         retry = sameTask && (code == null || code == "UNAVAILABLE"))
                     return@post
                 }
-                if (alreadyComplete) { finishWithReceipt(ticket); return@post }
                 target = pkg
+                if (alreadyComplete) {
+                    if (ControlGateResultPolicy.isAdmission(ticket.getString(RuleContract.KEY_PRE_OPEN_GATE_ACTION),
+                            ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, -1L)
+                        )) finishWithReceipt(ticket)
+                    else showFailure(PreOpenPanelFactory.exitOnlyFeedback("STATE_CHANGED", english))
+                    return@post
+                }
                 protocol = v
                 owner = ticket.getLong(RuleContract.KEY_GATE_OWNER_GENERATION)
                 if (settings != null) english = UiLanguage.isEnglish(settings.languageMode, this)
-                if (recoverSubmission && v >= 2 && (requestedOwner <= 0L || owner != requestedOwner)) {
+                if (v >= 2 && ((revalidating && owner != oldOwner) ||
+                        (recoverSubmission && (requestedOwner <= 0L || owner != requestedOwner)))
+                ) {
                     showFailure(PreOpenPanelFactory.exitOnlyFeedback("STATE_CHANGED", english))
                     return@post
                 }
+                if (recoverSubmission && (v < 2 || queried == null ||
+                        queried.getString(RuleContract.KEY_GATE_REQUEST_ID) != oldRequest ||
+                        queried.getString(RuleContract.KEY_PRE_OPEN_GATE_TOKEN) != token)
+                ) {
+                    showFailure(PreOpenPanelFactory.exitOnlyFeedback("UNAVAILABLE", english), retry = true)
+                    return@post
+                }
+                if (recoverSubmission) clearPendingSubmission()
                 renderTicket(ticket, TargetUiPalette.resolve(this,
                     settings?.themeMode ?: AppThemeMode.SYSTEM, settings?.themeColor ?: AppThemeColor.GREEN))
-                if (recoverSubmission) submitPlan(requestedAction, requestedMillis, recovering = true)
             }
         }
+    }
+
+    private fun traceRecovery(stage: String, code: String?) {
+        // Only log stable result names returned by the authority, never request or lease data.
+        val reason = code?.let { runCatching { com.liuml.apptimelimiter.core.ControlActionResult.valueOf(it).name }.getOrNull() }
+        android.util.Log.i("AppTimeLimiter", "PRE_OPEN_GATE_RECOVERY stage=$stage result=${reason ?: "UNAVAILABLE"}")
+    }
+
+    private fun clearPendingSubmission() {
+        requestId = ""
+        requestedOwner = 0L
+        submissionLease = null
+    }
+
+    private fun refreshInvalidTicket(code: String?): Boolean {
+        if (code !in setOf("EXPIRED", "STATE_CHANGED") || !verifyTask() ||
+            target.isBlank() || (sameTask && !taskReadsReceiptOnResume)
+        ) return false
+        val duration = panel?.draftMillis() ?: draft
+        val extension = panel?.extensionChoiceDraft() ?: draftExtension
+        if (draftTargetTask >= 0 && (duration != null || extension != null)) {
+            refreshedDraft = RefreshDraft(target, draftTargetTask, android.os.SystemClock.elapsedRealtime() + 30_000L,
+                duration, extension)
+        }
+        traceRecovery("refresh_requested", code)
+        finishedAction = true
+        finish()
+        return true
     }
 
     private fun renderTicket(ticket: Bundle, colors: TargetUiColors) {
         draft = panel?.draftMillis() ?: draft
         draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
+        if (draftTargetTask >= 0) {
+            val carried = refreshedDraft
+            if (carried != null && (carried.expiresAt <= android.os.SystemClock.elapsedRealtime() ||
+                    (carried.target == target && carried.task == draftTargetTask))
+            ) {
+                refreshedDraft = null
+                if (carried.expiresAt > android.os.SystemClock.elapsedRealtime()) {
+                    draft = draft ?: carried.duration
+                    draftExtension = draftExtension ?: carried.extension
+                }
+            }
+        }
         activeTicket = ticket
         android.util.Log.i("AppTimeLimiter", "PRE_OPEN_WAIT_SOURCE source=provider;waitedMs=" +
             (ticket.getLong(RuleContract.KEY_PRE_OPEN_GATE_WAIT_SECONDS) * 1_000L))
@@ -283,25 +364,27 @@ open class PreOpenDecisionActivity : Activity() {
     }
 
     private fun complete(action: String, millis: Long) {
-        if (!resumed || !hasWindowFocus() || !verifyTask()) return
+        if (!resumed || validating || !hasWindowFocus() || !verifyTask()) return
         submitPlan(action, millis)
     }
 
-    private fun submitPlan(action: String, millis: Long, recovering: Boolean = false) {
+    private fun submitPlan(action: String, millis: Long) {
         if (busy || finishedAction || ticketCancelled || !verifyTask()) return
         val lease = activeTicket ?: return
         busy = true
         draft = panel?.draftMillis() ?: draft
         draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         val proposedExtension = panel?.extensionChoiceDraft()
-        if (!recovering && (requestId.isEmpty() || requestedAction != action || requestedMillis != millis ||
-                requestedExtension != proposedExtension)) {
+        if (requestId.isEmpty() || requestedAction != action || requestedMillis != millis ||
+            requestedExtension != proposedExtension
+        ) {
             requestedExtension = proposedExtension
             requestId = UUID.randomUUID().toString()
             requestedAction = action
             requestedMillis = millis
             requestedOwner = owner
         }
+        submissionLease = Bundle(lease)
         val id = requestId
         val submitOwner = requestedOwner
         val submittedExtension = requestedExtension
@@ -310,13 +393,9 @@ open class PreOpenDecisionActivity : Activity() {
         io.execute {
             val client = PreOpenGateClient(applicationContext, target)
             val result = if (protocol >= 2) {
-                val recovered = if (recovering) client.query(token, id, lease)
-                    ?.takeIf { it.getBoolean(RuleContract.KEY_OK) } else null
-                recovered ?: run {
-                    val submitted = client.submit(token, submitOwner, id, action, millis, lease, submittedExtension)
-                    if (submitted?.getBoolean(RuleContract.KEY_OK) == true) submitted
-                    else client.query(token, id, lease)?.takeIf { it.getBoolean(RuleContract.KEY_OK) } ?: submitted
-                }
+                val submitted = client.submit(token, submitOwner, id, action, millis, lease, submittedExtension)
+                if (submitted?.getBoolean(RuleContract.KEY_OK) == true) submitted
+                else client.query(token, id, lease)?.takeIf { it.getBoolean(RuleContract.KEY_OK) } ?: submitted
             } else call(RuleContract.METHOD_COMPLETE_PRE_OPEN_GATE, Bundle().apply {
                 putString(RuleContract.KEY_PRE_OPEN_GATE_ACTION, action)
                 putLong(RuleContract.KEY_PRE_OPEN_GATE_PLAN_MILLIS, millis)
@@ -329,10 +408,16 @@ open class PreOpenDecisionActivity : Activity() {
                 } else {
                     val code = result?.getString(RuleContract.KEY_GATE_RESULT_CODE)
                     if (code != null && (code != "UNAVAILABLE" || PreOpenPanelFactory.isUsagePending(result))) {
-                        requestId = ""
-                        requestedOwner = 0L
+                        clearPendingSubmission()
                     }
-                    if (result == null || result.getString("reason") in setOf("authority_not_ready", "migration_not_ready")) {
+                    if (code in setOf("EXPIRED", "STATE_CHANGED")) {
+                        // Re-read to distinguish an invalidated lease from a rejected choice on a live lease.
+                        traceRecovery("submit_recheck", code)
+                        panel?.setActionState(false)
+                        loadTicket(revalidating = true)
+                    } else if (result == null || (code == "UNAVAILABLE" && !PreOpenPanelFactory.isUsagePending(result)) ||
+                        result.getString("reason") in setOf("authority_not_ready", "migration_not_ready")
+                    ) {
                         showFailure(if (english) "Time Stop could not verify this session." else "时停暂时无法校验本次使用。", retry = true)
                     } else if (code == "QUOTA_EXHAUSTED") {
                         showFailure(PreOpenPanelFactory.exitOnlyFeedback(code, english))
@@ -353,6 +438,13 @@ open class PreOpenDecisionActivity : Activity() {
 
     private fun exitTarget() {
         if (busy || finishedAction) return
+        if (validating) {
+            validating = false
+            generation++
+            busy = true
+            startTaskExit()
+            return
+        }
         busy = true
         panel?.setActionState(true)
         val expected = generation
@@ -403,6 +495,10 @@ open class PreOpenDecisionActivity : Activity() {
         if (isFinishing || !verifyTask()) return
         resumed = true
         if (exitAttempt != null) { busy = true; observeExit() }
+        else if (recheckOnResume && !busy && !finishedAction && !ticketCancelled) {
+            recheckOnResume = false
+            loadTicket(revalidating = true)
+        }
         else if (sameTask && !ticketCancelled) {
             if (!taskGateReady) pollTaskGate("READ")
             else if (reloadReadyTask) {
@@ -427,6 +523,7 @@ open class PreOpenDecisionActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        recheckOnResume = activeTicket != null
         main.removeCallbacks(poll)
         exitAttempt?.observe(null)
         super.onPause()
@@ -514,6 +611,7 @@ open class PreOpenDecisionActivity : Activity() {
         outState.putString("requested_action", requestedAction)
         outState.putLong("requested_millis", requestedMillis)
         outState.putLong("requested_owner", requestedOwner)
+        submissionLease?.let { outState.putBundle("submission_lease", it) }
         super.onSaveInstanceState(outState)
     }
 
@@ -547,7 +645,11 @@ open class PreOpenDecisionActivity : Activity() {
         super.onDestroy()
     }
 
+    private data class RefreshDraft(val target: String, val task: Int, val expiresAt: Long,
+        val duration: Long?, val extension: Boolean?)
+
     companion object {
+        private var refreshedDraft: RefreshDraft? = null
         const val EXTRA_TOKEN = "pre_open_gate_token"
         const val EXTRA_TASK_GATE = "pre_open_task_gate"
         const val EXTRA_BRIDGE = "pre_open_gate_exit_bridge"

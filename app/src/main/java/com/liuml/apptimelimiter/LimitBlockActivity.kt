@@ -169,6 +169,7 @@ open class LimitBlockActivity : Activity() {
         val snapshot: Bundle?,
         val settings: GlobalSettings,
         val privatePinReady: Boolean,
+        val pinQuotaAvailable: Boolean?,
         val nonRootReady: Boolean,
         val extensionAllowed: Boolean,
         val extensionNeedsCooldown: Boolean,
@@ -179,6 +180,9 @@ open class LimitBlockActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState?.getBoolean(STATE_VISIBILITY_RESULT_SENT) != true &&
+            rejectLateInitialVisibility(savedInstanceState)
+        ) return
         if (this is TaskLimitBlockActivity && !TaskControlLaunch.matches(this, firstCreation = savedInstanceState == null)) {
             restoreVisibilityAttempt(savedInstanceState, intent)
             failVisibility("target_task_mismatch")
@@ -194,8 +198,17 @@ open class LimitBlockActivity : Activity() {
             if (this is TaskLimitBlockActivity) {
                 restoreVisibilityAttempt(savedInstanceState, intent)
                 failVisibility("caller_not_admitted")
-                finish()
+            } else {
+                // A rejected standalone page must close its blank window and report failure
+                // to the originating attempt. No restriction content has been authorized.
+                runCatching {
+                    restoreVisibilityAttempt(savedInstanceState, intent)
+                    android.util.Log.w("TimeStop", "BREAK_PAGE_STANDALONE_CALLER_REJECTED " +
+                        "attempt=${visibilityAttemptId.take(12)}, task=$taskId")
+                    failVisibility("caller_not_admitted")
+                }
             }
+            finish()
             return
         }
         if (AuthorityStartup.isReady) {
@@ -258,6 +271,9 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun initializePage(savedInstanceState: Bundle?) {
+        if (savedInstanceState?.getBoolean(STATE_VISIBILITY_RESULT_SENT) != true &&
+            rejectLateInitialVisibility(savedInstanceState)
+        ) return
         restoreVisibilityAttempt(savedInstanceState, intent)
         if (this is TaskLimitBlockActivity &&
             !ControlActivityGuard.admitTaskCaller(this, intent.getStringExtra(EXTRA_TARGET_PACKAGE))
@@ -415,6 +431,10 @@ open class LimitBlockActivity : Activity() {
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        if (visibilityDeadlinePassed(intent)) {
+            failIncomingVisibility(intent, "visibility_deadline_elapsed")
+            return
+        }
         if (this is TaskLimitBlockActivity) {
             failIncomingVisibility(intent, "task_page_requires_fresh_launch")
             return
@@ -746,10 +766,26 @@ open class LimitBlockActivity : Activity() {
             source.getParcelable(key)
         }
 
+    private fun hasConfirmedRestrictionVisibility(): Boolean =
+        if (nonRoot) launchAttemptId.isBlank() || confirmedAttemptId == launchAttemptId
+        else visibilityReceiver == null || visibilityResultSent
+
+    private fun visibilityDeadlinePassed(source: Intent): Boolean =
+        SystemClock.elapsedRealtime() >= source.getLongExtra(EXTRA_VISIBILITY_DEADLINE, Long.MAX_VALUE)
+
+    private fun rejectLateInitialVisibility(state: Bundle?): Boolean {
+        if (!visibilityDeadlinePassed(intent)) return false
+        restoreVisibilityAttempt(state, intent)
+        failVisibility("visibility_deadline_elapsed")
+        finish()
+        return true
+    }
+
     private fun confirmVisibilityOnNextFrame() {
         if (!authorized || visibilityResultSent || visibilityAttemptId.isBlank()) return
         window.decorView.post {
             if (isFinishing || isDestroyed || visibilityResultSent) return@post
+            if (rejectLateInitialVisibility(null)) return@post
             if (isWindowActuallyVisible()) completeVisibility(true, "attached_and_visible")
         }
     }
@@ -769,7 +805,8 @@ open class LimitBlockActivity : Activity() {
         }
         duplicateVisibilityTimeout?.let(handler::removeCallbacks)
         val pending = PendingDuplicateVisibility(receiver, attemptId,
-            android.os.SystemClock.elapsedRealtime() + DUPLICATE_VISIBILITY_TIMEOUT_MS)
+            minOf(SystemClock.elapsedRealtime() + DUPLICATE_VISIBILITY_TIMEOUT_MS,
+                source.getLongExtra(EXTRA_VISIBILITY_DEADLINE, Long.MAX_VALUE)))
         pendingDuplicateVisibility = pending
         confirmDuplicateVisibilityOnNextFrame()
         scheduleDuplicateVisibilityTimeout()
@@ -797,7 +834,9 @@ open class LimitBlockActivity : Activity() {
         val pending = pendingDuplicateVisibility ?: return
         window.decorView.post {
             if (pendingDuplicateVisibility !== pending) return@post
-            if (!authorized || isFinishing || isDestroyed || !isWindowActuallyVisible()) return@post
+            if (!authorized || isFinishing || isDestroyed || !isWindowActuallyVisible() ||
+                SystemClock.elapsedRealtime() >= pending.deadlineElapsed
+            ) return@post
             pendingDuplicateVisibility = null
             duplicateVisibilityTimeout?.let(handler::removeCallbacks)
             duplicateVisibilityTimeout = null
@@ -823,6 +862,7 @@ open class LimitBlockActivity : Activity() {
         val receiver = visibilityReceiver ?: return
         visibilityResultSent = true
         sendVisibilityResult(receiver, visibilityAttemptId, shown, reason)
+        if (shown) extensionFlow?.refresh()
     }
 
     private fun sendVisibilityResult(
@@ -834,6 +874,7 @@ open class LimitBlockActivity : Activity() {
         val payload = Bundle().apply {
             putString(EXTRA_LAUNCH_ATTEMPT_ID, attemptId)
             putString(EXTRA_VISIBILITY_RESULT_REASON, reason)
+            putLong(EXTRA_VISIBILITY_RECORDED_ELAPSED, SystemClock.elapsedRealtime())
         }
         runCatching {
             receiver.send(
@@ -859,6 +900,7 @@ open class LimitBlockActivity : Activity() {
     private fun confirmNonRootForegroundIfReady() {
         if (
             !hasWindowFocus() ||
+            !isWindowActuallyVisible() ||
             !authorized ||
             !nonRoot ||
             launchAttemptId.isBlank() ||
@@ -884,7 +926,7 @@ open class LimitBlockActivity : Activity() {
                 "attempt=${launchAttemptId.take(12)}, reason=stale_or_cancelled",
             )
             finishWithoutAnimation("stale_non_root_attempt")
-        }
+        } else extensionFlow?.refresh()
     }
 
     @Deprecated("Back closes the active extension opportunity without leaving the break page.")
@@ -1174,7 +1216,7 @@ open class LimitBlockActivity : Activity() {
         exitView.text = if (english) "Close this app window" else "关闭此应用窗口"
         parentUnlockView.text = if (english) "Unlock with PIN" else "PIN 临时放行"
         parentUnlockView.visibility = if (
-            settings.childLockEnabled && privatePinReady && sessionReady
+            settings.childLockEnabled && privatePinReady && sessionReady && restrictionRead?.pinQuotaAvailable != false
         ) View.VISIBLE else View.GONE
         updateTemporaryAccessSection()
         bindPendingActions()
@@ -1231,7 +1273,12 @@ open class LimitBlockActivity : Activity() {
                         null,
                     )
                 }.getOrNull()?.takeIf { it.getBoolean(RuleContract.KEY_OK, false) }
-                RestrictionRead(rule, snapshot, settings, ChildLockRepository(app).isEnabled(), prerequisites,
+                val pinQuotaAvailable = if (settings.childLockEnabled) {
+                    com.liuml.apptimelimiter.security.ParentAuthStore.quotaAvailableForNewChallenge(
+                        System.currentTimeMillis(), SystemClock.elapsedRealtime(),
+                    )
+                } else null
+                RestrictionRead(rule, snapshot, settings, ChildLockRepository(app).isEnabled(), pinQuotaAvailable, prerequisites,
                     repository.ordinaryExtensionAllowed(requestedPackage) &&
                         !repository.preOpenExtensionDenied(requestedPackage, requestedRound),
                     repository.extensionRequiresCooldown(requestedPackage),
@@ -1580,10 +1627,11 @@ open class LimitBlockActivity : Activity() {
         return usedMillis >= safeSeconds * 1000L
     }
 
-    private fun updateText(title: String, message: String) {
+    private fun updateText(title: String, message: String, countdown: String? = null) {
         restrictionPanel.setRestrictionHeading(title)
         if (messageView.text.toString() != message) messageView.text = message
-        val description = "$title，$message"
+        restrictionPanel.setCooldownCountdown(countdown)
+        val description = listOfNotNull(title, countdown, message.takeIf(String::isNotBlank)).joinToString("，")
         if (window.decorView.contentDescription?.toString() != description) {
             window.decorView.contentDescription = description
         }
@@ -1618,7 +1666,12 @@ open class LimitBlockActivity : Activity() {
 
     /** Depleted rows are bold and use the error tone, so the block survives colour-blind viewing. */
     private fun usageText(read: RestrictionRead): CharSequence? {
-        val rows = usageRowsOf(read).filterNot { it.isMissing && it.labelKey != SessionPlanUsagePolicy.KEY_GROUP_DAILY }
+        val rows = usageRowsOf(read).filterNot {
+            (it.isMissing && it.labelKey != SessionPlanUsagePolicy.KEY_GROUP_DAILY) ||
+                it.labelKey == SessionPlanUsagePolicy.KEY_COOLDOWN ||
+                it.labelKey == SessionPlanUsagePolicy.KEY_SCHEDULE ||
+                (it.labelKey == SessionPlanUsagePolicy.KEY_NEXT_WINDOW && restrictionAvailability != null)
+        }
         if (rows.isEmpty()) return null
         val rowResources = restrictionUsageResources(this, english)
         val builder = SpannableStringBuilder()
@@ -1654,7 +1707,7 @@ open class LimitBlockActivity : Activity() {
         val usageText = restrictionRead?.let(::usageText)
         restrictionPanel.setRestrictionUsageText(usageText)
         restrictionPanel.setRestrictionDetails(snapshot?.takeIf { it.primaryReason != null }
-            ?.let { RestrictionReasonText.details(it, english) })
+            ?.let { RestrictionPagePresentationPolicy.additionalRestrictions(it, english) })
     }
 
     private fun startParentUnlock() {
@@ -1728,7 +1781,9 @@ open class LimitBlockActivity : Activity() {
                 "PARENT_AUTH_CHALLENGE_FAILED",
                 "source=break_page reason=${failure.take(120)}",
             )
-            setParentAuthBusy(false)
+            setParentAuthBusy(false, preservePending = failure == "parent_daily_limit_reached" ||
+                failure == "parent_quota_unavailable")
+            if (failure == "parent_daily_limit_reached") parentUnlockView.visibility = View.GONE
             showParentAuthFeedback(parentAuthFailureMessage(failure))
             return
         }
@@ -1945,6 +2000,9 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun parentAuthFailureMessage(reason: String): String = when (reason) {
+        "parent_daily_limit_reached" -> if (english) "Today's PIN unlock limit has been reached" else "今日 PIN 解锁次数已用完"
+        "parent_quota_unavailable" -> if (english) "PIN unlock availability could not be checked. Please retry."
+            else "暂时无法确认 PIN 放行次数，请重试"
         "child_lock_disabled" -> if (english) {
             "Control Lock is disabled in Time Stop settings"
         } else {
@@ -1987,7 +2045,7 @@ open class LimitBlockActivity : Activity() {
             )
         }
         val copy = RestrictionPagePresentationPolicy.copy(restrictionSnapshot, restrictionAvailability, title, message, english)
-        updateText(copy.title, copy.message)
+        updateText(copy.title, copy.message, copy.cooldown)
         restrictionPanel.setRestrictionDetails(copy.details)
         val read = restrictionRead ?: return
         val settings = read.settings
@@ -2021,8 +2079,9 @@ open class LimitBlockActivity : Activity() {
         if (round.isNotBlank() && extensionFlow == null) {
             extensionFlow = ExtensionChoiceFlow(
                 this, targetPackage, restrictionPanel, round, controlSessionId, restrictionIncidentId,
-                eligible = { resumed && authorized && extensionFlowEligible && !taskExitInFlight && !parentAuthInFlight },
-                submissionEligible = { resumed && authorized && extensionFlowEligible },
+                eligible = { resumed && authorized && hasConfirmedRestrictionVisibility() && extensionFlowEligible &&
+                    !taskExitInFlight && !parentAuthInFlight },
+                submissionEligible = { resumed && authorized && hasConfirmedRestrictionVisibility() && extensionFlowEligible },
                 sharedHandoff = usesSharedExtensionHandoff(),
                 trace = { evidence ->
                     diagnostic("INFO", targetPackage, "EXTENSION_ENTRY_STATE", evidence)
@@ -2427,6 +2486,8 @@ open class LimitBlockActivity : Activity() {
         const val EXTRA_TARGET_PACKAGE = "target_package"
         const val EXTRA_BREAK_SESSION_TOKEN = "break_session_token"
         const val EXTRA_LAUNCH_ATTEMPT_ID = "launch_attempt_id"
+        const val EXTRA_VISIBILITY_DEADLINE = "visibility_deadline_elapsed"
+        const val EXTRA_VISIBILITY_RECORDED_ELAPSED = "visibility_recorded_elapsed"
         const val EXTRA_RULE_VERSION = "rule_version"
         const val EXTRA_GROUP_VERSION = "group_version"
         const val EXTRA_RUNTIME_REVISION = "runtime_revision"

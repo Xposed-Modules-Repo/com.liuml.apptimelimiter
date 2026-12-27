@@ -97,6 +97,24 @@ class ControlRuntimeStoreInstrumentedTest {
         assertEquals(ControlRuntimeState.OVERRIDE_ACTIVE, ControlRuntimeStore(prefs, 7).read(token, 180_106)?.state)
     }
 
+    @Test fun onlyExpiredOverrideLetsTheSameRestrictionAskForPinAgain() {
+        val store = ControlRuntimeStore(prefs, 7)
+        val incident = "same-restriction"
+        assertNotNull(store.claim(token, incident, 100))
+        assertTrue(store.transition(token, incident, ControlRuntimeState.WAITING_PARENT_AUTH, 101))
+        assertTrue(store.transition(token, incident, ControlRuntimeState.OVERRIDE_PENDING, 102))
+        assertFalse(store.reenterRestrictionAfterOverride(token, incident, 103, false))
+        assertTrue(store.transition(token, incident, ControlRuntimeState.OVERRIDE_ACTIVE, 104))
+        assertFalse(store.reenterRestrictionAfterOverride(token, incident, 105, true))
+        assertFalse(store.reenterRestrictionAfterOverride(token, incident, 106, null))
+        assertFalse(store.reenterRestrictionAfterOverride(token, "different", 107, false))
+        assertFalse(store.reenterRestrictionAfterOverride(token.copy(sessionId = "new"), incident, 108, false))
+        assertFalse(store.transition(token, incident, ControlRuntimeState.WAITING_PARENT_AUTH, 109))
+        assertTrue(store.reenterRestrictionAfterOverride(token, incident, 110, false))
+        assertTrue(store.transition(token, incident, ControlRuntimeState.RESTRICTION_VISIBLE, 111))
+        assertTrue(store.transition(token, incident, ControlRuntimeState.WAITING_PARENT_AUTH, 112))
+    }
+
     @Test fun adFailureRestoresRestrictionAndLateCallbackCannotGrant() {
         val store = ControlRuntimeStore(prefs, 7)
         store.claim(token, "incident", 100)

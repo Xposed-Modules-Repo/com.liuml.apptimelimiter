@@ -108,6 +108,22 @@ object ParentAuthStore {
         return used.toLong() + reserved >= dailyLimit()
     }
 
+    /** Null means the durable authority is unavailable. */
+    @Synchronized
+    fun quotaAvailableForNewChallenge(nowMillis: Long, nowElapsedMillis: Long): Boolean? =
+        if (!storageHealthy || database == null) null else !quotaExhausted(nowMillis, nowElapsedMillis)
+
+    /** Retire the ended attempt before the exact same incident can issue a new challenge. */
+    @Synchronized
+    fun retireChallengesForEndedOverride(identity: TemporaryOverrideIdentity, incident: String) {
+        check(database?.hasTransaction() == true)
+        challenges.replaceAll { _, challenge ->
+            if (challenge.identity == identity && challenge.incidentId == incident)
+                challenge.copy(status = ParentAuthStatus.INVALID)
+            else challenge
+        }
+    }
+
     @Synchronized
     fun usedToday(nowMillis: Long): Int = quotaByDay[dayAt(nowMillis)]
         ?: if (dailyDay == dayAt(nowMillis)) dailyCount else 0

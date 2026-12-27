@@ -122,6 +122,7 @@ open class LocalPlanActivity : Activity() {
         if (!resumed || busy || closing || completed || bridge == null) return
         failed = false
         busy = true
+        panel?.setValidationInProgress(true)
         generation++
         main.removeCallbacks(refresh)
         request(LocalPlanBridge.READ) { snapshot ->

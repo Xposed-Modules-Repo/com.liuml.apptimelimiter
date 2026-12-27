@@ -4,6 +4,10 @@
 
 Time Stop lets you control how long and how often you use Android apps. Set a daily budget, a per-session limit, a launch cap, or a weekly schedule. Apps in a group can share one budget. For example, give your video apps 30 minutes combined, limit each session to 10 minutes, and block them on weekday evenings.
 
+## Development candidate
+
+Testing covers timeouts when opening the restriction page, returning to the original task after claiming extra time, and rechecking the pre-open plan when it returns to the foreground. The download link above points to the 0.11.30 release. Testing also covers quickly reopening after a timeout so the new task is evaluated under the current rules. The follow-up candidate checks that the target still exits when its window briefly resumes while a separate restriction page is waiting to appear.
+
 ## New in 0.11.30
 
 - Pre-open planning uses a full-screen page with the same duration slider. In LSPosed freeform mode, it stays within the original window.

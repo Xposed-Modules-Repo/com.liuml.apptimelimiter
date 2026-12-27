@@ -103,28 +103,24 @@ internal fun SettingsPageShell(
                     ) { Box(Modifier.padding(16.dp)) { text() } }
                     else LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         itemsIndexed(categories, key = { index, _ -> index }) { index, label ->
-                            if (index in listOf(2, 4, 6)) Spacer(Modifier.height(16.dp))
-                            val first = index % 2 == 0
-                            ListItem(
-                                headlineContent = { Text(label, fontWeight = FontWeight.Medium) },
-                                supportingContent = { Text(descriptions[index]) },
-                                leadingContent = {
-                                    Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.primary) {
-                                        Box(Modifier.size(36.dp), contentAlignment = Alignment.Center) {
-                                            FunctionIcon(categoryIcons[index], Modifier.size(23.dp), MaterialTheme.colorScheme.onPrimary)
-                                        }
-                                    }
-                                },
-                                trailingContent = { FunctionIcon("chevron", Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant) },
-                                modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(
-                                    topStart = if (first) 16.dp else 0.dp, topEnd = if (first) 16.dp else 0.dp,
-                                    bottomStart = if (!first) 16.dp else 0.dp, bottomEnd = if (!first) 16.dp else 0.dp,
-                                )).clickable(role = Role.Button) {
-                                    onCategoryChange(index)
-                                    showingCategory = true
-                                },
-                                colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
-                            )
+                            Column {
+                                ListItem(
+                                    headlineContent = { Text(label, fontWeight = FontWeight.SemiBold) },
+                                    supportingContent = { Text(descriptions[index]) },
+                                    leadingContent = {
+                                        FunctionIcon(categoryIcons[index], Modifier.size(24.dp), MaterialTheme.colorScheme.primary)
+                                    },
+                                    trailingContent = {
+                                        FunctionIcon("chevron", Modifier.size(16.dp), MaterialTheme.colorScheme.onSurfaceVariant)
+                                    },
+                                    modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                                        onCategoryChange(index)
+                                        showingCategory = true
+                                    },
+                                    colors = ListItemDefaults.colors(containerColor = MaterialTheme.colorScheme.surface),
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            }
                         }
                     }
                 }

@@ -223,6 +223,8 @@ object RuleContract {
     const val KEY_EXTENSION_RECEIPT_ONLY = "extension_receipt_only"
     const val KEY_EXTENSION_RECEIPT_DEADLINE = "extension_receipt_deadline"
     const val KEY_EXTENSION_RECEIPT_MILLIS = "extension_receipt_millis"
+    const val KEY_EXTENSION_RECEIPT_SAME_OPENING = "extension_receipt_same_opening"
+    const val KEY_EXTENSION_RECEIPT_SHARED_GROUP_OPENING = "extension_receipt_shared_group_opening"
     const val KEY_AD_TRANSACTION_ID = "ad_transaction_id"
     const val KEY_AD_REWARD_MILLIS = "ad_reward_millis"
     const val KEY_AD_DAILY_REMAINING_COUNT = "ad_daily_remaining_count"

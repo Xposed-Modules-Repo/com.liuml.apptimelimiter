@@ -29,6 +29,7 @@ internal class TargetPreOpenController(
     private val legacyWaitSeconds: Long,
     private val onComplete: (Activity, Bundle) -> Unit,
     private val onExit: (Activity) -> Unit,
+    private val onRefresh: (Activity, String) -> Unit,
     private val providerKnownUnavailable: Boolean,
     private val recoverInBackground: (Activity, (Boolean) -> Unit) -> Unit,
     private val trace: (String) -> Unit,
@@ -103,8 +104,8 @@ internal class TargetPreOpenController(
     fun resume(current: Activity) {
         if (!active) return
         if (current.taskId == taskId && activity.get() === current && !paused) return
-        val openingMatches = current.taskId == taskId && paused && openingDay == LocalDate.now()
-        val bridged = receipt
+        val openingMatches = current.taskId == taskId && paused
+        val bridged = receipt.takeIf { openingDay == LocalDate.now() }
         when (ControlGateResultPolicy.resumeSource(openingMatches, bridged != null, issued && !legacy)) {
             ControlGateResultPolicy.ResumeSource.BRIDGED -> completeResume(current, checkNotNull(bridged), "bridge")
             ControlGateResultPolicy.ResumeSource.PROVIDER -> readReceiptOnResume(current)
@@ -132,8 +133,13 @@ internal class TargetPreOpenController(
                 val resumed = host.get()
                 when {
                     resumed == null || resumed.isFinishing || resumed.isDestroyed -> cancel()
-                    openingDay != LocalDate.now() -> rejectResume(resumed, "opening_changed")
-                    result != null && accepts(result) -> completeResume(resumed, result, "provider")
+                    openingDay == LocalDate.now() && result != null && accepts(result) ->
+                        completeResume(resumed, result, "provider")
+                    result?.getString(RuleContract.KEY_GATE_RESULT_CODE) in setOf("EXPIRED", "STATE_CHANGED") -> {
+                        val code = checkNotNull(result).getString(RuleContract.KEY_GATE_RESULT_CODE).orEmpty()
+                        cancel()
+                        onRefresh(resumed, code)
+                    }
                     else -> rejectResume(resumed, "receipt_unverified")
                 }
             }
