@@ -35,7 +35,55 @@ class ProtectionPresentationPolicyTest {
             target = target(managedHookState = ManagedAppHookState.IN_SCOPE_IDLE),
         )
         assertEquals(ProtectionPresentationState.XPOSED_SCOPE_READY, result.state)
-        assertEquals(ProtectionPresentationSeverity.HEALTHY, result.severity)
+        assertEquals(ProtectionPresentationSeverity.INFORMATION, result.severity)
+        assertEquals(0, result.verifiedCount)
+        assertEquals(1, result.pendingCount)
+    }
+
+    @Test
+    fun `one verified target cannot hide pending or historical targets`() {
+        val current = target(packageName = "com.example.current")
+        val history = target(
+            packageName = "com.example.history",
+            frameworkConnected = false,
+            managedHookState = ManagedAppHookState.LEGACY_VERIFIED,
+        )
+        val pending = target(
+            packageName = "com.example.pending",
+            managedHookState = ManagedAppHookState.IN_SCOPE_IDLE,
+        )
+        val result = ProtectionPresentationPolicy.resolve(
+            ProtectionMode.XPOSED,
+            listOf(current, history, pending),
+            AccessibilityRuntimeState.CONNECTED,
+            true,
+            ShizukuExecutionState.READY,
+        )
+        assertEquals(ProtectionPresentationState.XPOSED_WAITING_VERIFICATION, result.state)
+        assertEquals(ProtectionPresentationSeverity.INFORMATION, result.severity)
+        assertEquals(1, result.verifiedCount)
+        assertEquals(1, result.historicalCount)
+        assertEquals(1, result.pendingCount)
+        assertEquals(0, result.unprotectedCount)
+    }
+
+    @Test
+    fun `confirmed missing scope is visible alongside a verified target`() {
+        val missing = target(
+            packageName = "com.example.missing",
+            managedHookState = ManagedAppHookState.NOT_IN_SCOPE,
+        )
+        val result = ProtectionPresentationPolicy.resolve(
+            ProtectionMode.XPOSED,
+            listOf(target(), missing),
+            AccessibilityRuntimeState.CONNECTED,
+            true,
+            ShizukuExecutionState.READY,
+        )
+        assertEquals(ProtectionPresentationState.XPOSED_REPAIR_REQUIRED, result.state)
+        assertEquals(setOf(missing.packageName), result.explicitIssuePackages)
+        assertEquals(1, result.verifiedCount)
+        assertEquals(1, result.unprotectedCount)
     }
 
     @Test
@@ -134,9 +182,10 @@ class ProtectionPresentationPolicyTest {
         frameworkConnected: Boolean = true,
         managedHookState: ManagedAppHookState = ManagedAppHookState.RUNNING_CURRENT,
         hookVersionCode: Int = 37,
+        packageName: String = "com.example.target",
     ) = ProtectionStatusPolicy.resolveTarget(
         TargetProtectionInput(
-            packageName = "com.example.target",
+            packageName = packageName,
             hasSavedRule = true,
             frameworkConnected = frameworkConnected,
             managedHookState = managedHookState,

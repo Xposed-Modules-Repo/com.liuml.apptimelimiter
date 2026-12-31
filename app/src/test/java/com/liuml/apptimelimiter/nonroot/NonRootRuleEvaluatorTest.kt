@@ -230,27 +230,18 @@ class NonRootRuleEvaluatorTest {
     }
 
     @Test
-    fun `cooldown and session plan do not add limit hits`() {
-        assertFalse(
-            NonRootLimitHitPolicy.shouldRecord(
-                NonRootBlockReason.COOLDOWN,
-                quotaIncidentIsNew = true,
-                scheduleIncidentIsNew = true,
-            ),
-        )
-        assertFalse(
-            NonRootLimitHitPolicy.shouldRecord(
-                NonRootBlockReason.SESSION_PLAN,
-                quotaIncidentIsNew = true,
-                scheduleIncidentIsNew = true,
-            ),
-        )
-        assertTrue(
-            NonRootLimitHitPolicy.shouldRecord(
-                NonRootBlockReason.SCHEDULE,
-                quotaIncidentIsNew = false,
-                scheduleIncidentIsNew = true,
-            ),
-        )
+    fun `only actual quota and new schedule incidents are eligible for limit hits`() {
+        val quota = "app-launch|target|round"
+        val schedule = "schedule:target:test"
+        for (reason in listOf(
+            NonRootBlockReason.COOLDOWN, NonRootBlockReason.SESSION_PLAN,
+            NonRootBlockReason.DAILY_LAUNCH_LIMIT,
+        )) {
+            assertEquals(null, NonRootLimitHitPolicy.incidentToRecord(reason, quota, schedule))
+        }
+        assertEquals(quota, NonRootLimitHitPolicy.incidentToRecord(NonRootBlockReason.QUOTA, quota, null))
+        assertEquals(null, NonRootLimitHitPolicy.incidentToRecord(NonRootBlockReason.QUOTA, "", schedule))
+        assertEquals(schedule, NonRootLimitHitPolicy.incidentToRecord(NonRootBlockReason.SCHEDULE, quota, schedule))
+        assertEquals(null, NonRootLimitHitPolicy.incidentToRecord(NonRootBlockReason.SCHEDULE, quota, null))
     }
 }

@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -87,6 +88,8 @@ import com.liuml.apptimelimiter.nonroot.AccessibilityRuntimeSnapshot
 import com.liuml.apptimelimiter.nonroot.NonRootProtectionStatusRepository
 import com.liuml.apptimelimiter.nonroot.RootExecutor
 import com.liuml.apptimelimiter.nonroot.TimeStopAccessibilityService
+import com.liuml.apptimelimiter.onboarding.OnboardingHomeReadiness
+import com.liuml.apptimelimiter.onboarding.checkOnboardingHomeReadiness
 import com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository
 import com.liuml.apptimelimiter.xposedstatus.ScopeSyncCoordinator
 import com.liuml.apptimelimiter.xposedstatus.XposedStatusRepository
@@ -493,14 +496,29 @@ internal fun OnboardingScreen(
         val snapshot = state
         scope.launch {
             try {
-                // Returning Home replaces this composable within the resumed Activity. Publish
-                // current ordinary protection before switching, including any recent revocation.
-                if (!keepDraft && ruleSaved && snapshot.selectedMode == ProtectionMode.ACCESSIBILITY) {
-                    verifyProtection()
+                val homeReadiness = if (keepDraft) {
+                    OnboardingHomeReadiness.NOT_READY
+                } else {
+                    checkOnboardingHomeReadiness {
+                        // Returning Home replaces this composable within the resumed Activity.
+                        // Publish current ordinary protection, including any recent revocation.
+                        if (ruleSaved && snapshot.selectedMode == ProtectionMode.ACCESSIBILITY) {
+                            verifyProtection()
+                        }
+                        readiness?.let(OnboardingPolicy::canComplete) == true
+                    }
                 }
-                val ready = readiness?.let(OnboardingPolicy::canComplete) == true
+                if (homeReadiness == OnboardingHomeReadiness.CHECK_UNAVAILABLE) {
+                    readiness = null
+                    reportSetup("ONBOARDING_HOME_CHECK_UNAVAILABLE")
+                    Toast.makeText(
+                        context,
+                        onboardingFailureText(context, "onboarding_check_unavailable"),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
                 val ok = withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
-                    if (keepDraft || !ready) onboardingRepository.defer(snapshot)
+                    if (homeReadiness != OnboardingHomeReadiness.READY) onboardingRepository.defer(snapshot)
                     else onboardingRepository.markCompleted(snapshot)
                 }
                 if (!ok && keepDraft) error("onboarding_draft_save_failed")

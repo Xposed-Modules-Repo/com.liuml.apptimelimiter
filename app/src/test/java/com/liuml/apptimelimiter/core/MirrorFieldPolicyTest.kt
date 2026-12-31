@@ -3,7 +3,7 @@ package com.liuml.apptimelimiter.core
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
@@ -112,6 +112,72 @@ class MirrorFieldPolicyTest {
             listOf("device.token", "mystery", "runtime.parent_auth.daily.unlock_count"),
             MirrorFieldPolicy.deniedKeys(values),
         )
+    }
+
+    @Test
+    fun savedOffAndOnAreProjectedWithoutRevealingPrivateExtensionSettings() {
+        for (allowed in listOf(false, true)) {
+            val projection = MirrorFieldPolicy.project(mapOf(
+                "global.extension_enabled" to allowed,
+                "global.extension_seconds" to 2L,
+                "global.extension_daily_limit" to 3L,
+                "global.extension_session_limit" to 4L,
+                "global.extension_free_daily_limit" to 5L,
+                "runtime.parent_auth.ticket" to "private",
+                "configured_packages" to setOf("example.app.enabled", "example.app.optout"),
+                "rule.example.app.optout.allow_ordinary_extension" to false,
+            ))
+            assertEquals(allowed, projection["rule.example.app.enabled.plan_extension_capability_v1"])
+            assertEquals(false, projection["rule.example.app.optout.plan_extension_capability_v1"])
+            assertFalse(projection.keys.any { it.startsWith("global.extension_") })
+            assertFalse(projection.containsKey("runtime.parent_auth.ticket"))
+        }
+    }
+
+    @Test
+    fun onlyAnAuthoritativeDefaultCanSupplyAValueWhenTheOldKeyIsMissing() {
+        val derived = "rule.example.app.plan_extension_capability_v1"
+        val configured = mapOf("configured_packages" to setOf("example.app"))
+        assertNull(MirrorFieldPolicy.project(emptyMap<String, Any>())[derived])
+        assertEquals(true, MirrorFieldPolicy.project(configured)[derived])
+        assertEquals(true, MirrorFieldPolicy.project(configured + (derived to false))[derived])
+        assertNull(MirrorFieldPolicy.project(mapOf(
+            derived to true,
+            "configured_packages" to setOf("example.app"),
+            "global.extension_enabled" to "invalid",
+        ))[derived])
+    }
+
+    @Test
+    fun capabilityReaderDistinguishesMissingWrongTypeAndDifferentVersionFromEitherBoolean() {
+        val pkg = "example.app"
+        val key = "rule.$pkg.plan_extension_capability_v1"
+        fun read(values: Map<String, Any>): Boolean? =
+            MirrorFieldPolicy.readPlanExtensionCapability(pkg) { candidate, default ->
+                (values[candidate] as Boolean?) ?: default
+            }
+
+        assertNull(read(emptyMap()))
+        assertNull(read(mapOf("rule.$pkg.plan_extension_capability_v2" to true)))
+        assertNull(read(mapOf(key to "true")))
+        assertNull(read(mapOf(key to 1)))
+        assertEquals(false, read(mapOf(key to false)))
+        assertEquals(true, read(mapOf(key to true)))
+    }
+
+    @Test
+    fun groupOverridesPersonalOptOutOnlyWhenItsIndexedMembershipExists() {
+        val input = mapOf(
+            "configured_packages" to setOf("example.app"),
+            "rule.example.app.allow_ordinary_extension" to false,
+            "package_group.example.app" to "group",
+            "group.group.name" to "fixture",
+        )
+        val derived = "rule.example.app.plan_extension_capability_v1"
+        assertEquals(false, MirrorFieldPolicy.project(input)[derived])
+        val members = input + ("group.group.packages" to setOf("example.app"))
+        assertEquals(true, MirrorFieldPolicy.project(members)[derived])
+        assertEquals(false, MirrorFieldPolicy.project(members + ("global.extension_enabled" to false))[derived])
     }
 
     @Test

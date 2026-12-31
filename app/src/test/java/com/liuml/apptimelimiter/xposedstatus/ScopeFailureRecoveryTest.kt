@@ -90,6 +90,19 @@ class ScopeFailureRecoveryTest {
         assertEquals(setOf("B"), result.single().approvedPackages)
     }
 
+    @Test fun onlyExplicitReauthorizationTicketsMayRequestPreviouslyGrantedPackages() {
+        val h = Harness()
+        h.scheduler.request(false) {}
+        h.runNext()
+        val refresh = h.started.single()
+        assertFalse(refresh.allowRevoked)
+        h.scheduler.requestReauthorization {}
+        h.scheduler.complete(refresh, ScopeSyncResult(emptySet(), setOf("revoked"), null))
+        h.runNext()
+        assertTrue(h.started.last().allowRevoked)
+        assertFalse(h.started.last().automatic)
+    }
+
     @Test fun serviceReplacementRejectsOldSuccessAndOldFallbackCache() {
         val published = mutableListOf<XposedFrameworkSnapshot>()
         val session = XposedServiceSession(published::add)

@@ -19,10 +19,12 @@ object FeedbackSender {
         val body: String,
         val attachment: java.io.File,
         val attachmentBytes: Long,
+        val chooserTitle: String,
     )
 
     enum class ShareLaunchResult {
         OPENED,
+        ATTACHMENT_UNAVAILABLE,
         NO_SHARE_TARGET,
         FAILED,
     }
@@ -56,12 +58,16 @@ object FeedbackSender {
             body = body,
             attachment = attachment,
             attachmentBytes = attachment.length(),
+            chooserTitle = if (english) "Choose how to share" else "选择分享方式",
         )
     }
 
     /** Opens the platform chooser so the user can select QQ, WeChat, email, or another app. */
     fun share(context: Context, draft: Draft): ShareLaunchResult {
         return runCatching {
+            if (!draft.attachment.isFile || !draft.attachment.canRead()) {
+                return ShareLaunchResult.ATTACHMENT_UNAVAILABLE
+            }
             val uri = FileProvider.getUriForFile(
                 context,
                 "${context.packageName}.files",
@@ -78,7 +84,7 @@ object FeedbackSender {
             }
             // Package visibility can hide valid handlers from queries. Let the system chooser
             // resolve the intent instead of incorrectly rejecting sharing before it is launched.
-            val chooser = Intent.createChooser(shareIntent, "选择分享方式").apply {
+            val chooser = Intent.createChooser(shareIntent, draft.chooserTitle).apply {
                 // ColorOS destroys an alias-launched host task together with a chooser in the
                 // same task. Keep the platform resolver in its own task so it remains visible.
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)

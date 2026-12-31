@@ -8,6 +8,7 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -26,6 +27,7 @@ import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 import com.liuml.apptimelimiter.core.WarningBannerLayoutPolicy
 import com.liuml.apptimelimiter.core.WindowVisibilitySnapshot
+import com.liuml.apptimelimiter.ui.RuntimeControlSpec
 import com.liuml.apptimelimiter.ui.TargetUiColors
 import com.liuml.apptimelimiter.ui.TargetUiPalette
 import java.lang.ref.WeakReference
@@ -553,8 +555,12 @@ internal class TopWarningBanner private constructor(
                     primaryAction = this
                     if (deferPrimaryAction) visibility = View.GONE
                 }
+                exposeActionRole(actionHitTarget)
                 actionHitTarget.addView(
-                    actionTextView(activity, actionLabel, prominent = false, colors = colors, dp = ::dp),
+                    actionTextView(activity, actionLabel, prominent = false, colors = colors, dp = ::dp).apply {
+                        isDuplicateParentStateEnabled = true
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    },
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -577,6 +583,7 @@ internal class TopWarningBanner private constructor(
                     contentDescription = secondaryActionContentDescription ?: secondaryActionLabel
                     setOnClickListener { onSecondaryAction() }
                 }
+                exposeActionRole(secondaryHitTarget)
                 secondaryHitTarget.addView(
                     actionTextView(
                         activity,
@@ -584,7 +591,10 @@ internal class TopWarningBanner private constructor(
                         prominent = false,
                         colors = colors,
                         dp = ::dp,
-                    ),
+                    ).apply {
+                        isDuplicateParentStateEnabled = true
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    },
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -607,8 +617,12 @@ internal class TopWarningBanner private constructor(
                     contentDescription = exitContentDescription ?: exitLabel
                     setOnClickListener { onExit() }
                 }
+                exposeActionRole(exitHitTarget)
                 exitHitTarget.addView(
-                    actionTextView(activity, exitLabel, prominent = false, colors = colors, dp = ::dp),
+                    actionTextView(activity, exitLabel, prominent = false, colors = colors, dp = ::dp).apply {
+                        isDuplicateParentStateEnabled = true
+                        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    },
                     FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -711,6 +725,15 @@ internal class TopWarningBanner private constructor(
             }
         }
 
+        private fun exposeActionRole(view: View) {
+            view.accessibilityDelegate = object : View.AccessibilityDelegate() {
+                override fun onInitializeAccessibilityNodeInfo(host: View, info: android.view.accessibility.AccessibilityNodeInfo) {
+                    super.onInitializeAccessibilityNodeInfo(host, info)
+                    if (host.isClickable) info.className = android.widget.Button::class.java.name
+                }
+            }
+        }
+
         private fun actionTextView(
             activity: Activity,
             label: String,
@@ -720,20 +743,27 @@ internal class TopWarningBanner private constructor(
         ) = TextView(activity).apply {
             text = label
             setTextColor(if (prominent) colors.onPrimary else colors.onPrimaryContainer)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, if (prominent) 13f else 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             gravity = Gravity.CENTER
-            minHeight = dp(48)
+            minHeight = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            minWidth = dp(if (prominent) 0 else 56)
+            minWidth = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
             setPadding(dp(if (prominent) 13 else 10), 0, dp(if (prominent) 13 else 10), 0)
-            background = roundedBackground(
-                color = if (prominent) colors.primary else colors.primaryContainer,
-                radius = dp(if (prominent) 14 else 18).toFloat(),
-                strokeWidth = if (prominent) 0 else dp(1),
-                strokeColor = if (prominent) Color.TRANSPARENT else colors.outline,
+            val radius = dp(RuntimeControlSpec.ACTION_CORNER_DP).toFloat()
+            val rippleColor = if (prominent) colors.onPrimary else colors.onPrimaryContainer
+            background = RippleDrawable(
+                ColorStateList.valueOf((rippleColor and 0x00ffffff) or 0x33000000),
+                roundedBackground(
+                    color = if (prominent) colors.primary else colors.primaryContainer,
+                    radius = radius,
+                    strokeWidth = if (prominent) 0 else dp(1),
+                    strokeColor = if (prominent) Color.TRANSPARENT else colors.outline,
+                ),
+                roundedBackground(Color.WHITE, radius),
             )
+            exposeActionRole(this)
             isClickable = false
             isFocusable = false
         }
@@ -859,7 +889,7 @@ internal class TopWarningBanner private constructor(
         private const val TOP_MARGIN_DP = 10
         private const val MAX_LANDSCAPE_WIDTH_DP = 520
         private const val FULL_SCREEN_PADDING_DP = 20
-        private const val FULL_SCREEN_ACTION_TOUCH_DP = 48
+        private const val FULL_SCREEN_ACTION_TOUCH_DP = RuntimeControlSpec.ACTION_MIN_HEIGHT_DP
         private const val VISIBILITY_POLL_INTERVAL_MS = 25L
     }
 }

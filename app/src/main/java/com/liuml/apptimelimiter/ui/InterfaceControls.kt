@@ -25,7 +25,7 @@ internal fun Button(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = RoundedCornerShape(14.dp),
+    shape: Shape = RoundedCornerShape(RuntimeControlSpec.ACTION_CORNER_DP.dp),
     colors: ButtonColors = ButtonDefaults.buttonColors(),
     elevation: ButtonElevation? = null,
     border: BorderStroke? = null,
@@ -33,7 +33,7 @@ internal fun Button(
     interactionSource: MutableInteractionSource? = null,
     content: @Composable RowScope.() -> Unit,
 ) = androidx.compose.material3.Button(
-    onClick, modifier.heightIn(min = 48.dp), enabled, shape, colors, elevation,
+    onClick, modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp), enabled, shape, colors, elevation,
     border, contentPadding, interactionSource, content,
 )
 
@@ -42,16 +42,30 @@ internal fun OutlinedButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    shape: Shape = RoundedCornerShape(14.dp),
+    shape: Shape = RoundedCornerShape(RuntimeControlSpec.ACTION_CORNER_DP.dp),
     colors: ButtonColors = ButtonDefaults.outlinedButtonColors(containerColor = MaterialTheme.colorScheme.surface),
     elevation: ButtonElevation? = null,
-    border: BorderStroke? = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+    border: BorderStroke? = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
     contentPadding: PaddingValues = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
     interactionSource: MutableInteractionSource? = null,
     content: @Composable RowScope.() -> Unit,
 ) = androidx.compose.material3.OutlinedButton(
-    onClick, modifier.heightIn(min = 48.dp), enabled, shape, colors, elevation,
+    onClick, modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp), enabled, shape, colors, elevation,
     border, contentPadding, interactionSource, content,
+)
+
+@Composable
+internal fun TextButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    content: @Composable RowScope.() -> Unit,
+) = androidx.compose.material3.TextButton(
+    onClick = onClick,
+    modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+    enabled = enabled,
+    shape = RoundedCornerShape(RuntimeControlSpec.ACTION_CORNER_DP.dp),
+    content = content,
 )
 
 /** The visual track is compact; its accessible/touch area remains at least 48dp. */

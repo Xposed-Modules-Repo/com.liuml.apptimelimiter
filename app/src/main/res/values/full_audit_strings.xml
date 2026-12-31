@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="full_audit_language">Language</string>
+    <string name="full_audit_display_language">Choose the display language for Time Stop.</string>
+    <string name="full_audit_follow_system">Follow system</string>
+    <string name="full_audit_settings">Settings</string>
+    <string name="full_audit_hook_outside">Outside scope</string>
+    <string name="full_audit_hook_idle">In scope, awaiting verification</string>
+    <string name="full_audit_hook_verified">Verified</string>
+    <string name="full_audit_hook_restart">Restart needed</string>
+    <string name="full_audit_hook_failed">Hook failed</string>
+    <string name="full_audit_hook_historical">Previously verified</string>
+    <string name="full_audit_hook_pending">Hook verification pending</string>
+    <string name="full_audit_rule_enabled">Rule enabled</string>
+    <string name="full_audit_hook_scope_unknown">Scope unconfirmed</string>
+</resources>

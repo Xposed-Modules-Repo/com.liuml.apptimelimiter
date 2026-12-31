@@ -516,6 +516,30 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
             .filter { it.startsWith("$boot|$mode|") }.takeLast(15) + entry).toMutableSet()).commit())
     }
 
+    @Synchronized
+    internal fun sharedExtensionDepartureKeys(group: String, round: String, boot: Int, mode: Long): Set<String> {
+        if (round.isBlank() || boot < 0) return emptySet()
+        val prefix = "$boot|$mode|$round|"
+        return db.rawQuery("SELECT value FROM state WHERE namespace=? AND key=?",
+            arrayOf(SHARED_EXTENSION_DEPARTURE_NAMESPACE, group)).use {
+            if (!it.moveToFirst()) emptySet() else
+                (PreOpenGateStorageCodec.decode(it.getString(0)).value as? Set<*>).orEmpty()
+                    .filterIsInstance<String>().filter { key -> key.startsWith(prefix) }
+                    .mapTo(mutableSetOf()) { key -> key.removePrefix(prefix) }
+        }
+    }
+
+    internal fun saveSharedExtensionDeparture(group: String, round: String, boot: Int, mode: Long, authorityKey: String) =
+        transaction {
+            require(boot >= 0 && round.isNotBlank() && round.length <= 160 && authorityKey.isNotBlank())
+            val prefs = preferences(SHARED_EXTENSION_DEPARTURE_NAMESPACE)
+            val prefix = "$boot|$mode|"
+            val entry = "$prefix$round|$authorityKey"
+            val recent = prefs.getStringSet(group, emptySet()).orEmpty()
+            if (entry !in recent) check(prefs.edit().putStringSet(group, (recent
+                .filter { it.startsWith(prefix) }.takeLast(15) + entry).toMutableSet()).commit())
+        }
+
     /** V1 keeps its one-shot consume contract; V2 is queried without consuming its receipt. */
     fun consumePreOpenGateResult(token: String, packageName: String, nowElapsed: Long = android.os.SystemClock.elapsedRealtime(),
         currentBoot: Int? = null): PreOpenGateRecord? = transaction {
@@ -704,6 +728,7 @@ class ManagerControlDatabase internal constructor(context: Context, name: String
     companion object {
         private const val DAILY_LAUNCH_NAMESPACE = "daily_launch_quota_v1"
         private const val PRE_OPEN_EXTENSION_NAMESPACE = "pre_open_extension_v1"
+        private const val SHARED_EXTENSION_DEPARTURE_NAMESPACE = "shared_extension_departure_v1"
         private const val PRE_OPEN_GATE_NAMESPACE = "pre_open_gate_v1"
         private const val DAILY_GATE_COUNT_NAMESPACE = "daily_gate_count_v1"
         @Volatile private var instance: ManagerControlDatabase? = null

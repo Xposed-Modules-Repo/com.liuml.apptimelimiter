@@ -6,11 +6,13 @@ import android.content.res.Configuration
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
 import android.graphics.Rect
+import android.graphics.drawable.LayerDrawable
 import android.os.Looper
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.ContextThemeWrapper
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -19,6 +21,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.liuml.apptimelimiter.ui.ExtensionChoiceControls
 import com.liuml.apptimelimiter.ui.SessionPlanPanel
 import com.liuml.apptimelimiter.ui.PreOpenPanelFactory
 import com.liuml.apptimelimiter.ipc.RuleContract
@@ -38,7 +41,7 @@ import org.junit.runner.RunWith
 /**
  * Isolated View contracts only: no targetContext, Activity, Provider, rules, settings or data writes.
  * These unattached Views are measured on the main thread; no heartbeat/attach timer is started.
- * Real window insets, touch routing, lifecycle reattachment and screenshots need device acceptance.
+ * Window-level input injection, platform insets, lifecycle reattachment and screenshots need device acceptance.
  */
 @RunWith(AndroidJUnit4::class)
 class ControlPanelInstrumentedTest {
@@ -76,11 +79,17 @@ class ControlPanelInstrumentedTest {
         }
     }
 
-    private fun context(widthDp: Int = 360, heightDp: Int = 640, fontScale: Float = 1f): Context {
+    private fun context(
+        widthDp: Int = 360,
+        heightDp: Int = 640,
+        fontScale: Float = 1f,
+        densityDpi: Int? = null,
+    ): Context {
         check(Looper.myLooper() == Looper.getMainLooper())
         val testContext = instrumentation.context
         val configuration = Configuration(testContext.resources.configuration).apply {
             this.fontScale = fontScale
+            if (densityDpi != null) this.densityDpi = densityDpi
             screenWidthDp = widthDp
             screenHeightDp = heightDp
             smallestScreenWidthDp = minOf(widthDp, heightDp)
@@ -101,6 +110,8 @@ class ControlPanelInstrumentedTest {
         fullPage: Boolean = false,
         english: Boolean = true,
         usage: List<String> = emptyList(),
+        canChooseExtension: Boolean? = null,
+        limitSliderToAllowance: Boolean = false,
     ) = SessionPlanPanel(
         context = context, colors = TargetUiPalette.resolve(context), english = english,
         copy = SessionPlanPanelCopy(
@@ -113,7 +124,8 @@ class ControlPanelInstrumentedTest {
         maxAllowedMillis = maximum, onStart = { actions.starts.add(it) },
         onSkip = { actions.skips++ }, onExit = { actions.exits++ }, onClose = { actions.closes++ },
         waitSeconds = waitSeconds, allowSkip = allowSkip, planningEnabled = planning,
-        fullPage = fullPage, waitDeadlineElapsed = deadline,
+        fullPage = fullPage, waitDeadlineElapsed = deadline, extensionChoiceEnabled = canChooseExtension,
+        limitSliderToAllowance = limitSliderToAllowance,
     )
 
     private class Restriction(val panel: WindowRestrictionPanel, val actions: Actions) {
@@ -354,11 +366,24 @@ class ControlPanelInstrumentedTest {
 
     @Test fun backIsConsumedWhileWaitingOrWhenPlanningIsRequired() = main {
         val waiting = Actions()
-        assertTrue(plan(actions = waiting, waitSeconds = 60L).handleBack())
+        val waitPanel = plan(actions = waiting, waitSeconds = 60L)
+        assertTrue(waitPanel.handleBack())
+        assertTrue(text(waitPanel, "Keep waiting, or choose to exit the app."))
         assertEquals(0, waiting.skips + waiting.closes + waiting.exits)
         val required = Actions()
-        assertTrue(plan(actions = required, allowSkip = false).handleBack())
+        val requiredPanel = plan(actions = required, allowSkip = false)
+        assertTrue(requiredPanel.handleBack())
+        assertTrue(text(requiredPanel, "Choose a required plan, or exit the app."))
         assertEquals(0, required.skips + required.closes + required.exits)
+    }
+
+    @Test fun disabledExtensionShowsReasonWithoutEnablingTheOption() = main {
+        val panel = plan(canChooseExtension = false, fullPage = true)
+        assertTrue(text(panel, "Extensions are off"))
+        val checkbox = descendants(panel).filterIsInstance<android.widget.CheckBox>().single()
+        assertFalse(checkbox.isEnabled)
+        assertFalse(checkbox.isChecked)
+        assertEquals(false, panel.extensionChoiceDraft())
     }
 
     @Test fun repeatedStartAndCompetingActionsInvokeOnlyOneCallbackPerAttempt() = main {
@@ -556,6 +581,113 @@ class ControlPanelInstrumentedTest {
         assertTrue(text(panel, "7 min"))
         button(panel.actions, "Start plan").performClick()
         assertEquals(listOf(420_000L), actions.starts)
+    }
+
+    @Test fun planSeekBarAcceptsOffsetTouchesAndSubmitsTheSelectedEndpoint() = main {
+        val actions = Actions()
+        val panel = plan(
+            context = context(densityDpi = 420), maximum = 10 * 60_000L, actions = actions,
+            limitSliderToAllowance = true,
+        )
+        val slider = descendants(panel).filterIsInstance<SeekBar>().single()
+        assertOffsetTouchEndpoints(panel, slider, 10)
+        assertEquals(600_000L, panel.draftMillis())
+        assertTrue(text(panel, "10 min"))
+        button(panel.actions, "Start plan").performClick()
+        assertEquals(listOf(600_000L), actions.starts)
+    }
+
+    @Test fun planSeekBarWithoutClippingKeepsFullRangeAndEnforcesTheAllowance() = main {
+        val actions = Actions()
+        val panel = plan(maximum = 10 * 60_000L, actions = actions, limitSliderToAllowance = false)
+        val slider = descendants(panel).filterIsInstance<SeekBar>().single()
+        measure(panel, 360, 640)
+        assertEquals(1, slider.min)
+        assertEquals(60, slider.max)
+        val bounds = visibleSeekBarBounds(panel, slider)
+        val centerY = bounds.exactCenterY()
+        val left = bounds.left + slider.paddingLeft
+        val trackWidth = bounds.width() - slider.paddingLeft - slider.paddingRight
+        val elevenMinutes = 11
+        val fraction = (elevenMinutes - slider.min).toFloat() / (slider.max - slider.min)
+        tapSeekBar(panel, left + trackWidth * fraction, centerY, centerY)
+        assertEquals(elevenMinutes, slider.progress)
+        assertEquals(660_000L, panel.draftMillis())
+        assertFalse(button(panel.actions, "Start plan").isEnabled)
+        assertTrue(actions.starts.isEmpty())
+
+        // A nearby tap can grab the thumb without moving it. Use one user key step instead.
+        assertEquals(1, slider.keyProgressIncrement)
+        // This detached fixture has no window to switch out of touch mode.
+        slider.isFocusableInTouchMode = true
+        assertTrue("Slider did not receive keyboard focus", slider.requestFocus())
+        val decrement = if (slider.layoutDirection == View.LAYOUT_DIRECTION_RTL) {
+            KeyEvent.KEYCODE_DPAD_RIGHT
+        } else {
+            KeyEvent.KEYCODE_DPAD_LEFT
+        }
+        val keyDown = KeyEvent(KeyEvent.ACTION_DOWN, decrement)
+        assertTrue("Slider did not handle the decrement key", slider.dispatchKeyEvent(keyDown))
+        slider.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, decrement))
+        assertEquals(10, slider.progress)
+        assertEquals(600_000L, panel.draftMillis())
+        val start = button(panel.actions, "Start plan")
+        assertTrue(start.isEnabled)
+        start.performClick()
+        assertEquals(listOf(600_000L), actions.starts)
+    }
+
+    @Test fun extensionSeekBarAcceptsOffsetTouchesAndKeepsTheWholeMinuteEndpoints() = main {
+        val panel = restriction(context(densityDpi = 420)).panel
+        val selected = mutableListOf<Int>()
+        var confirmed = 0
+        panel.configureExtensionChoice({}, { selected += it }, { confirmed++ }, {})
+        panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(10, 5))
+        val slider = descendants(panel).filterIsInstance<SeekBar>().single()
+        assertOffsetTouchEndpoints(panel, slider, 10)
+        assertEquals(listOf(1, 10), selected)
+        button(panel, "Extend by 10 min").performClick()
+        assertEquals(1, confirmed)
+    }
+
+    private fun assertOffsetTouchEndpoints(panel: ViewGroup, slider: SeekBar, maximum: Int) {
+        measure(panel, 360, 640)
+        assertEquals(420, slider.resources.displayMetrics.densityDpi)
+        assertEquals(dp(panel, 48), slider.height)
+        val track = slider.progressDrawable as LayerDrawable
+        assertEquals(dp(panel, 4), track.getLayerHeight(0))
+        assertEquals(dp(panel, 4), track.getLayerHeight(1))
+        assertEquals(dp(panel, 20), slider.thumb.intrinsicHeight)
+        assertEquals(dp(panel, 20), slider.thumb.intrinsicWidth)
+        assertEquals(1, slider.min)
+        assertEquals(maximum, slider.max)
+        val bounds = visibleSeekBarBounds(panel, slider)
+        val centerY = bounds.exactCenterY()
+        val yOffset = 17 * panel.resources.displayMetrics.density
+        assertTrue("Use a starting value that distinguishes a successful hit", slider.progress in 2 until maximum)
+        tapSeekBar(panel, (bounds.left + slider.paddingLeft).toFloat(), centerY - yOffset, centerY)
+        assertEquals(1, slider.progress)
+        tapSeekBar(panel, (bounds.right - slider.paddingRight).toFloat(), centerY + yOffset, centerY)
+        assertEquals(maximum, slider.progress)
+    }
+
+    private fun visibleSeekBarBounds(panel: ViewGroup, slider: SeekBar): Rect {
+        val scroll = generateSequence(slider.parent) { it.parent }.filterIsInstance<ScrollView>().first()
+        val sliderInScroll = boundsIn(scroll, slider)
+        scroll.scrollBy(0, sliderInScroll.centerY() - scroll.height / 2)
+        return boundsIn(panel, slider)
+    }
+
+    private fun tapSeekBar(panel: ViewGroup, x: Float, y: Float, centerY: Float) {
+        val time = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(time, time, action, x, y, 0)
+            try {
+                assertTrue("Touch at offset ${y - centerY} was not routed", panel.dispatchTouchEvent(event))
+            } finally {
+                event.recycle()
+            }
+        }
     }
 
     @Test fun sessionActionsRemainReachableAtExtraLargeFont() = main { sessionLayout(360, 640, 3.2f) }

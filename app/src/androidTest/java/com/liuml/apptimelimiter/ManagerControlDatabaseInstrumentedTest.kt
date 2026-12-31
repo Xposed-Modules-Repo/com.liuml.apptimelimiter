@@ -116,6 +116,25 @@ class ManagerControlDatabaseInstrumentedTest {
         assertEquals(granted.parentOverride, ParentAuthStore.pendingOverride(identity, now()))
     }
 
+    @Test fun hookPinEntryBindingAndConsumptionSurviveDatabaseReopen() {
+        val caller = ParentAuthTaskEntryPolicy.Caller(identity.packageName, 10123)
+        ParentAuthStore.initializeForTests(db, 7)
+        val issued = ParentAuthStore.issue("task-pin-ticket", identity, "incident", "QUOTA", wall(),
+            taskCallerUid = caller.uid)
+        db.closeForTests()
+        db = ManagerControlDatabase(context, "$prefix.db") { enabled }
+        ParentAuthStore.initializeForTests(db, 7)
+        assertNull(ParentAuthStore.consumeForUi(issued.token, wall()))
+        assertNull(ParentAuthStore.consumeForUi(issued.token, wall(), caller.copy(uid = 10124)) { true })
+        val consumed = ParentAuthStore.consumeForUi(issued.token, wall(), caller) { true }!!
+        assertEquals(issued.expiresAtElapsedMillis, consumed.expiresAtElapsedMillis)
+        db.closeForTests()
+        db = ManagerControlDatabase(context, "$prefix.db") { enabled }
+        ParentAuthStore.initializeForTests(db, 7)
+        assertTrue(ParentAuthStore.challenge(issued.token)!!.uiConsumed)
+        assertNull(ParentAuthStore.consumeForUi(issued.token, wall(), caller) { true })
+    }
+
     @Test fun pomodoroRuntimeSurvivesDatabaseReopenAndStopIsGenerationBound() {
         val runtime = PomodoroRuntimeRepository(context, db)
         val result = runtime.tryStart(PomodoroConfig(focusMinutes = 180))

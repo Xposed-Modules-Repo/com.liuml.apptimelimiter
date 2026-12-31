@@ -162,6 +162,8 @@ data class TemporaryParentOverride(
     val expiresAtElapsedMillis: Long,
     val pendingDurationMillis: Long = 0L,
     val pendingQuotaDay: String = "",
+    // Identifies this in-memory reservation across READ and ACTIVATE. It is not an authorization.
+    internal val activationBinding: String = "",
 )
 
 object ParentOverrideDurationPolicy {
@@ -216,6 +218,10 @@ object ManagerUnlockSessionPolicy {
 }
 
 object ParentControlSessionPolicy {
+    /** A verified grant may be read after the original target already resumed. */
+    fun isMatchingGrantedReturn(originTask: Int, resumedTask: Int, resumedAndAlive: Boolean): Boolean =
+        originTask >= 0 && originTask == resumedTask && resumedAndAlive
+
     /** Allows a read-only Provider probe when resuming the task covered by the confirmed page. */
     fun isTaskRestrictionReturn(
         resumedTask: Int,

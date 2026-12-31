@@ -104,9 +104,10 @@ class RuleDecisionSnapshotTest {
     }
 
     @Test fun planOnlyDoesNotRecordQuotaHit() {
-        assertFalse(com.liuml.apptimelimiter.nonroot.NonRootLimitHitPolicy.shouldRecord(
+        assertNull(com.liuml.apptimelimiter.nonroot.NonRootLimitHitPolicy.incidentToRecord(
             com.liuml.apptimelimiter.nonroot.NonRootBlockReason.SESSION_PLAN,
-            quotaIncidentIsNew = true, scheduleIncidentIsNew = true,
+            quotaIncidentId = "app-launch|target|round",
+            newScheduleIncidentToken = "schedule:target:test",
         ))
     }
 

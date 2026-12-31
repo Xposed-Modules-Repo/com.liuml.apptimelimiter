@@ -4,6 +4,10 @@ import android.content.Context
 import android.view.KeyEvent
 import android.view.View
 import android.widget.FrameLayout
+import androidx.core.view.AccessibilityDelegateCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import com.liuml.apptimelimiter.core.EmbeddedSafeAreaPolicy.Edges
 import com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy
 
 /** The restriction surface shared by target windows and independent Activity hosts. */
@@ -14,8 +18,24 @@ class WindowRestrictionPanel(
     onExit: () -> Unit,
     onPin: () -> Unit,
     onExtend: () -> Unit,
+    private val windowInsetsHandledByHost: Boolean = false,
 ) : FrameLayout(context) {
-    internal val content = ControlPanelView(context, colors, english, compact = true)
+    internal val content = ControlPanelView(
+        context, colors, english, compact = true, windowInsetsHandledByHost = windowInsetsHandledByHost,
+    )
+
+    private var embeddedSafeAreaReady = !windowInsetsHandledByHost
+
+    internal fun applyEmbeddedSafeArea(safe: Edges): Boolean {
+        val awaitingLayout = content.applyEmbeddedSafeArea(safe)
+        embeddedSafeAreaReady = !awaitingLayout
+        return awaitingLayout
+    }
+
+    override fun onDetachedFromWindow() {
+        if (windowInsetsHandledByHost) embeddedSafeAreaReady = false
+        super.onDetachedFromWindow()
+    }
     private var extensionChoice: ExtensionChoiceControls? = null
     private var selectionOwnsHeading = false
     private var restrictionHeading: CharSequence = ""
@@ -23,7 +43,13 @@ class WindowRestrictionPanel(
         setPadding(0, content.ui.dp(10), 0, content.ui.dp(10))
         visibility = View.GONE
         isFocusable = true
-        minimumHeight = content.ui.dp(48)
+        minimumHeight = content.ui.dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
+        ViewCompat.setAccessibilityDelegate(this, object : AccessibilityDelegateCompat() {
+            override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+                super.onInitializeAccessibilityNodeInfo(host, info)
+                info.className = android.widget.Button::class.java.name
+            }
+        })
         setTextColor(colors.primary)
         setOnClickListener {
             restrictionDetailsExpanded = !restrictionDetailsExpanded
@@ -63,6 +89,13 @@ class WindowRestrictionPanel(
 
     init {
         content.keepRestrictionUsageSpace()
+        content.setCompactExtensionOutcome(content.ui.textView(
+            content.ui.text("延时机会已过期", "Extension offer expired"),
+            ControlPanelStyle.TextRole.HELPER,
+        ).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            setPadding(content.ui.dp(8), content.ui.dp(8), content.ui.dp(8), content.ui.dp(8))
+        })
         isClickable = true
         isFocusableInTouchMode = true
         setBackgroundColor(colors.background)
@@ -150,6 +183,17 @@ class WindowRestrictionPanel(
         )
     }
 
+    /** Fixed to the host's current restriction round. This acknowledgement grants nothing. */
+    internal fun setExtensionOfferExpired(expired: Boolean) {
+        content.showCompactExtensionOutcome(expired)
+        val entry = extensionChoice?.entry ?: return
+        if (!expired || !exitButton.isEnabled) return
+        if (entry.hasFocus()) exitButton.requestFocus()
+        if (entry.createAccessibilityNodeInfo().isAccessibilityFocused) {
+            exitButton.performAccessibilityAction(AccessibilityNodeInfoCompat.AccessibilityActionCompat.ACTION_ACCESSIBILITY_FOCUS.id, null)
+        }
+    }
+
     internal fun setRestrictionHeading(title: CharSequence) {
         restrictionHeading = title
         renderRestrictionHeading()
@@ -165,13 +209,13 @@ class WindowRestrictionPanel(
     internal val extensionEntryButton: android.widget.Button? get() = extensionChoice?.entry
 
     internal fun isExtensionEntryLaidOut(requireWindowFocus: Boolean): Boolean =
-        extensionChoice?.isEntryLaidOut(requireWindowFocus) == true
+        embeddedSafeAreaReady && extensionChoice?.isEntryLaidOut(requireWindowFocus) == true
 
     internal fun isExtensionEntryReady(requireWindowFocus: Boolean = true): Boolean =
-        extensionChoice?.isEntryReady(requireWindowFocus) == true
+        embeddedSafeAreaReady && extensionChoice?.isEntryReady(requireWindowFocus) == true
 
     internal fun isExtensionSelectionOperable(requireWindowFocus: Boolean = true): Boolean =
-        extensionChoice?.isSelectionOperable(requireWindowFocus) == true
+        embeddedSafeAreaReady && extensionChoice?.isSelectionOperable(requireWindowFocus) == true
 
     internal fun updateTemporaryAccessSection() {
         temporaryAccessTitle.visibility = if (RestrictionPagePresentationPolicy.showTemporaryAccess(

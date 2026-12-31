@@ -48,12 +48,21 @@ class DeviceUsageStatsRepository(context: Context) {
 
     fun usageSnapshot(
         packageNames: Collection<String>, date: LocalDate, reuseCached: Boolean = true,
+    ): CalculatedUsageSnapshot = usageSnapshot(packageNames, date, reuseCached, presentation = false)
+
+    /** Activity-class repair is restricted to the statistics views. Enforcement keeps its input. */
+    fun statisticsSnapshot(packageNames: Collection<String>, date: LocalDate): CalculatedUsageSnapshot =
+        usageSnapshot(packageNames, date, reuseCached = true, presentation = true)
+
+    private fun usageSnapshot(
+        packageNames: Collection<String>, date: LocalDate, reuseCached: Boolean, presentation: Boolean,
     ): CalculatedUsageSnapshot {
         if (packageNames.isEmpty() || !hasUsageAccess() ||
             appContext.getSystemService(android.os.UserManager::class.java)?.isUserUnlocked != true
         ) return CalculatedUsageSnapshot()
         val now = System.currentTimeMillis()
         val tracked = packageNames.toSet()
+        val useActivityClass = presentation && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
         val zone = ZoneId.systemDefault()
         val zoneId = zone.id
         val nowElapsed = SystemClock.elapsedRealtime()
@@ -78,6 +87,7 @@ class DeviceUsageStatsRepository(context: Context) {
         if (reuseCached) synchronized(this) {
             summariesCache?.takeIf {
                 it.day == date && it.zoneId == zoneId && it.packageNames == tracked &&
+                    it.useActivityClass == useActivityClass &&
                     it.boot == boot && it.exclusions == exclusions &&
                     nowElapsed - it.measuredAtElapsedMillis in 0L..PROVIDER_CACHE_MS &&
                     now - it.measuredAtWallMillis in 0L..PROVIDER_CACHE_MS
@@ -97,11 +107,17 @@ class DeviceUsageStatsRepository(context: Context) {
                 @Suppress("DEPRECATION")
                 when (event.eventType) {
                     UsageEvents.Event.MOVE_TO_FOREGROUND -> if (event.packageName in tracked) {
-                        add(UsageTransition(event.packageName, event.timeStamp, true))
+                        add(UsageTransition(event.packageName, event.timeStamp, true,
+                            event.className.takeIf { useActivityClass }))
                     }
 
                     UsageEvents.Event.MOVE_TO_BACKGROUND -> if (event.packageName in tracked) {
-                        add(UsageTransition(event.packageName, event.timeStamp, false))
+                        add(UsageTransition(event.packageName, event.timeStamp, false,
+                            event.className.takeIf { useActivityClass }))
+                    }
+
+                    UsageEvents.Event.ACTIVITY_STOPPED -> if (useActivityClass && event.packageName in tracked) {
+                        add(UsageTransition(event.packageName, event.timeStamp, false, event.className, stopped = true))
                     }
 
                     else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -124,9 +140,9 @@ class DeviceUsageStatsRepository(context: Context) {
             queryEnd,
             transitions,
             exclusions = exclusions,
-        )
+        ).copy(queryWindow = StatisticsSystemQueryWindow(startOfDay, queryEnd))
         synchronized(this) {
-            summariesCache = CachedSummaries(date, zoneId, tracked, nowElapsed, now, boot, exclusions, calculated)
+            summariesCache = CachedSummaries(date, zoneId, tracked, useActivityClass, nowElapsed, now, boot, exclusions, calculated)
         }
         return calculated
     }
@@ -253,6 +269,7 @@ class DeviceUsageStatsRepository(context: Context) {
         val day: LocalDate,
         val zoneId: String,
         val packageNames: Set<String>,
+        val useActivityClass: Boolean,
         val measuredAtElapsedMillis: Long,
         val measuredAtWallMillis: Long,
         val boot: Int,

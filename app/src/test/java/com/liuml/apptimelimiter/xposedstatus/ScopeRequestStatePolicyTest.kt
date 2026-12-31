@@ -15,6 +15,30 @@ import org.junit.Test
  */
 class ScopeRequestStatePolicyTest {
     @Test
+    fun revokedScopeNeedsDeliberateApprovalEvenWhenAnotherPackageChangesTheGeneration() {
+        val desired = setOf("revoked", "firstTime", "current")
+        val actual = setOf("current")
+        val managed = setOf("revoked", "current", "removedRule")
+        val revoked = ScopeAutoRequestPolicy.revokedPackages(desired, actual, managed, frameworkReadable = true)
+        assertEquals(setOf("revoked"), revoked)
+        assertEquals(
+            setOf("firstTime"),
+            ScopeAutoRequestPolicy.requestPackages(desired - actual, revoked, false, false),
+        )
+        assertEquals(
+            setOf("revoked", "firstTime"),
+            ScopeAutoRequestPolicy.requestPackages(desired - actual, revoked, false, true),
+        )
+    }
+
+    @Test
+    fun unavailableFrameworkDoesNotTreatCachedScopeAsARevocation() {
+        assertEquals(
+            emptySet<String>(),
+            ScopeAutoRequestPolicy.revokedPackages(setOf("app"), emptySet(), setOf("app"), frameworkReadable = false),
+        )
+    }
+    @Test
     fun aRecentRequestDoesNotSuppressReEnabledScope() {
         assertFalse(ScopeAutoRequestPolicy.isInRetryWindow("49:apps", "47:apps", 1_000L, 2_000L))
         assertFalse(ScopeAutoRequestPolicy.isInRetryWindow("49:apps", null, 1_000L, 2_000L))

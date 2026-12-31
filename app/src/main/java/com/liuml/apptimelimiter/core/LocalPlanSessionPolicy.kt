@@ -24,10 +24,22 @@ internal class LocalPlanSessionPolicy(
     val expiresElapsed: Long = Math.addExact(createdElapsed, TTL_MILLIS)
     private var owner = 0L
     private var receipt: Receipt? = null
+    private var receiptDelivered = false
     private var invalidReason: String? = null
 
     fun invalidate() { invalidReason = "state_changed" }
-    fun deliveryFailed() { invalidReason = "delivery_failed" }
+    fun deliverySucceeded() { if (receipt != null) receiptDelivered = true }
+    fun deliveryFailed() {
+        receiptDelivered = false
+        invalidReason = "delivery_failed"
+    }
+
+    // The original session may no longer accept selections. A successful earlier delivery can
+    // still be acknowledged, with no new owner, delivery or transition, to the matching caller.
+    fun deliveredAction(expectedOwner: Long, requestId: String, expectedAction: String): String? =
+        receipt?.takeIf { receiptDelivered }?.takeIf {
+            it.owner == expectedOwner && it.requestId == requestId && it.action == expectedAction
+        }?.action
 
     /** Ends only an unfinished presentation; submitted receipts remain terminal. */
     fun dismissPresentation(): Boolean {

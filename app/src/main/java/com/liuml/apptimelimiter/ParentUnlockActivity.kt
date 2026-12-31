@@ -8,11 +8,15 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
@@ -23,9 +27,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
@@ -35,9 +44,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import com.liuml.apptimelimiter.core.ParentOverrideDurationPolicy
-import com.liuml.apptimelimiter.data.AppLanguageMode
 import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.localization.SupportedLanguage
+import com.liuml.apptimelimiter.localization.UiLanguage
 import com.liuml.apptimelimiter.data.AppThemeColor
 import com.liuml.apptimelimiter.data.AppThemeMode
 import com.liuml.apptimelimiter.data.GlobalSettings
@@ -47,8 +56,11 @@ import com.liuml.apptimelimiter.ipc.RuleContract
 import com.liuml.apptimelimiter.security.ChildLockRepository
 import com.liuml.apptimelimiter.security.ParentAuthStatus
 import com.liuml.apptimelimiter.security.ParentAuthStore
+import com.liuml.apptimelimiter.security.ParentAuthTaskEntryPolicy
 import com.liuml.apptimelimiter.security.PinVerificationResult
 import com.liuml.apptimelimiter.ui.Button
+import com.liuml.apptimelimiter.ui.OutlinedButton
+import com.liuml.apptimelimiter.ui.RuntimeControlSpec
 import com.liuml.apptimelimiter.ui.theme.TimeStopTheme
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -69,7 +81,15 @@ class ParentUnlockActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (!ControlActivityGuard.admit(this, savedInstanceState != null)) return
+        val taskCaller = if (intent.action == ACTION_HOOK_TASK_ENTRY) {
+            ControlActivityGuard.verifiedParentAuthTaskCaller(this) ?: run { finish(); return }
+        } else {
+            if (!ControlActivityGuard.admit(this, savedInstanceState != null)) {
+                finish()
+                return
+            }
+            null
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         val token = intent.getStringExtra(EXTRA_TOKEN).orEmpty()
@@ -81,7 +101,8 @@ class ParentUnlockActivity : FragmentActivity() {
             override fun handleOnBackPressed() { session.cancel("PARENT_AUTH_CANCELLED") }
         })
         session.start(applicationContext, token, saved?.getBoolean(STATE_AUTHORIZED) == true,
-            saved?.getString(STATE_TARGET_PACKAGE).orEmpty(), saved?.getLong(STATE_DEADLINE_ELAPSED) ?: 0L)
+            saved?.getString(STATE_TARGET_PACKAGE).orEmpty(), saved?.getLong(STATE_DEADLINE_ELAPSED) ?: 0L,
+            resources.configuration.locales.get(0)?.language, taskCaller)
         buildContent()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -99,6 +120,7 @@ class ParentUnlockActivity : FragmentActivity() {
         }
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     private fun buildContent() {
         setContent {
             val state by session.state.collectAsState()
@@ -142,6 +164,7 @@ class ParentUnlockActivity : FragmentActivity() {
                         Text(
                             if (english) "Unlock with PIN" else "PIN 临时放行",
                             style = MaterialTheme.typography.headlineMedium,
+                            modifier = Modifier.semantics { heading() },
                             fontWeight = FontWeight.Bold,
                         )
                         Spacer(Modifier.height(10.dp))
@@ -201,35 +224,55 @@ class ParentUnlockActivity : FragmentActivity() {
                             } else null,
                         )
                         Spacer(Modifier.height(16.dp))
-                        Text(
-                            if (english) {
-                                "Temporarily allow for $selectedDurationMinutes min"
-                            } else {
-                                "临时放行 $selectedDurationMinutes 分钟"
-                            },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        val minimumMinutes = ParentOverrideDurationPolicy.MIN_MINUTES
+                        val maximumMinutes = ParentOverrideDurationPolicy.MAX_MINUTES
+                        val durationLabel = if (english) "Temporary allowance duration" else "临时放行时长"
+                        val duration = RuntimeControlSpec.minutes(selectedDurationMinutes.toLong(), english)
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text(durationLabel, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                duration,
+                                Modifier.weight(1f),
+                                textAlign = TextAlign.End,
+                                style = MaterialTheme.typography.headlineMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        val trackColor = MaterialTheme.colorScheme.outline
+                        val activeColor = if (verificationInProgress) MaterialTheme.colorScheme.onSurfaceVariant
+                            else MaterialTheme.colorScheme.primary
                         Slider(
                             value = selectedDurationMinutes.toFloat(),
                             onValueChange = {
                                 selectedDurationMinutes = ParentOverrideDurationPolicy
                                     .normalizeMinutes(it.roundToInt())
                             },
-                            valueRange = ParentOverrideDurationPolicy.MIN_MINUTES.toFloat()..
-                                ParentOverrideDurationPolicy.MAX_MINUTES.toFloat(),
+                            valueRange = minimumMinutes.toFloat()..maximumMinutes.toFloat(),
                             enabled = !verificationInProgress,
-                            steps = ParentOverrideDurationPolicy.MAX_MINUTES -
-                                ParentOverrideDurationPolicy.MIN_MINUTES - 1,
-                            modifier = Modifier.fillMaxWidth(),
+                            steps = maximumMinutes - minimumMinutes - 1,
+                            thumb = { Box(Modifier.size(RuntimeControlSpec.THUMB_DP.dp).background(activeColor, CircleShape)) },
+                            track = { slider ->
+                                val fraction = ((slider.value - minimumMinutes) / (maximumMinutes - minimumMinutes)).coerceIn(0f, 1f)
+                                Box(Modifier.fillMaxWidth().height(RuntimeControlSpec.TRACK_DP.dp)
+                                    .background(trackColor, CircleShape)) {
+                                    Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().align(Alignment.CenterStart)
+                                        .background(activeColor, CircleShape))
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                                .heightIn(min = RuntimeControlSpec.ACTION_MIN_HEIGHT_DP.dp)
+                                .semantics {
+                                    val range = RuntimeControlSpec.spokenRange(minimumMinutes, maximumMinutes, english)
+                                    contentDescription = "$durationLabel, $range"
+                                    stateDescription = RuntimeControlSpec.spokenMinutes(selectedDurationMinutes, english)
+                                },
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text("${ParentOverrideDurationPolicy.MIN_MINUTES}")
-                            Text("${ParentOverrideDurationPolicy.MAX_MINUTES}")
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(RuntimeControlSpec.minutes(minimumMinutes.toLong(), english),
+                                style = MaterialTheme.typography.bodySmall)
+                            Text(RuntimeControlSpec.minutes(maximumMinutes.toLong(), english),
+                                style = MaterialTheme.typography.bodySmall)
                         }
                         Spacer(Modifier.height(12.dp))
                         Column(
@@ -241,24 +284,28 @@ class ParentUnlockActivity : FragmentActivity() {
                                 enabled = !verificationInProgress &&
                                     lockoutRemainingSeconds == 0L && pin.length in 4..8,
                                 modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(RuntimeControlSpec.ACTION_CORNER_DP.dp),
                             ) {
                                 Text(
                                     if (english) {
                                         if (verificationInProgress) {
                                             "Verifying…"
                                         } else {
-                                            "Verify and allow $selectedDurationMinutes min"
+                                            "Verify and allow $duration"
                                         }
                                     } else {
                                         if (verificationInProgress) {
                                             "正在验证…"
                                         } else {
-                                            "验证并放行 $selectedDurationMinutes 分钟"
+                                            "验证并放行 $duration"
                                         }
                                     },
                                 )
                             }
-                            TextButton(
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(RuntimeControlSpec.ACTION_CORNER_DP.dp),
                                 enabled = !state.committing,
                                 onClick = {
                                     session.cancel("PARENT_AUTH_CANCELLED")
@@ -288,6 +335,7 @@ class ParentUnlockActivity : FragmentActivity() {
 
     companion object {
         const val EXTRA_TOKEN = "parent_auth_token"
+        internal const val ACTION_HOOK_TASK_ENTRY = "com.liuml.apptimelimiter.action.PARENT_AUTH_TASK_ENTRY"
         const val EXTRA_TARGET_PACKAGE = "target_package"
         const val EXTRA_DURATION_MINUTES = "parent_override_duration_minutes"
         const val MAX_WAIT_MILLIS = 30_000L
@@ -326,14 +374,14 @@ internal class ParentUnlockSession : ViewModel() {
     private var operation = 0L
     private var deadlineJob: Job? = null
 
-    fun start(context: Context, value: String, restored: Boolean, restoredTarget: String, restoredDeadline: Long) {
+    fun start(context: Context, value: String, restored: Boolean, restoredTarget: String, restoredDeadline: Long,
+              activityLanguage: String?, taskCaller: ParentAuthTaskEntryPolicy.Caller?) {
         if (started) return
         started = true
         app = context.applicationContext
         token = value
         mutable.value = mutable.value.copy(
-            english = AppLocaleController.resolvedLanguage(app, AppLanguageMode.SYSTEM) ==
-                SupportedLanguage.ENGLISH,
+            english = UiLanguage.startupEnglish(null, activityLanguage),
         )
         val expected = operation
         viewModelScope.launch {
@@ -342,15 +390,29 @@ internal class ParentUnlockSession : ViewModel() {
                 return@launch
             }
             if (operation != expected || state.value.finished) return@launch
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching {
+            val (loaded, failureLanguage) = withContext(Dispatchers.IO) {
+                // Keep the original read position on the authorized path. A failed challenge can
+                // still use the private display language, without retrying a failed settings read.
+                val settingsResult = lazy(LazyThreadSafetyMode.NONE) {
+                    runCatching { RuleRepository(app).getGlobalSettings() }
+                }
+                val page = runCatching {
                     check(AuthorityStartup.isReady)
                     if (!restored) {
-                        check(call(RuleContract.METHOD_CONSUME_PARENT_AUTH_CHALLENGE)
+                        check(call(RuleContract.METHOD_CONSUME_PARENT_AUTH_CHALLENGE, Bundle().apply {
+                            taskCaller?.let {
+                                putBoolean(RuleContract.KEY_PARENT_AUTH_TASK_ENTRY, true)
+                                putString(RuleContract.KEY_PARENT_AUTH_TASK_CALLER_PACKAGE, it.packageName)
+                                putInt(RuleContract.KEY_PARENT_AUTH_TASK_CALLER_UID, it.uid)
+                            }
+                        })
                             ?.getBoolean(RuleContract.KEY_OK) == true)
                     }
                     val challenge = checkNotNull(ParentAuthStore.challenge(token))
                     check(challenge.uiConsumed && challenge.status == ParentAuthStatus.WAITING)
+                    check(ParentAuthTaskEntryPolicy.permitsConsumption(
+                        challenge.taskCallerUid, challenge.identity.packageName, taskCaller,
+                    ))
                     if (restored) check(challenge.identity.packageName == restoredTarget)
                     val now = SystemClock.elapsedRealtime()
                     val deadline = challenge.expiresAtElapsedMillis.takeIf { it > 0L }
@@ -358,7 +420,7 @@ internal class ParentUnlockSession : ViewModel() {
                             .coerceIn(0L, ParentUnlockActivity.MAX_WAIT_MILLIS))
                     val effectiveDeadline = if (restoredDeadline > 0L) minOf(deadline, restoredDeadline) else deadline
                     check(effectiveDeadline > now)
-                    val settings = RuleRepository(app).getGlobalSettings()
+                    val settings = settingsResult.value.getOrThrow()
                     val lockoutDeadline = ChildLockRepository(app).snapshot().lockoutUntilElapsedMillis
                     val pkg = challenge.identity.packageName
                     ParentUnlockUi(settings = settings, targetPackage = pkg,
@@ -372,6 +434,10 @@ internal class ParentUnlockSession : ViewModel() {
                         usedToday = ParentAuthStore.usedToday(System.currentTimeMillis()),
                         dailyLimit = ParentAuthStore.dailyLimit(), busy = false)
                 }.getOrNull()
+                val failureLanguage = if (page == null && AuthorityStartup.storageReady) {
+                    settingsResult.value.getOrNull()?.languageMode
+                } else null
+                page to failureLanguage
             }
             if (operation != expected || state.value.finished) {
                 // Cancel may race the one-time consume. Release a consumed challenge without
@@ -382,16 +448,20 @@ internal class ParentUnlockSession : ViewModel() {
                 }
                 return@launch
             }
-            if (loaded == null) { rejectStartup(); return@launch }
+            if (loaded == null) {
+                rejectStartup(UiLanguage.startupEnglish(failureLanguage, activityLanguage))
+                return@launch
+            }
             mutable.value = loaded
             diagnostic("PARENT_AUTH_ACTIVITY_SHOWN", "source=private_challenge")
             armDeadline()
         }
     }
 
-    private fun rejectStartup() {
-        mutable.value = state.value.copy(busy = false, finished = true,
-            error = text("安全验证未就绪或已失效，请重新点击解锁。", "Secure verification is unavailable or expired. Try again."))
+    private fun rejectStartup(english: Boolean = state.value.english) {
+        mutable.value = state.value.copy(english = english, busy = false, finished = true,
+            error = if (english) "Secure verification is unavailable or expired. Try again."
+                    else "安全验证未就绪或已失效，请重新点击解锁。")
     }
 
     fun clearError() { if (!state.value.busy) mutable.value = state.value.copy(error = "") }
@@ -408,12 +478,11 @@ internal class ParentUnlockSession : ViewModel() {
         val expected = ++operation
         mutable.value = current.copy(busy = true, error = "")
         viewModelScope.launch {
-            val (result, sampledElapsed) = withContext(Dispatchers.IO) {
-                val verification = runCatching {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
                     check(AuthorityStartup.isReady)
                     ChildLockRepository(app).verify(pin)
                 }.getOrElse { PinVerificationResult.Error(it.javaClass.simpleName.take(80)) }
-                verification to SystemClock.elapsedRealtime()
             }
             if (operation != expected || state.value.finished) return@launch
             if (SystemClock.elapsedRealtime() >= state.value.deadlineElapsed) { cancel("PARENT_AUTH_TIMEOUT"); return@launch }
@@ -422,10 +491,9 @@ internal class ParentUnlockSession : ViewModel() {
                 PinVerificationResult.Success -> complete(true, "PARENT_AUTH_SUCCEEDED", durationMinutes)
                 PinVerificationResult.NotConfigured -> mutable.value = state.value.copy(
                     error = text("管控锁配置不可用", "Control Lock is unavailable"))
-                is PinVerificationResult.Locked -> showLockout(result.remainingMillis, sampledElapsed)
+                is PinVerificationResult.Locked -> showLockout(result.lockoutUntilElapsedMillis)
                 is PinVerificationResult.Rejected -> {
-                    if (result.remainingMillis > 0L) showLockout(result.remainingMillis, sampledElapsed)
-                    else mutable.value = state.value.copy(error = text("PIN 不正确", "Incorrect PIN"))
+                    mutable.value = state.value.copy(error = text("PIN 不正确", "Incorrect PIN"))
                     diagnostic("PARENT_AUTH_FAILED", "reason=incorrect_pin")
                 }
                 is PinVerificationResult.Error -> {
@@ -436,9 +504,8 @@ internal class ParentUnlockSession : ViewModel() {
         }
     }
 
-    private fun showLockout(millis: Long, sampledElapsed: Long) {
-        mutable.value = state.value.copy(lockoutDeadlineElapsed = sampledElapsed +
-            millis.coerceIn(0L, Long.MAX_VALUE - sampledElapsed),
+    private fun showLockout(deadlineElapsedMillis: Long) {
+        mutable.value = state.value.copy(lockoutDeadlineElapsed = deadlineElapsedMillis,
             error = text("尝试过于频繁，请等待后重试", "Too many attempts. Wait before retrying."))
     }
 

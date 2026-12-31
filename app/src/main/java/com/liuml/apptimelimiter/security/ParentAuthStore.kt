@@ -31,6 +31,7 @@ data class ParentAuthChallenge(
     val status: ParentAuthStatus = ParentAuthStatus.WAITING,
     val createdAtElapsedMillis: Long = 0L,
     val expiresAtElapsedMillis: Long = 0L,
+    internal val taskCallerUid: Int? = null,
 )
 
 data class ParentAuthCompletion(
@@ -303,9 +304,10 @@ object ParentAuthStore {
         incidentId: String,
         reason: String,
         nowMillis: Long,
+        taskCallerUid: Int? = null,
     ): ParentAuthChallenge {
         if (database?.hasTransaction() == false) return atomicOperation({ true }) {
-            issue(token, identity, incidentId, reason, nowMillis)
+            issue(token, identity, incidentId, reason, nowMillis, taskCallerUid)
         }
         prune(nowMillis)
         challenges.entries.toList().forEach { (existingToken, existing) ->
@@ -326,6 +328,7 @@ object ParentAuthStore {
             expiresAtMillis = safeAdd(nowMillis, CHALLENGE_LIFETIME_MILLIS),
             createdAtElapsedMillis = if (database != null) SystemClock.elapsedRealtime() else 0L,
             expiresAtElapsedMillis = if (database != null) safeAdd(SystemClock.elapsedRealtime(), CHALLENGE_LIFETIME_MILLIS) else 0L,
+            taskCallerUid = taskCallerUid,
         )
         challenges[token] = challenge
         while (challenges.size > MAX_RECORDS) challenges.remove(challenges.keys.first())
@@ -335,11 +338,24 @@ object ParentAuthStore {
     }
 
     @Synchronized
-    fun consumeForUi(token: String, nowMillis: Long): ParentAuthChallenge? {
-        if (database?.hasTransaction() == false) return atomicOperation({ it != null }) { consumeForUi(token, nowMillis) }
+    fun consumeForUi(token: String, nowMillis: Long): ParentAuthChallenge? =
+        consumeForUi(token, nowMillis, null)
+
+    @Synchronized
+    internal fun consumeForUi(
+        token: String,
+        nowMillis: Long,
+        taskCaller: ParentAuthTaskEntryPolicy.Caller?,
+        isTaskIdentityCurrent: (ParentAuthChallenge) -> Boolean = { false },
+    ): ParentAuthChallenge? {
+        if (database?.hasTransaction() == false) return atomicOperation({ it != null }) {
+            consumeForUi(token, nowMillis, taskCaller, isTaskIdentityCurrent)
+        }
         prune(nowMillis)
         val existing = challenges[token] ?: return null
         if (existing.uiConsumed || existing.status != ParentAuthStatus.WAITING) return null
+        if (!ParentAuthTaskEntryPolicy.permitsConsumption(existing.taskCallerUid, existing.identity.packageName, taskCaller)) return null
+        if (taskCaller != null && !isTaskIdentityCurrent(existing)) return null
         val consumed = existing.copy(uiConsumed = true)
         challenges[token] = consumed
         event(consumed, RuntimeDiagnosticStage.PIN_CONSUMED)
@@ -396,6 +412,7 @@ object ParentAuthStore {
                     if (deferActivation) ACTIVATION_LIFETIME_MILLIS else durationMillis.coerceAtLeast(1L)),
                 pendingDurationMillis = if (deferActivation) durationMillis.coerceIn(1L, 3_600_000L) else 0L,
                 pendingQuotaDay = if (deferActivation) dayAt(nowMillis) else "",
+                activationBinding = if (deferActivation) java.util.UUID.randomUUID().toString() else "",
             )
             overrides[overrideKey(existing.identity)] = created
             while (overrides.size > MAX_RECORDS) overrides.remove(overrides.keys.first())
@@ -536,14 +553,21 @@ object ParentAuthStore {
 
     /** A background observer has no target session. Unknown storage cannot authorize a stop. */
     @Synchronized
-    fun hasPackageAllowance(packageName: String, rule: Long, group: Long, mode: Long, now: Long): Boolean? {
+    fun hasPackageAllowance(
+        packageName: String, rule: Long, group: Long, mode: Long, now: Long,
+        requireConfirmedEnd: Boolean = false,
+    ): Boolean? {
         if (!storageHealthy || database == null) return null
-        return overrides.values.any { override ->
+        var unknown = requireConfirmedEnd && now < 0L
+        for (override in overrides.values) {
             val identity = override.identity
-            identity.packageName == packageName && identity.ruleVersion == rule &&
-                identity.groupVersion == group && identity.protectionModeGeneration == mode &&
-                TemporaryParentOverridePolicy.isValid(override, identity, true, now)
+            if (identity.packageName != packageName || identity.ruleVersion != rule ||
+                identity.groupVersion != group || identity.protectionModeGeneration != mode) continue
+            if (TemporaryParentOverridePolicy.isValid(override, identity, true, now)) return true
+            // A clock before the saved start cannot establish that a reservation has ended.
+            if (requireConfirmedEnd && now < override.grantedAtElapsedMillis) unknown = true
         }
+        return if (unknown) null else false
     }
 
     @Synchronized
@@ -671,7 +695,8 @@ object ParentAuthStore {
                     val challenge = ParentAuthChallenge(c.getString("token"), identity, c.getString("incident"),
                         c.getString("reason"), c.getLong("created"), c.getLong("expires"),
                         c.getBoolean("consumed"), ParentAuthStatus.valueOf(c.getString("status")),
-                        c.optLong("created_elapsed", 0L), c.optLong("expires_elapsed", 0L))
+                        c.optLong("created_elapsed", 0L), c.optLong("expires_elapsed", 0L),
+                        if (c.has("task_caller_uid")) c.optInt("task_caller_uid", -1) else null)
                     // Wall-clock rollback must not extend a restored challenge.
                     if (System.currentTimeMillis() >= challenge.createdAtMillis &&
                         System.currentTimeMillis() < challenge.expiresAtMillis && abs(wallElapsedDelta) <= MAX_CLOCK_DELTA_MILLIS &&
@@ -702,9 +727,10 @@ object ParentAuthStore {
                             identity.protectionModeGeneration != Long.MIN_VALUE &&
                             grantedAt >= 0L && expiresAt > grantedAt
                         ) {
-                            add(TemporaryParentOverride(identity, grantedAt, expiresAt,
-                                value.optLong("pending_duration", 0L).coerceIn(0L, 3_600_000L),
-                                value.optString("pending_quota_day", "")))
+                            val pendingDuration = value.optLong("pending_duration", 0L).coerceIn(0L, 3_600_000L)
+                            add(TemporaryParentOverride(identity, grantedAt, expiresAt, pendingDuration,
+                                value.optString("pending_quota_day", ""),
+                                activationBinding = if (pendingDuration > 0L) java.util.UUID.randomUUID().toString() else ""))
                         }
                     }
                 }
@@ -746,6 +772,7 @@ object ParentAuthStore {
                     .put("incident", c.incidentId).put("reason", c.reason)
                     .put("created", c.createdAtMillis).put("expires", c.expiresAtMillis)
                     .put("created_elapsed", c.createdAtElapsedMillis).put("expires_elapsed", c.expiresAtElapsedMillis)
+                    .put("task_caller_uid", c.taskCallerUid)
                     .put("consumed", c.uiConsumed).put("status", c.status.name)) }
             })
         }

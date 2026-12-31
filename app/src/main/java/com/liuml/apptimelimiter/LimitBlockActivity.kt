@@ -26,10 +26,10 @@ import android.widget.Toast
 import androidx.core.view.WindowCompat
 import com.liuml.apptimelimiter.core.BreakSessionPolicy
 import com.liuml.apptimelimiter.core.BreakPageSnapshotPolicy
+import com.liuml.apptimelimiter.core.DirectExitExtensionPagePolicy
 import com.liuml.apptimelimiter.core.ControlUsageSnapshot
 import com.liuml.apptimelimiter.core.ExtensionQuotaDecision
 import com.liuml.apptimelimiter.core.QuotaKind
-import com.liuml.apptimelimiter.core.LimitEnforcementPolicy
 import com.liuml.apptimelimiter.core.RuleActivationPolicy
 import com.liuml.apptimelimiter.core.RuleDecisionSnapshot
 import com.liuml.apptimelimiter.core.RuntimeChangePolicy
@@ -56,6 +56,8 @@ import com.liuml.apptimelimiter.data.ScheduleMode
 import com.liuml.apptimelimiter.localization.AppLocaleController
 import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
 import com.liuml.apptimelimiter.ipc.RuleContract
+import com.liuml.apptimelimiter.core.SharedExtensionIdentity
+import com.liuml.apptimelimiter.core.SharedExtensionPageProof
 import com.liuml.apptimelimiter.ipc.TargetTaskExitBridge
 import com.liuml.apptimelimiter.nonroot.NonRootProtectionStatusRepository
 import com.liuml.apptimelimiter.nonroot.NonRootRuntimeStore
@@ -67,6 +69,7 @@ import com.liuml.apptimelimiter.ui.TargetUiPalette
 import com.liuml.apptimelimiter.ui.ControlPanelView
 import com.liuml.apptimelimiter.ui.WindowRestrictionPanel
 import com.liuml.apptimelimiter.ui.ExtensionChoiceFlow
+import com.liuml.apptimelimiter.ui.ExtensionEntryPresentation
 import com.liuml.apptimelimiter.ui.ExtensionConfirmation
 import com.liuml.apptimelimiter.ui.ControlPanelMount
 import java.time.LocalDate
@@ -105,7 +108,11 @@ open class LimitBlockActivity : Activity() {
     private lateinit var extensionView: TextView
     private var extensionRoundId = ""
     private var extensionFlow: ExtensionChoiceFlow? = null
+    private var extensionEntryScope: RestrictionEntryScope? = null
+    private var extensionEntryPresentation = ExtensionEntryPresentation()
+    private var importedExpiredEntryScope: RestrictionEntryScope? = null
     private var extensionFlowEligible = false
+    private var directExtensionVerified = false
     private lateinit var parentUnlockView: TextView
     private var targetPackage = ""
     private var launchAttemptId = ""
@@ -147,10 +154,48 @@ open class LimitBlockActivity : Activity() {
     private var parentAuthDeadlineElapsed = 0L
     private var parentAuthPoll: Runnable? = null
     private var runtimeIdentity: Bundle? = null
+    private var parentRestrictionPageClaim: ParentRestrictionPageClaim? = null
     private var restrictionUiOwned = false
     private var resumed = false
     private var runtimeRenewedAt = 0L
     private var targetExitTransport: Bundle? = null
+    internal data class SharedPageCheckpoint(
+        val identity: SharedExtensionIdentity,
+        val binder: android.os.IBinder,
+        val attempt: String,
+        val pageTask: Int,
+        val savedId: String = java.util.UUID.randomUUID().toString(),
+        val needsIndependentAcceptance: Boolean = false,
+    ) {
+        val independent = if (needsIndependentAcceptance)
+            com.liuml.apptimelimiter.core.IndependentExtensionPresentation(
+                com.liuml.apptimelimiter.core.IndependentExtensionBinding(
+                    attempt, savedId, pageTask, identity.originalTaskId,
+                ),
+            ) else null
+    }
+    private data class RetainedPage(
+        val exit: RetainedTargetExit?,
+        val shared: SharedPageCheckpoint?,
+        val entryScope: RestrictionEntryScope?,
+        val entryPresentation: ExtensionEntryPresentation,
+        val submission: SharedSubmission?,
+    )
+
+    internal class SharedSubmission(
+        val page: SharedPageCheckpoint,
+        val choice: ExtensionConfirmation,
+    ) {
+        @Volatile var outcome: Result<Bundle?>? = null
+        var attempts = 0
+    }
+
+    private var sharedSubmission: SharedSubmission? = null
+    private var checkingSharedReceipt = false
+    private var sharedPageCheckpoint: SharedPageCheckpoint? = null
+    private var sharedExitForfeit: Any? = null
+    private var sharedPagePreDraw: android.view.ViewTreeObserver.OnPreDrawListener? = null
+    @Volatile private var visibleSharedPage: SharedExtensionPageProof? = null
     private var watchedTargetBinder: IBinder? = null
     private val targetProcessDeath = IBinder.DeathRecipient {
         handler.post { finishAfterTargetProcessDeath() }
@@ -324,7 +369,8 @@ open class LimitBlockActivity : Activity() {
             return
         }
         authorized = true
-        taskExitAttempt = (lastNonConfigurationInstance as? RetainedTargetExit)?.takeIf {
+        val retained = lastNonConfigurationInstance as? RetainedPage
+        taskExitAttempt = retained?.exit?.takeIf {
             it.matches(exitIdentity(),
                 targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA))
         }
@@ -351,6 +397,7 @@ open class LimitBlockActivity : Activity() {
                 return
             }
         }
+        if (restored) restoreSharedPageCheckpoint(savedInstanceState, retained)
         if (this is TaskLimitBlockActivity && !watchTargetProcess()) return
         diagnostic(
             "INFO",
@@ -393,15 +440,20 @@ open class LimitBlockActivity : Activity() {
         outState.putString(STATE_VISIBILITY_ATTEMPT_ID, visibilityAttemptId)
         outState.putParcelable(STATE_VISIBILITY_RECEIVER, visibilityReceiver)
         outState.putBoolean(STATE_VISIBILITY_RESULT_SENT, visibilityResultSent)
+        sharedPageCheckpoint?.takeIf(::matchesSharedPageCheckpoint)?.let {
+            outState.putString(STATE_SHARED_PAGE_CHECKPOINT, it.savedId)
+        }
         pendingDuplicateVisibility?.let { pending ->
             outState.putParcelable(STATE_DUPLICATE_RECEIVER, pending.receiver)
             outState.putString(STATE_DUPLICATE_ATTEMPT, pending.attemptId)
             outState.putLong(STATE_DUPLICATE_DEADLINE, pending.deadlineElapsed)
         }
-        outState.putString("target_exit_pending_reason", taskExitPendingReason.takeIf { taskExitInFlight })
+        outState.putString("target_exit_pending_reason",
+            taskExitPendingReason.takeIf { taskExitInFlight || sharedExitForfeit != null || it == "user_exit" })
         super.onSaveInstanceState(outState)
 
         outState.putString(STATE_EXTENSION_ROUND_ID, extensionRoundId)
+        outState.putBoolean(EXTRA_EXTENSION_ENTRY_EXPIRED, entryExpiredFor(currentRestrictionEntryScope()))
         outState.putBundle("control_runtime_identity", runtimeIdentity)
         if (parentAuthInFlight && parentAuthToken.isNotBlank()) {
             outState.putString(STATE_PARENT_AUTH_TOKEN, parentAuthToken)
@@ -501,7 +553,13 @@ open class LimitBlockActivity : Activity() {
                 "BREAK_PAGE_DUPLICATE_SUPPRESSED",
                 "source=onNewIntent active=${restrictionIncidentId.take(48)} incoming=${incomingIncidentId.take(48)} existingPageIsAuthoritative=$existingPageIsAuthoritative",
             )
-            if (existingPageIsAuthoritative) {
+            if (existingPageIsAuthoritative && intent.getBooleanExtra(EXTRA_INDEPENDENT_VISIBILITY_ACCEPTANCE, false)) {
+                // The duplicate was not admitted as this page's opening. It cannot borrow its proof.
+                revokeSharedPagePresentation()
+                sharedPageCheckpoint = null
+                extensionFlow?.refresh()
+                failIncomingVisibility(intent, claimFailure)
+            } else if (existingPageIsAuthoritative) {
                 queueDuplicateVisibility(intent)
             } else {
                 failIncomingVisibility(intent, claimFailure)
@@ -552,7 +610,7 @@ open class LimitBlockActivity : Activity() {
         handler.post { confirmNonRootForegroundIfReady() }
         if (parentAuthInFlight && parentAuthToken.isNotBlank()) scheduleParentAuthPoll(parentAuthToken)
         observeTaskExit()
-        if (taskExitPendingReason.isNotBlank() && !taskExitInFlight) {
+        if (taskExitPendingReason.isNotBlank() && !taskExitInFlight && sharedExitForfeit == null) {
             val reason = taskExitPendingReason
             taskExitPendingReason = ""
             handler.post { exitBoundTarget(reason) }
@@ -562,6 +620,7 @@ open class LimitBlockActivity : Activity() {
     }
 
     override fun onPause() {
+        revokeSharedPagePresentation()
         resumed = false
         invalidateRestrictionRead()
         taskExitAttempt?.observe(null)
@@ -588,6 +647,7 @@ open class LimitBlockActivity : Activity() {
     }
 
     override fun onDestroy() {
+        revokeSharedPagePresentation()
         watchedTargetBinder?.let { binder ->
             runCatching { binder.unlinkToDeath(targetProcessDeath, 0) }
         }
@@ -626,7 +686,10 @@ open class LimitBlockActivity : Activity() {
         super.onDestroy()
     }
 
-    override fun onRetainNonConfigurationInstance(): Any? = taskExitAttempt
+    override fun onRetainNonConfigurationInstance(): Any? = RetainedPage(
+        taskExitAttempt, sharedPageCheckpoint?.takeIf { isChangingConfigurations && !isFinishing },
+        extensionEntryScope, extensionEntryPresentation, sharedSubmission,
+    )
 
     private fun clearActiveRestrictionTarget() {
         synchronized(ACTIVE_PAGE_LOCK) {
@@ -673,12 +736,14 @@ open class LimitBlockActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus && requiresIndependentAcceptance()) revokeSharedPagePresentation()
         extensionFlow?.refresh()
         if (hasFocus) {
             cancelTaskFrontFallback("window_focused", reportSkipped = true)
             confirmVisibilityOnNextFrame()
             confirmDuplicateVisibilityOnNextFrame()
             confirmNonRootForegroundIfReady()
+            reconcileSharedSubmission()
         }
     }
 
@@ -776,18 +841,35 @@ open class LimitBlockActivity : Activity() {
     private fun rejectLateInitialVisibility(state: Bundle?): Boolean {
         if (!visibilityDeadlinePassed(intent)) return false
         restoreVisibilityAttempt(state, intent)
+        finishWithoutAnimation("visibility_deadline_elapsed")
         failVisibility("visibility_deadline_elapsed")
-        finish()
         return true
     }
 
     private fun confirmVisibilityOnNextFrame() {
-        if (!authorized || visibilityResultSent || visibilityAttemptId.isBlank()) return
+        if (!authorized || visibilityAttemptId.isBlank()) return
+        if (visibilityResultSent) {
+            confirmSharedPageFrame()
+            return
+        }
         window.decorView.post {
             if (isFinishing || isDestroyed || visibilityResultSent) return@post
             if (rejectLateInitialVisibility(null)) return@post
-            if (isWindowActuallyVisible()) completeVisibility(true, "attached_and_visible")
+            if (isDirectExtensionLaunch() && !directExtensionVerified) return@post
+            if (isWindowActuallyVisible()) completeVisibility(true, "attached_and_visible", SystemClock.elapsedRealtime())
         }
+    }
+
+    // The hint selects a stricter presentation policy. It cannot admit a caller or grant time.
+    private fun isDirectExtensionLaunch(): Boolean =
+        !nonRoot && !adOnly && intent.getBooleanExtra(EXTRA_DIRECT_EXIT_EXTENSION, false)
+
+    private fun requiresIndependentAcceptance(): Boolean = this !is TaskLimitBlockActivity &&
+        isDirectExtensionLaunch() && usesSharedExtensionHandoff() &&
+        !intent.getStringExtra(EXTRA_SHARED_EXTENSION_LAUNCH).isNullOrBlank()
+
+    private fun sharedEntryProof(): SharedExtensionPageProof? = visibleSharedPage?.takeIf {
+        it.isLive() && it.independent?.entryIsCurrent(SystemClock.elapsedRealtime()) != false
     }
 
     private fun isWindowActuallyVisible(): Boolean = ControlPanelMount.isActuallyVisible(window.decorView)
@@ -835,6 +917,7 @@ open class LimitBlockActivity : Activity() {
         window.decorView.post {
             if (pendingDuplicateVisibility !== pending) return@post
             if (!authorized || isFinishing || isDestroyed || !isWindowActuallyVisible() ||
+                (isDirectExtensionLaunch() && !directExtensionVerified) ||
                 SystemClock.elapsedRealtime() >= pending.deadlineElapsed
             ) return@post
             pendingDuplicateVisibility = null
@@ -857,12 +940,172 @@ open class LimitBlockActivity : Activity() {
         sendVisibilityResult(receiver, attemptId, false, reason)
     }
 
-    private fun completeVisibility(shown: Boolean, reason: String) {
+    private fun completeVisibility(shown: Boolean, reason: String, observed: Long = 0L) {
         if (visibilityResultSent) return
         val receiver = visibilityReceiver ?: return
         visibilityResultSent = true
+        if (shown && requiresIndependentAcceptance()) {
+            val identity = sharedPageIdentity()
+            val binder = targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA)
+            val checkpoint = if (identity != null && binder != null)
+                SharedPageCheckpoint(identity, binder, visibilityAttemptId, taskId, needsIndependentAcceptance = true)
+                    .takeIf(::matchesSharedPageCheckpoint) else null
+            if (checkpoint == null) {
+                sendVisibilityResult(receiver, visibilityAttemptId, false, "independent_presentation_unbound")
+                return
+            }
+            val presentation = checkNotNull(checkpoint.independent)
+            sharedPageCheckpoint = checkpoint
+            val reply = object : ResultReceiver(handler) {
+                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                    val accepted = TargetTaskExitBridge.readPresentation(resultData) ?: return
+                    if (resultCode != TargetTaskExitBridge.PRESENTATION_ACCEPTED || !presentation.acknowledge(accepted)) return
+                    if (sharedPageCheckpoint === checkpoint && !isDestroyed) confirmSharedPageFrame()
+                }
+            }
+            sendVisibilityResult(receiver, visibilityAttemptId, true, reason, observed) { payload ->
+                TargetTaskExitBridge.writePresentation(payload, presentation.binding)
+                payload.putParcelable(TargetTaskExitBridge.PRESENTATION_REPLY, reply)
+            }
+            return
+        }
+        if (shown) {
+            val identity = sharedPageIdentity()
+            val binder = targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA)
+            if (identity != null && binder != null) {
+                val checkpoint = SharedPageCheckpoint(identity, binder, visibilityAttemptId, taskId)
+                if (matchesSharedPageCheckpoint(checkpoint)) {
+                    sharedPageCheckpoint = checkpoint
+                    publishSharedPage(checkpoint)
+                }
+            }
+        }
         sendVisibilityResult(receiver, visibilityAttemptId, shown, reason)
         if (shown) extensionFlow?.refresh()
+    }
+
+    private fun restoreSharedPageCheckpoint(state: Bundle?, retained: RetainedPage?) {
+        if (state?.getBoolean(STATE_VISIBILITY_RESULT_SENT) != true || retained == null) return
+        val checkpoint = retained.shared ?: return
+        if (state.getString(STATE_SHARED_PAGE_CHECKPOINT) != checkpoint.savedId ||
+            !matchesSharedPageCheckpoint(checkpoint)) return
+        sharedPageCheckpoint = checkpoint
+        sharedSubmission = retained.submission?.takeIf { it.page === checkpoint }
+        // This exact opening had a committed visible frame before the original tap.
+        // A quota preview after commit must not end a recreated direct page before receipt lookup.
+        if (isDirectExtensionLaunch() && sharedSubmission != null) directExtensionVerified = true
+        if (retained.entryScope != null && retained.entryScope == currentRestrictionEntryScope()) {
+            extensionEntryScope = retained.entryScope
+            extensionEntryPresentation = retained.entryPresentation
+        }
+    }
+
+    private fun confirmSharedPageFrame() {
+        val checkpoint = sharedPageCheckpoint ?: return
+        val decor = window.decorView
+        if (checkpoint.independent?.isAcknowledged() == false ||
+            visibleSharedPage?.isLive() == true || sharedPagePreDraw != null ||
+            !resumed || !hasWindowFocus() || !decor.isAttachedToWindow) return
+        val observer = decor.viewTreeObserver
+        sharedPagePreDraw = android.view.ViewTreeObserver.OnPreDrawListener {
+            if (checkpoint === sharedPageCheckpoint && hasWindowFocus() && isWindowActuallyVisible() &&
+                (!isDirectExtensionLaunch() || directExtensionVerified)) {
+                clearSharedPagePreDraw()
+                val publish = Runnable {
+                    if (checkpoint === sharedPageCheckpoint && hasWindowFocus()) publishSharedPage(checkpoint)
+                }
+                if (Build.VERSION.SDK_INT >= 29 && decor.isHardwareAccelerated) {
+                    observer.registerFrameCommitCallback { decor.post(publish) }
+                } else {
+                    decor.post(publish)
+                }
+            }
+            true
+        }.also(observer::addOnPreDrawListener)
+        decor.invalidate()
+    }
+
+    private fun clearSharedPagePreDraw() {
+        val listener = sharedPagePreDraw ?: return
+        val observer = window.decorView.viewTreeObserver
+        if (observer.isAlive) observer.removeOnPreDrawListener(listener)
+        sharedPagePreDraw = null
+    }
+
+    private fun sharedPageIdentity(): SharedExtensionIdentity? {
+        if (!authorized || !restrictionUiOwned || !usesSharedExtensionHandoff()) return null
+        val generation = runtimeIdentity?.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, Long.MIN_VALUE)
+            ?.takeIf { it >= 0L } ?: return null
+        val originalTask = targetExitTransport?.getInt(TargetTaskExitBridge.TASK_ID, -1)
+            ?.takeIf { it >= 0 } ?: return null
+        val handoff = intent.getStringExtra(EXTRA_SHARED_EXTENSION_LAUNCH).orEmpty()
+        if (handoff.isBlank() || handoff.length > 64) return null
+        return SharedExtensionIdentity(targetPackage, controlSessionId, restrictionIncidentId, extensionRoundId,
+            "$initialRuleVersion|$initialGroupVersion|$generation", originalTask, handoff)
+    }
+
+    private fun matchesSharedPageCheckpoint(checkpoint: SharedPageCheckpoint): Boolean {
+        val intentTarget = TargetTaskExitBridge.transport(intent.extras)
+        return checkpoint.pageTask == taskId && checkpoint.attempt == visibilityAttemptId &&
+            checkpoint.attempt == launchAttemptId && checkpoint.attempt == intent.getStringExtra(EXTRA_LAUNCH_ATTEMPT_ID) &&
+            checkpoint.identity == sharedPageIdentity() &&
+            checkpoint.identity.packageName == intent.getStringExtra(EXTRA_TARGET_PACKAGE) &&
+            checkpoint.identity.processSession == intent.getStringExtra(EXTRA_CONTROL_SESSION_ID) &&
+            checkpoint.identity.incident == intent.getStringExtra(EXTRA_INCIDENT_ID) &&
+            checkpoint.identity.round == intent.getStringExtra(EXTRA_EXTENSION_ROUND_ID) &&
+            checkpoint.binder == targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA) &&
+            checkpoint.binder == intentTarget.getBinder(TargetTaskExitBridge.EXTRA) &&
+            checkpoint.identity.originalTaskId == intentTarget.getInt(TargetTaskExitBridge.TASK_ID, -1) &&
+            checkpoint.binder.isBinderAlive
+    }
+
+    private fun publishSharedPage(checkpoint: SharedPageCheckpoint) {
+        if (visibleSharedPage?.isLive() == true || !resumed || isFinishing || isDestroyed ||
+            (isDirectExtensionLaunch() && !directExtensionVerified) || !isWindowActuallyVisible() ||
+            !matchesSharedPageCheckpoint(checkpoint)) return
+        if (requiresIndependentAcceptance() &&
+            (checkpoint.independent?.isAcknowledged() != true || !hasWindowFocus())) return
+        val proof = SharedExtensionPageProof(checkpoint.identity, java.util.UUID.randomUUID().toString(),
+            checkpoint.independent) { checkpoint.binder.isBinderAlive }
+        synchronized(ACTIVE_PAGE_LOCK) {
+            if (activePage?.get() !== this || activeRestrictionTarget != targetPackage) return
+            visibleSharedPage = proof
+        }
+        if (checkpoint.independent != null) checkIndependentEntry(checkpoint, proof)
+        extensionFlow?.refresh()
+        reconcileSharedSubmission()
+    }
+
+    private fun currentIndependentPage(checkpoint: SharedPageCheckpoint, proof: SharedExtensionPageProof): Boolean =
+        sharedPageCheckpoint === checkpoint && visibleSharedPage === proof && proof.isLive() &&
+            resumed && !isFinishing && !isDestroyed && hasWindowFocus() && isWindowActuallyVisible() &&
+            matchesSharedPageCheckpoint(checkpoint)
+
+    private val refreshIndependentEntry = Runnable {
+        val checkpoint = sharedPageCheckpoint ?: return@Runnable
+        val proof = visibleSharedPage ?: return@Runnable
+        checkIndependentEntry(checkpoint, proof)
+    }
+
+    private fun checkIndependentEntry(checkpoint: SharedPageCheckpoint, proof: SharedExtensionPageProof) {
+        val presentation = checkpoint.independent ?: return
+        if (!currentIndependentPage(checkpoint, proof)) return
+        TargetTaskExitBridge.checkOriginalTask(checkpoint.binder, presentation.binding, handler) { observed ->
+            if (!currentIndependentPage(checkpoint, proof)) return@checkOriginalTask
+            presentation.updateEntry(observed)
+            if (observed == 0L) presentation.invalidateProbes()
+            extensionFlow?.refresh()
+            handler.removeCallbacks(refreshIndependentEntry)
+            handler.postDelayed(refreshIndependentEntry, 500L)
+        }
+    }
+
+    private fun revokeSharedPagePresentation() {
+        handler.removeCallbacks(refreshIndependentEntry)
+        visibleSharedPage?.revoke()
+        sharedPageCheckpoint?.independent?.invalidateProbes()
+        visibleSharedPage = null
+        clearSharedPagePreDraw()
     }
 
     private fun sendVisibilityResult(
@@ -870,11 +1113,14 @@ open class LimitBlockActivity : Activity() {
         attemptId: String,
         shown: Boolean,
         reason: String,
+        observed: Long = 0L,
+        extra: (Bundle) -> Unit = {},
     ) {
         val payload = Bundle().apply {
             putString(EXTRA_LAUNCH_ATTEMPT_ID, attemptId)
             putString(EXTRA_VISIBILITY_RESULT_REASON, reason)
-            putLong(EXTRA_VISIBILITY_RECORDED_ELAPSED, SystemClock.elapsedRealtime())
+            putLong(EXTRA_VISIBILITY_RECORDED_ELAPSED, if (observed == 0L) SystemClock.elapsedRealtime() else observed)
+            extra(this)
         }
         runCatching {
             receiver.send(
@@ -1060,7 +1306,13 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun applyTrustedIntent(source: android.content.Intent) {
+        revokeSharedPagePresentation()
+        sharedPageCheckpoint = null
+        if (sharedExitForfeit != null) taskExitPendingReason = ""
+        sharedExitForfeit = null
+        sharedSubmission = null
         invalidateRestrictionRead()
+        directExtensionVerified = false
         restrictionRead = null
         restrictionDailyRow.clear()
         restrictionRemainingRow.clear()
@@ -1108,6 +1360,10 @@ open class LimitBlockActivity : Activity() {
         restrictionIncidentId = source.getStringExtra(EXTRA_INCIDENT_ID)
             .orEmpty()
             .ifBlank { launchAttemptId.ifBlank { "break:$targetPackage:$controlSessionId" } }
+        val entryScope = currentRestrictionEntryScope()
+        importedExpiredEntryScope = entryScope?.takeIf {
+            source.getBooleanExtra(EXTRA_EXTENSION_ENTRY_EXPIRED, false) || importedExpiredEntryScope == it
+        }
         val settings = RuleRepository(this).getGlobalSettings()
         val privatePinReady = ChildLockRepository(this).isEnabled()
         ensureCurrentTheme(settings, privatePinReady, renderCopy = false)
@@ -1153,6 +1409,9 @@ open class LimitBlockActivity : Activity() {
         restrictionIncidentId = state.getString(STATE_INCIDENT_ID).orEmpty()
         controlSessionId = state.getString(STATE_CONTROL_SESSION_ID).orEmpty()
         extensionRoundId = state.getString(STATE_EXTENSION_ROUND_ID).orEmpty()
+        if (state.getBoolean(EXTRA_EXTENSION_ENTRY_EXPIRED)) {
+            importedExpiredEntryScope = currentRestrictionEntryScope()
+        }
         lastRestrictionState = ""
         return true
     }
@@ -1189,6 +1448,7 @@ open class LimitBlockActivity : Activity() {
 
     private fun applyPageCopy(settings: GlobalSettings, privatePinReady: Boolean = ChildLockRepository(this).isEnabled()) {
         controlPanel.setAppIdentity(targetPackage)
+        restrictionPanel.setExtensionOfferExpired(entryExpiredFor(currentRestrictionEntryScope()))
         renderRestrictionDetails()
         val quote = TimeQuotePolicy.select(
             enabled = settings.timeQuotesEnabled,
@@ -1213,10 +1473,11 @@ open class LimitBlockActivity : Activity() {
             else -> baseHint
         }
         restrictionPanel.setAuxiliaryCopy(quote, hint)
-        exitView.text = if (english) "Close this app window" else "关闭此应用窗口"
+        exitView.text = taskExitActionLabel()
         parentUnlockView.text = if (english) "Unlock with PIN" else "PIN 临时放行"
         parentUnlockView.visibility = if (
-            settings.childLockEnabled && privatePinReady && sessionReady && restrictionRead?.pinQuotaAvailable != false
+            settings.childLockEnabled && privatePinReady && sessionReady && restrictionRead?.pinQuotaAvailable != false &&
+                (!isDirectExtensionLaunch() || directExtensionVerified)
         ) View.VISIBLE else View.GONE
         updateTemporaryAccessSection()
         bindPendingActions()
@@ -1229,7 +1490,8 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun canRefreshRestriction(): Boolean = resumed && authorized &&
-        !parentAuthInFlight && !taskExitInFlight && !isFinishing && !isDestroyed && !io.isShutdown
+        !parentAuthInFlight && !taskExitInFlight && sharedExitForfeit == null &&
+        !isFinishing && !isDestroyed && !io.isShutdown
 
     private fun scheduleRestrictionRefresh(delayMillis: Long = REFRESH_INTERVAL_MS) {
         handler.removeCallbacks(refresh)
@@ -1306,6 +1568,8 @@ open class LimitBlockActivity : Activity() {
         }
         val rule = read?.rule
         if (read == null || rule == null) {
+            // A submitted extension already has a bounded retry and owns its completion.
+            if (isDirectExtensionLaunch() && directExtensionVerified && (extensionFlow?.isSubmitting == true || sharedSubmission != null)) return
             ruleReadFailures++
             diagnostic(
                 "WARN",
@@ -1336,9 +1600,10 @@ open class LimitBlockActivity : Activity() {
         }
         if (
             !nonRoot && !adOnly &&
-            LimitEnforcementPolicy.parseMode(
+            !DirectExitExtensionPagePolicy.matchesEnforcement(
                 rule.getString(RuleContract.KEY_LIMIT_ENFORCEMENT_MODE),
-            ) != LimitEnforcementMode.EXTERNAL_BREAK_PAGE
+                isDirectExtensionLaunch(),
+            )
         ) {
             finishWithoutAnimation("enforcement_mode_changed")
             return
@@ -1502,6 +1767,43 @@ open class LimitBlockActivity : Activity() {
                     rule.getLong(RuleContract.KEY_SYSTEM_TODAY_USED_MS, -1L) >= 0L
             },
         )
+        if (isDirectExtensionLaunch()) {
+            val pageDecision = DirectExitExtensionPagePolicy.decide(
+                ownsRestriction = restrictionUiOwned && runtimeIdentity != null,
+                hookModeActive = read.settings.protectionMode == ProtectionMode.XPOSED,
+                hasBoundExit = targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA)?.isBinderAlive == true &&
+                    readResultReceiver(intent, EXTRA_EXTENSION_ENDED_RECEIVER) != null,
+                quotaIncident = restrictionIncidentId.startsWith("quota:$initialRuleVersion:$initialGroupVersion:"),
+                activeRound = extensionRoundId.isNotBlank() && sameDay && !entryExpiredFor(currentRestrictionEntryScope()),
+                reachedKinds = snapshot.reachedKinds,
+                blockedByScheduleOrCooldown = scheduleBlocked || cooldownActive,
+                extensionAllowed = read.extensionAllowed && read.settings.extensionSeconds >= 60L &&
+                    !intent.getBooleanExtra(EXTRA_PRE_OPEN_EXTENSION_DENIED, false) &&
+                    !intent.getBooleanExtra(EXTRA_EXTENSION_FORFEITED, false),
+                quotaAvailable = read.extensionQuota?.allowed,
+                submissionInFlight = directExtensionVerified &&
+                    (extensionFlow?.isSubmitting == true || sharedSubmission != null),
+            )
+            if (pageDecision == DirectExitExtensionPagePolicy.PageDecision.WAIT) return
+            if (pageDecision == DirectExitExtensionPagePolicy.PageDecision.END) {
+                extensionFlowEligible = false
+                extensionFlow?.detach()
+                extensionFlow = null
+                extensionView.isEnabled = false
+                if (directExtensionVerified) exitBoundTarget("direct_extension_unavailable")
+                else {
+                    failVisibility("direct_extension_unavailable")
+                    finishWithoutAnimation("direct_extension_unavailable")
+                }
+                return
+            }
+            if (!directExtensionVerified) {
+                directExtensionVerified = true
+                applyPageCopy(read.settings, read.privatePinReady)
+            }
+            confirmVisibilityOnNextFrame()
+            confirmDuplicateVisibilityOnNextFrame()
+        }
         restrictionSnapshot = snapshot
         val measurement = if (snapshot.grouped) snapshot.groupDailyMeasurement else snapshot.appDailyMeasurement
         restrictionUsage = ControlUsageSnapshot(
@@ -1711,7 +2013,8 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun startParentUnlock() {
-        if (parentAuthInFlight || taskExitInFlight) return
+        if (parentAuthInFlight || taskExitInFlight || sharedExitForfeit != null || sharedSubmission != null ||
+            (isDirectExtensionLaunch() && !directExtensionVerified)) return
         diagnostic(
             "INFO",
             targetPackage,
@@ -1746,23 +2049,43 @@ open class LimitBlockActivity : Activity() {
             return
         }
         setParentAuthBusy(true)
+        val runtime = runtimeIdentity
+        val page = if (!nonRoot && !adOnly && authorized && restrictionUiOwned && resumed &&
+            !isFinishing && !isDestroyed && isWindowActuallyVisible() && runtime != null
+        ) ParentRestrictionPageClaim(java.util.UUID.randomUUID().toString(), targetPackage, controlSessionId,
+            restrictionIncidentId, runtime.getLong(RuleContract.KEY_VERSION, Long.MIN_VALUE),
+            runtime.getLong(RuleContract.KEY_GROUP_VERSION, Long.MIN_VALUE),
+            runtime.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, Long.MIN_VALUE)) else null
+        // Only this synchronous click may present the current visible owner to the Provider.
+        val offeredPage = synchronized(ACTIVE_PAGE_LOCK) {
+            page?.takeIf { activePage?.get() === this && activeRestrictionTarget == targetPackage }
+                .also { parentRestrictionPageClaim = it }
+        }
         val result = runCatching {
-            contentResolver.call(
-                RuleContract.CONTENT_URI,
-                RuleContract.METHOD_CREATE_PARENT_AUTH_CHALLENGE,
-                targetPackage,
-                Bundle().apply {
-                    putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
-                    putString(
-                        RuleContract.KEY_INCIDENT_ID,
-                        "break-page:$targetPackage:$lastRestrictionState",
-                    )
-                    putString(
-                        RuleContract.KEY_PARENT_AUTH_REASON,
-                        lastRestrictionState.substringBefore(':').ifBlank { "RESTRICTION" },
-                    )
-                },
-            )
+            try {
+                contentResolver.call(
+                    RuleContract.CONTENT_URI,
+                    RuleContract.METHOD_CREATE_PARENT_AUTH_CHALLENGE,
+                    targetPackage,
+                    Bundle().apply {
+                        putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
+                        putString(
+                            RuleContract.KEY_INCIDENT_ID,
+                            "break-page:$targetPackage:$lastRestrictionState",
+                        )
+                        putString(
+                            RuleContract.KEY_PARENT_AUTH_REASON,
+                            lastRestrictionState.substringBefore(':').ifBlank { "RESTRICTION" },
+                        )
+                        offeredPage?.let {
+                            putString(RuleContract.KEY_PARENT_RESTRICTION_PAGE_PROOF, it.proof)
+                            putString(RuleContract.KEY_PARENT_RESTRICTION_PAGE_INCIDENT, it.incident)
+                        }
+                    },
+                )
+            } finally {
+                synchronized(ACTIVE_PAGE_LOCK) { parentRestrictionPageClaim = null }
+            }
         }.onFailure { error ->
             diagnostic(
                 "ERROR",
@@ -2071,18 +2394,32 @@ open class LimitBlockActivity : Activity() {
         extensionFlowEligible = extensionState.enabled && !intent.getBooleanExtra(EXTRA_EXTENSION_FORFEITED, false) &&
             settings.extensionSeconds >= 60L && perLaunchReached &&
             snapshot?.reasons?.contains(RestrictionReason.SESSION_PLAN) != true
+        if (sharedSubmission != null) {
+            reconcileSharedSubmission()
+            return
+        }
         val round = extensionRoundId.ifBlank { controlSessionId }
-        if (extensionFlow?.session != round) {
+        val entryScope = currentRestrictionEntryScope()
+        if (extensionEntryScope != entryScope || extensionFlow?.session != round) {
             extensionFlow?.detach()
             extensionFlow = null
+        }
+        if (extensionEntryScope != entryScope) {
+            extensionEntryScope = entryScope
+            extensionEntryPresentation = ExtensionEntryPresentation()
         }
         if (round.isNotBlank() && extensionFlow == null) {
             extensionFlow = ExtensionChoiceFlow(
                 this, targetPackage, restrictionPanel, round, controlSessionId, restrictionIncidentId,
                 eligible = { resumed && authorized && hasConfirmedRestrictionVisibility() && extensionFlowEligible &&
-                    !taskExitInFlight && !parentAuthInFlight },
-                submissionEligible = { resumed && authorized && hasConfirmedRestrictionVisibility() && extensionFlowEligible },
+                    (!usesSharedExtensionHandoff() || sharedEntryProof() != null) &&
+                    !taskExitInFlight && sharedExitForfeit == null && !parentAuthInFlight },
+                submissionEligible = { resumed && authorized && hasConfirmedRestrictionVisibility() && extensionFlowEligible &&
+                    sharedExitForfeit == null && (!usesSharedExtensionHandoff() || sharedEntryProof() != null) },
                 sharedHandoff = usesSharedExtensionHandoff(),
+                managerPresentation = if (usesSharedExtensionHandoff())
+                    ({ sharedEntryProof()?.stamp }) else null,
+                entryPresentation = extensionEntryPresentation,
                 trace = { evidence ->
                     diagnostic("INFO", targetPackage, "EXTENSION_ENTRY_STATE", evidence)
                     logActionLayout("state")
@@ -2101,12 +2438,20 @@ open class LimitBlockActivity : Activity() {
                                 scheduleRestrictionRefresh(0L)
                             }
                         }
-                        hook.send(0, ExtensionEndReceipt.create(round, reply))
+                        hook.send(0, ExtensionEndReceipt.create(round, reply).apply {
+                            putBoolean(EXTRA_EXTENSION_ENTRY_EXPIRED, entryExpiredFor(entryScope))
+                        })
                     }
                 },
             )
         }
-        extensionFlow?.refresh()
+        val entryExpired = entryExpiredFor(entryScope)
+        restrictionPanel.setExtensionOfferExpired(entryExpired)
+        if (entryExpired) {
+            extensionFlow?.detach()
+        } else {
+            extensionFlow?.refresh()
+        }
         restrictionPanel.post { logActionLayout("state") }
     }
 
@@ -2137,7 +2482,7 @@ open class LimitBlockActivity : Activity() {
         restrictionSnapshot?.reachedKinds?.contains(QuotaKind.APP_DAILY_LAUNCH) == true
 
     private fun requestFreeExtension(confirmation: ExtensionConfirmation, attempt: Int = 0) {
-        if (taskExitInFlight || parentAuthInFlight) {
+        if (taskExitInFlight || sharedExitForfeit != null || parentAuthInFlight) {
             diagnostic(
                 "INFO",
                 targetPackage,
@@ -2159,23 +2504,175 @@ open class LimitBlockActivity : Activity() {
         )
         invalidateRestrictionRead()
         extensionView.isEnabled = false
-        val outcome = runCatching {
-            contentResolver.call(RuleContract.CONTENT_URI, "request_free_extension", targetPackage, Bundle().apply {
-                putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
-                putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId)
-                putString(RuleContract.KEY_EXTENSION_REQUEST_ID, confirmation.requestId)
-                putString(RuleContract.KEY_EXTENSION_SESSION_ID, confirmation.session)
-                putInt(RuleContract.KEY_EXTENSION_MINUTES, confirmation.minutes)
-                putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
-                putLong(RuleContract.KEY_EXTENSION_CONFIRMED_ELAPSED, confirmation.elapsed)
-                putString(RuleContract.KEY_DAY_TOKEN, confirmation.day)
-            })
+        val proof = sharedEntryProof()
+        val request = Bundle().apply {
+            putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
+            putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId)
+            putString(RuleContract.KEY_EXTENSION_REQUEST_ID, confirmation.requestId)
+            proof?.let { putString(RuleContract.KEY_EXTENSION_MANAGER_PRESENTATION, it.stamp) }
+            putString(RuleContract.KEY_EXTENSION_SESSION_ID, confirmation.session)
+            putInt(RuleContract.KEY_EXTENSION_MINUTES, confirmation.minutes)
+            putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
+            putLong(RuleContract.KEY_EXTENSION_CONFIRMED_ELAPSED, confirmation.elapsed)
+            putString(RuleContract.KEY_DAY_TOKEN, confirmation.day)
         }
+        val origin = extensionFlow
+        val shared = usesSharedExtensionHandoff()
+        if (shared) {
+            val page = sharedPageCheckpoint
+            if (proof == null || page == null || proof.identity != page.identity ||
+                !matchesSharedPageCheckpoint(page) || sharedSubmission != null) {
+                origin?.submissionFinished(false)
+                scheduleRestrictionRefresh(0L)
+                return
+            }
+            val pending = SharedSubmission(page, confirmation)
+            sharedSubmission = pending
+            fun submit() = dispatchSharedExtensionCall("request_free_extension", request, completedOnWorker = {
+                    pending.outcome = it
+                }) { reconcileSharedSubmission() }
+            val presentation = page.independent
+            if (presentation == null) submit()
+            else TargetTaskExitBridge.checkOriginalTask(page.binder, presentation.binding, handler) { observed ->
+                if (sharedSubmission !== pending) return@checkOriginalTask
+                if (observed > 0L && currentIndependentPage(page, proof)) {
+                    presentation.updateClaim(confirmation.requestId, observed)
+                    submit()
+                } else {
+                    pending.outcome = Result.success(Bundle().apply { putBoolean(RuleContract.KEY_OK, false) })
+                    reconcileSharedSubmission()
+                }
+            }
+        } else {
+            handleExtensionResult(confirmation, attempt, runCatching {
+                contentResolver.call(RuleContract.CONTENT_URI, "request_free_extension", targetPackage, request)
+            }, null)
+        }
+    }
+
+    private fun dispatchSharedExtensionCall(
+        method: String, extras: Bundle,
+        completedOnWorker: (Result<Bundle?>) -> Unit = {},
+        receive: (Result<Bundle?>) -> Unit,
+    ) {
+        val pkg = targetPackage
+        val resolver = applicationContext.contentResolver
+        try {
+            io.execute {
+                val result = runCatching { resolver.call(RuleContract.CONTENT_URI, method, pkg, extras) }
+                completedOnWorker(result)
+                handler.post { receive(result) }
+            }
+        } catch (rejected: java.util.concurrent.RejectedExecutionException) {
+            val failure = Result.failure<Bundle?>(rejected)
+            completedOnWorker(failure)
+            receive(failure)
+        }
+    }
+
+    private fun reconcileSharedSubmission() {
+        val request = sharedSubmission ?: return
+        if (checkingSharedReceipt || !resumed || !hasWindowFocus() || isFinishing || isDestroyed ||
+            sharedPageCheckpoint !== request.page || !matchesSharedPageCheckpoint(request.page)) return
+        val proof = visibleSharedPage?.takeIf { it.isLive() && it.identity == request.page.identity } ?: return
+        extensionView.isEnabled = false
+        restrictionPanel.renderExtensionChoice(
+            com.liuml.apptimelimiter.ui.ExtensionChoiceControls.State.Submitting(
+                request.choice.minutes, request.choice.minutes,
+            ),
+        )
+        if (request.outcome == null) {
+            handler.removeCallbacks(sharedReceiptRetry)
+            handler.postDelayed(sharedReceiptRetry, 250L)
+            return
+        }
+        checkingSharedReceipt = true
+        val app = applicationContext
+        io.execute {
+            val result = runCatching {
+                RuleRepository(app).currentSharedSubmissionReceipt(
+                    request.page.identity, request.choice.day, request.choice.requestId, request.choice.minutes,
+                )
+            }
+            handler.post {
+                checkingSharedReceipt = false
+                if (sharedSubmission !== request || !resumed || !hasWindowFocus() || isFinishing || isDestroyed ||
+                    !matchesSharedPageCheckpoint(request.page) || visibleSharedPage !== proof || !proof.isLive()) {
+                    reconcileSharedSubmission()
+                    return@post
+                }
+                val receipt = result.getOrNull()
+                if (receipt != null && receipt.deadlineElapsedMillis > android.os.SystemClock.elapsedRealtime()) {
+                    returnAfterSharedGrant(request, receipt.deadlineElapsedMillis)
+                } else if (result.isFailure && ++request.attempts < 4) {
+                    handler.postDelayed(sharedReceiptRetry, 500L)
+                } else {
+                    sharedSubmission = null
+                    extensionFlow?.detach()
+                    extensionFlow = null
+                    restrictionPanel.renderExtensionChoice(com.liuml.apptimelimiter.ui.ExtensionChoiceControls.State.Hidden)
+                    val reported = request.outcome?.getOrNull()
+                    val uncertain = result.isFailure || reported == null || reported.getBoolean(RuleContract.KEY_OK)
+                    actionFeedbackView.visibility = View.VISIBLE
+                    actionFeedbackView.text = if (uncertain) {
+                        if (english) "The extension could not be confirmed." else "未能确认本次延时。"
+                    } else {
+                        if (english) "Extension not granted." else "本次延时未获批准。"
+                    }
+                    scheduleRestrictionRefresh(0L)
+                }
+            }
+        }
+    }
+
+    private val sharedReceiptRetry = Runnable { reconcileSharedSubmission() }
+
+    private fun returnAfterSharedGrant(request: SharedSubmission, expiresAt: Long) {
+        if (taskId == request.page.identity.originalTaskId) {
+            finishSharedGrant()
+            return
+        }
+        // The manager's separate task must not reveal an unrelated task underneath it.
+        checkingSharedReceipt = true
+        TargetTaskExitBridge.returnToTarget(request.page.binder, handler, expiresAt) { returned ->
+            checkingSharedReceipt = false
+            if (sharedSubmission !== request || !matchesSharedPageCheckpoint(request.page) ||
+                isDestroyed || isFinishing) return@returnToTarget
+            if (returned) finishSharedGrant()
+            else {
+                sharedSubmission = null
+                extensionFlow?.detach()
+                extensionFlow = null
+                restrictionPanel.renderExtensionChoice(com.liuml.apptimelimiter.ui.ExtensionChoiceControls.State.Hidden)
+                actionFeedbackView.visibility = View.VISIBLE
+                actionFeedbackView.text = if (english) "Extension granted. Reopen the original app window."
+                    else "延时已生效，请打开原应用窗口。"
+                scheduleRestrictionRefresh(0L)
+            }
+        }
+    }
+
+    private fun finishSharedGrant() {
+        sharedSubmission = null
+        Toast.makeText(this, if (english) "Extension granted." else "延时已生效。", Toast.LENGTH_SHORT).show()
+        finishWithoutAnimation("free_extension_granted")
+    }
+
+    private fun handleExtensionResult(
+        confirmation: ExtensionConfirmation, attempt: Int, outcome: Result<Bundle?>, proof: SharedExtensionPageProof?,
+    ) {
         val response = outcome.getOrNull()
         if (response == null && attempt < 4) {
             val origin = extensionFlow
             handler.postDelayed({
-                if (extensionFlow === origin && !isFinishing) requestFreeExtension(confirmation, attempt + 1)
+                if (extensionFlow === origin && !isFinishing && !isDestroyed) {
+                    if (proof == null || (visibleSharedPage === proof && proof.isLive())) {
+                        requestFreeExtension(confirmation, attempt + 1)
+                    } else {
+                        origin?.submissionFinished(false)
+                        scheduleRestrictionRefresh(0L)
+                    }
+                }
             }, 500L)
             return
         }
@@ -2195,8 +2692,11 @@ open class LimitBlockActivity : Activity() {
             },
         )
         if (granted) {
-            if (extensionFlow?.ownsSubmission(confirmation) == true) finishWithoutAnimation("free_extension_granted")
-            else scheduleRestrictionRefresh(0L)
+            if (resumed && extensionFlow?.ownsSubmission(confirmation) == true) finishWithoutAnimation("free_extension_granted")
+            else {
+                if (proof != null) extensionFlow?.submissionFinished(false)
+                scheduleRestrictionRefresh(0L)
+            }
         } else {
             extensionFlow?.submissionFinished(allowReselect = response != null)
             actionFeedbackView.visibility = View.VISIBLE
@@ -2253,26 +2753,104 @@ open class LimitBlockActivity : Activity() {
 
     private fun leaveToHome() {
         val flow = extensionFlow
-        if (flow?.isSubmitting == true) return
+        if (flow?.isSubmitting == true || sharedSubmission != null || sharedExitForfeit != null) return
+        if (nonRoot && !hasTargetExitBridge()) {
+            // The guidance neither closes the target nor abandons an open extension choice.
+            showManualCloseGuidance()
+            return
+        }
         val quotaReached = restrictionSnapshot?.reachedKinds.orEmpty().any {
             it == QuotaKind.APP_PER_LAUNCH || it == QuotaKind.GROUP_PER_LAUNCH
         }
+        if (usesSharedExtensionHandoff() && (quotaReached || sharedPageCheckpoint != null)) {
+            leaveSharedRound()
+            return
+        }
         if (flow != null && quotaReached) {
-            runCatching {
-                contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY,
-                    targetPackage, Bundle().apply {
-                        putString(RuleContract.KEY_EXTENSION_SESSION_ID, flow.session)
-                        putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
-                        putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId)
-                        putString(RuleContract.KEY_EXTENSION_ACTION, "forfeit")
-                        if (usesSharedExtensionHandoff()) {
-                            putBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF, true)
-                            putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
-                        }
-                    })
+            val request = Bundle().apply {
+                putString(RuleContract.KEY_EXTENSION_SESSION_ID, flow.session)
+                putString(RuleContract.KEY_PROCESS_SESSION_ID, controlSessionId)
+                putString(RuleContract.KEY_INCIDENT_ID, restrictionIncidentId)
+                putString(RuleContract.KEY_EXTENSION_ACTION, "forfeit")
             }
+            runCatching { contentResolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY,
+                targetPackage, request) }
             flow.close()
         }
+        finishUserExit()
+    }
+
+    private fun leaveSharedRound() {
+        val page = sharedPageCheckpoint?.takeIf(::matchesSharedPageCheckpoint)
+        val mode = runtimeIdentity?.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, -1L) ?: -1L
+        if (page == null || mode < 0L) {
+            // There is no verified opening to forfeit. The bound exit is still available.
+            finishUserExit()
+            return
+        }
+        val expected = exitIdentity()
+        val forfeit = Any()
+        sharedExitForfeit = forfeit
+        taskExitPendingReason = "user_exit"
+        invalidateRestrictionRead()
+        extensionFlow?.detach()
+        extensionFlow = null
+        restrictionPanel.renderExtensionChoice(com.liuml.apptimelimiter.ui.ExtensionChoiceControls.State.Hidden)
+        com.liuml.apptimelimiter.data.SharedExtensionDepartures.begin(page.identity, mode)
+        val app = applicationContext
+        val request = Bundle().apply {
+            putString(RuleContract.KEY_EXTENSION_SESSION_ID, page.identity.round)
+            putString(RuleContract.KEY_PROCESS_SESSION_ID, page.identity.processSession)
+            putString(RuleContract.KEY_INCIDENT_ID, page.identity.incident)
+            putString(RuleContract.KEY_EXTENSION_ACTION, "forfeit")
+            putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, RuleContract.EXTENSION_FLOW_VERSION_UNTIMED)
+            putBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF, true)
+            visibleSharedPage?.takeIf { it.isLive() }?.let {
+                putString(RuleContract.KEY_EXTENSION_MANAGER_PRESENTATION, it.stamp)
+            }
+        }
+        fun proceed(status: String) {
+            if (sharedExitForfeit !== forfeit || isDestroyed || isFinishing) return
+            sharedExitForfeit = null
+            if (exitIdentity() != expected || !matchesSharedPageCheckpoint(page)) {
+                taskExitPendingReason = ""
+                scheduleRestrictionRefresh(0L)
+                return
+            }
+            diagnostic(if (status == "confirmed") "INFO" else "WARN", targetPackage,
+                "SHARED_EXTENSION_USER_EXIT", "forfeit=$status")
+            if (resumed) {
+                taskExitPendingReason = ""
+                finishUserExit()
+            }
+        }
+        handler.postDelayed({ proceed("pending_storage") }, 1_500L)
+        val resolver = app.contentResolver
+        try {
+            io.execute {
+                val saved = com.liuml.apptimelimiter.data.SharedExtensionDepartures.persist(app, page.identity, mode)
+                val response = runCatching {
+                    resolver.call(RuleContract.CONTENT_URI, RuleContract.METHOD_EXTENSION_OPPORTUNITY,
+                        page.identity.packageName, request)
+                }.getOrNull()
+                val closed = response?.getBoolean(RuleContract.KEY_OK) == true &&
+                    response.getString(RuleContract.KEY_EXTENSION_PHASE) == "CLOSED"
+                handler.post {
+                    proceed(when {
+                        saved && closed -> "confirmed"
+                        saved -> "durable_denial"
+                        closed -> "ledger_closed"
+                        else -> "pending_storage"
+                    })
+                }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            com.liuml.apptimelimiter.data.SharedExtensionDepartures.retry(app, page.identity, mode)
+            proceed("pending_storage")
+        }
+    }
+
+    private fun finishUserExit() {
         diagnostic(
             "INFO",
             targetPackage,
@@ -2320,6 +2898,11 @@ open class LimitBlockActivity : Activity() {
         }
         val claimedIncidentId = response.getString(RuleContract.KEY_INCIDENT_ID).orEmpty()
         if (claimedIncidentId != incidentId) return "restriction_incident_mismatch"
+        if (controlSessionId != sessionId || restrictionIncidentId != incidentId ||
+            initialRuleVersion != ruleVersion || initialGroupVersion != groupVersion) {
+            revokeSharedPagePresentation()
+            sharedPageCheckpoint = null
+        }
         controlSessionId = sessionId
         initialRuleVersion = ruleVersion
         initialGroupVersion = groupVersion
@@ -2356,6 +2939,8 @@ open class LimitBlockActivity : Activity() {
     }
 
     private fun releaseRestrictionUi() {
+        revokeSharedPagePresentation()
+        sharedPageCheckpoint = null
         if (!restrictionUiOwned || targetPackage.isBlank() || restrictionIncidentId.isBlank()) return
         // finish() and onDestroy() may both reach here; never cancel a successor's same incident.
         restrictionUiOwned = false
@@ -2428,25 +3013,66 @@ open class LimitBlockActivity : Activity() {
             taskExitInFlight = false
             taskExitPendingReason = ""
             exitView.isEnabled = true
-            exitView.text = if (english) "Close this app window" else "关闭此应用窗口"
             parentUnlockView.isEnabled = !parentAuthInFlight
             diagnostic(if (result == TargetTaskExitBridge.CLOSED) "INFO" else "WARN", targetPackage,
                 "TARGET_TASK_EXIT_RESULT", "task=${targetExitTransport?.getInt(TargetTaskExitBridge.TASK_ID, -1)} result=$result")
             if (result == TargetTaskExitBridge.CLOSED) finishWithoutAnimation(attempt.reason)
             else {
                 taskExitFailedReason = attempt.reason
+                exitView.text = taskExitActionLabel()
                 showTaskExitFailure()
                 scheduleRestrictionRefresh(0L)
             }
         }
     }
 
+    private fun currentRestrictionEntryScope(): RestrictionEntryScope? {
+        val round = extensionRoundId.ifBlank { controlSessionId }
+        if (targetPackage.isBlank() || restrictionIncidentId.isBlank() || round.isBlank()) return null
+        return RestrictionEntryScope(targetPackage, round, restrictionIncidentId, controlSessionId,
+            initialRuleVersion, initialGroupVersion, initialDayToken)
+    }
+
+    private fun entryExpiredFor(scope: RestrictionEntryScope?): Boolean =
+        scope != null && (scope == importedExpiredEntryScope ||
+            (scope == extensionEntryScope && extensionEntryPresentation.expired))
+
+    private data class RestrictionEntryScope(
+        val target: String,
+        val round: String,
+        val incident: String,
+        val session: String,
+        val ruleVersion: Long,
+        val groupVersion: Long,
+        val day: String,
+    )
+
     private fun exitIdentity(): List<String> = listOf("limit", targetPackage, controlSessionId, restrictionIncidentId)
+
+    private fun hasTargetExitBridge(): Boolean =
+        targetExitTransport?.getBinder(TargetTaskExitBridge.EXTRA) != null
+
+    private fun taskExitActionLabel(): String = when {
+        nonRoot && !hasTargetExitBridge() -> if (english) "Close the app manually" else "手动关闭应用"
+        nonRoot && taskExitFailedReason.isNotBlank() -> if (english) "Retry closing the window" else "重试关闭窗口"
+        else -> if (english) "Close this app window" else "关闭此应用窗口"
+    }
+
+    private fun showManualCloseGuidance() {
+        controlPanel.setFeedback(
+            if (english) "Close the target app from Recents or use its window controls."
+            else "请从最近任务关闭目标应用，或使用小窗的关闭按钮。"
+        )
+    }
 
     private fun showTaskExitFailure() {
         if (::actionFeedbackView.isInitialized) {
+            if (nonRoot && !hasTargetExitBridge()) {
+                showManualCloseGuidance()
+                return
+            }
             actionFeedbackView.text = if (english) "Unable to close the target window. Close it manually or retry. Other apps will stay open."
-                else "无法自动关闭目标窗口，请手动关闭小窗或重试，不会退出其他应用。"
+                else "无法自动关闭目标窗口，请手动关闭或重试。其他应用会保持打开。"
             actionFeedbackView.visibility = View.VISIBLE
         }
     }
@@ -2456,6 +3082,26 @@ open class LimitBlockActivity : Activity() {
             ?: ScheduleMode.BLOCK_DURING
 
     companion object {
+        private data class ParentRestrictionPageClaim(
+            val proof: String,
+            val packageName: String,
+            val session: String,
+            val incident: String,
+            val ruleVersion: Long,
+            val groupVersion: Long,
+            val modeGeneration: Long,
+        )
+
+        internal fun matchesParentRestrictionPage(
+            proof: String, token: com.liuml.apptimelimiter.core.ControlSessionToken, incident: String,
+        ): Boolean = synchronized(ACTIVE_PAGE_LOCK) {
+            activeRestrictionTarget == token.packageName &&
+                activePage?.get()?.parentRestrictionPageClaim == ParentRestrictionPageClaim(
+                    proof, token.packageName, token.sessionId, incident,
+                    token.ruleVersion, token.groupVersion, token.modeGeneration,
+                )
+        }
+
         /** Usage strings follow the accepted page language even when the Activity locale differs. */
         internal fun restrictionUsageResources(context: Context, english: Boolean): Resources =
             AppLocaleController.wrap(context,
@@ -2480,20 +3126,28 @@ open class LimitBlockActivity : Activity() {
             }
         }
 
+        internal fun verifiedSharedPage(packageName: String): SharedExtensionPageProof? = synchronized(ACTIVE_PAGE_LOCK) {
+            if (activeRestrictionTarget != packageName) return@synchronized null
+            activePage?.get()?.visibleSharedPage?.takeIf { it.identity.packageName == packageName && it.isLive() }
+        }
+
         fun isRestrictionPageForegroundFor(packageName: String): Boolean =
             packageName.isNotBlank() && activeRestrictionTarget == packageName
 
         const val EXTRA_TARGET_PACKAGE = "target_package"
         const val EXTRA_BREAK_SESSION_TOKEN = "break_session_token"
         const val EXTRA_LAUNCH_ATTEMPT_ID = "launch_attempt_id"
+        const val EXTRA_SHARED_EXTENSION_LAUNCH = "shared_extension_launch"
         const val EXTRA_VISIBILITY_DEADLINE = "visibility_deadline_elapsed"
         const val EXTRA_VISIBILITY_RECORDED_ELAPSED = "visibility_recorded_elapsed"
+        internal const val EXTRA_INDEPENDENT_VISIBILITY_ACCEPTANCE = "independent_visibility_acceptance"
         const val EXTRA_RULE_VERSION = "rule_version"
         const val EXTRA_GROUP_VERSION = "group_version"
         const val EXTRA_RUNTIME_REVISION = "runtime_revision"
         const val EXTRA_GROUP_RUNTIME_REVISION = "group_runtime_revision"
         const val EXTRA_COOLDOWN_ENDS_AT = "cooldown_ends_at"
         const val EXTRA_EXTENSION_ENDED_RECEIVER = ExtensionEndReceipt.REPLY_RECEIVER
+        internal const val EXTRA_DIRECT_EXIT_EXTENSION = "direct_exit_extension"
         /** Set when the hook could not mint a break-session token and the page must verify the caller. */
         const val EXTRA_TOKENLESS_LAUNCH = "tokenless_launch"
         const val EXTRA_SESSION_RESET_AT = "session_reset_at"
@@ -2501,6 +3155,7 @@ open class LimitBlockActivity : Activity() {
         const val EXTRA_EXTENSION_ROUND_ID = "extension_round_id"
         const val EXTRA_PRE_OPEN_EXTENSION_DENIED = "pre_open_extension_denied"
         const val EXTRA_EXTENSION_FORFEITED = "extension_forfeited"
+        internal const val EXTRA_EXTENSION_ENTRY_EXPIRED = "extension_entry_expired"
         const val EXTRA_DAY_TOKEN = "day_token"
         const val EXTRA_ENGLISH = "english"
         const val EXTRA_NON_ROOT = "non_root"
@@ -2513,6 +3168,7 @@ open class LimitBlockActivity : Activity() {
         const val RESULT_VISIBILITY_FAILED = 2
         private const val STATE_VISIBILITY_ATTEMPT_ID = "state_visibility_attempt_id"
         private const val STATE_VISIBILITY_RECEIVER = "state_visibility_receiver"
+        private const val STATE_SHARED_PAGE_CHECKPOINT = "state_shared_page_checkpoint"
         private const val STATE_VISIBILITY_RESULT_SENT = "state_visibility_result_sent"
         private const val STATE_DUPLICATE_RECEIVER = "state_duplicate_receiver"
         private const val STATE_DUPLICATE_ATTEMPT = "state_duplicate_attempt"

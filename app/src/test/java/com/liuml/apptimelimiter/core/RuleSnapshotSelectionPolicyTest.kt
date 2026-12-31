@@ -50,6 +50,18 @@ class RuleSnapshotSelectionPolicyTest {
     }
 
     @Test
+    fun `same package version still selects the refreshed global capability from the mirror`() {
+        val pkg = "dev.timestop.fixture"
+        val settings = mapOf("configured_packages" to setOf(pkg), "global.extension_enabled" to true)
+        val updated = MirrorFieldPolicy.project(settings + ("global.extension_enabled" to false))
+        val preferMirror = RuleSnapshotSelectionPolicy.shouldUseShared(
+            sharedGeneration = 100L, sharedVersion = 20L, cachedGeneration = 100L, cachedVersion = 20L,
+        )
+        assertTrue(preferMirror)
+        assertTrue(updated["rule.$pkg.plan_extension_capability_v1"] == false)
+    }
+
+    @Test
     fun `newer shared cooldown is not hidden by an older local cache`() {
         assertTrue(
             RuleSnapshotSelectionPolicy.shouldUseSharedCooldown(

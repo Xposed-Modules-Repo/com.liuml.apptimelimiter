@@ -25,10 +25,24 @@ data class ChildLockSnapshot(
 sealed interface PinVerificationResult {
     data object Success : PinVerificationResult
     data class Rejected(val remainingMillis: Long) : PinVerificationResult
-    data class Locked(val remainingMillis: Long) : PinVerificationResult
+    data class Locked(
+        val remainingMillis: Long,
+        /** Absolute UI deadline from the same clock sample used by the repository. */
+        val lockoutUntilElapsedMillis: Long,
+    ) : PinVerificationResult {
+        companion object {
+            internal fun at(clock: PinAttemptClock, remainingMillis: Long) =
+                Locked(remainingMillis, clock.lockoutDeadlineElapsed(remainingMillis))
+        }
+    }
     data object NotConfigured : PinVerificationResult
     data class Error(val cause: String) : PinVerificationResult
 }
+
+private fun PinAttemptClock.lockoutDeadlineElapsed(remainingMillis: Long): Long =
+    if (remainingMillis > 0L) {
+        elapsedMillis + remainingMillis.coerceAtMost(Long.MAX_VALUE - elapsedMillis)
+    } else 0L
 
 /** Private credential store. Nothing in this class is mirrored to XSharedPreferences. */
 class ChildLockRepository(context: Context, private val clockSource: (() -> PinAttemptClock)? = null) {
@@ -47,9 +61,7 @@ class ChildLockRepository(context: Context, private val clockSource: (() -> PinA
             biometricRecoveryEnabled = prefs.getBoolean(KEY_BIOMETRIC_RECOVERY, false),
             failedAttempts = state.failedAttempts,
             lockoutUntilMillis = state.lockoutUntilMillis,
-            lockoutUntilElapsedMillis = if (remaining > 0L) {
-                now.elapsedMillis + remaining.coerceAtMost(Long.MAX_VALUE - now.elapsedMillis)
-            } else 0L,
+            lockoutUntilElapsedMillis = now.lockoutDeadlineElapsed(remaining),
         )
     }
 
@@ -96,9 +108,7 @@ class ChildLockRepository(context: Context, private val clockSource: (() -> PinA
         }
         val remaining = PinAttemptPolicy.remainingMillis(state, clock)
         if (remaining > 0L) {
-            return@synchronized PinVerificationResult.Locked(
-                remaining,
-            )
+            return@synchronized PinVerificationResult.Locked.at(clock, remaining)
         }
         val salt = decode(prefs.getString(KEY_SALT, null))
             ?: return@synchronized PinVerificationResult.NotConfigured
@@ -120,7 +130,7 @@ class ChildLockRepository(context: Context, private val clockSource: (() -> PinA
         }
         when {
             decision.accepted -> PinVerificationResult.Success
-            decision.locked -> PinVerificationResult.Locked(decision.remainingMillis)
+            decision.locked -> PinVerificationResult.Locked.at(clock, decision.remainingMillis)
             else -> PinVerificationResult.Rejected(decision.remainingMillis)
         }
     }

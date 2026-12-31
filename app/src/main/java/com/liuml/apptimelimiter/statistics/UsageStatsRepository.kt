@@ -2,6 +2,8 @@ package com.liuml.apptimelimiter.statistics
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.liuml.apptimelimiter.core.AppUsagePolicy
+import com.liuml.apptimelimiter.core.MirrorUsagePolicy
 import com.liuml.apptimelimiter.core.UsageMilestonePolicy
 import java.time.LocalDate
 
@@ -17,13 +19,26 @@ data class AppUsageSummary(
     val reminderCount: Int = 0,
     val parentUnlockCount: Int = 0,
     val extensionCount: Int = 0,
+    val displaySources: StatisticsAppSources? = null,
 )
 
-class UsageStatsRepository(context: Context) {
-    private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(
-        PREFS_NAME,
-        Context.MODE_PRIVATE,
+internal data class ControlUsageMeasurement(
+    val durationMillis: Long,
+    val measuredAtMillis: Long,
+    val launchCount: Int,
+)
+
+class UsageStatsRepository internal constructor(
+    private val prefs: SharedPreferences,
+    private val localToday: () -> LocalDate,
+    private val wallMillis: () -> Long,
+    private val refreshUsageProjection: () -> Unit = {},
+) {
+    constructor(context: Context) : this(
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        { LocalDate.now() },
+        { System.currentTimeMillis() },
+        { com.liuml.apptimelimiter.data.RuleRepository(context.applicationContext).refreshUsageProjection() },
     )
 
     // SharedPreferences changes its in-memory map even when commit fails. Never acknowledge
@@ -37,7 +52,7 @@ class UsageStatsRepository(context: Context) {
 
     private fun prepareLedger(): Boolean {
         if (prefs in FAILED_STORES) return false
-        val today = LocalDate.now()
+        val today = localToday()
         val floor = StatisticsLedgerPolicy.floor(prefs.getLong(KEY_FLOOR, Long.MIN_VALUE), today)
         val editor = prefs.edit()
         var changed = false
@@ -62,9 +77,23 @@ class UsageStatsRepository(context: Context) {
         }
         if (floor != prefs.getLong(KEY_FLOOR, Long.MIN_VALUE)) {
             editor.putLong(KEY_FLOOR, floor)
-            prefs.all.keys.filter { it.startsWith(EVENTS_PREFIX) || it.startsWith(RESERVATIONS_PREFIX) }
+            prefs.all.keys.filter {
+                it.startsWith(EVENTS_PREFIX) || it.startsWith(RESERVATIONS_PREFIX) ||
+                    it.startsWith(ORDINARY_WATERMARK_PREFIX)
+            }
                 .forEach { key ->
                     val epoch = key.substringAfterLast('.').toLongOrNull()
+                    if (epoch != null && epoch < floor) editor.remove(key)
+                }
+            prefs.all.keys.filter { it.startsWith(LEGACY_LIMIT_OWNERS_PREFIX) }
+                .forEach { key ->
+                    val day = runCatching { LocalDate.parse(key.removePrefix(LEGACY_LIMIT_OWNERS_PREFIX)) }.getOrNull()
+                    if (day == null || day.isBefore(today.minusDays(1))) editor.remove(key)
+                }
+            prefs.all.keys.filter { it.startsWith(CONTROL_USAGE_PREFIX) || it.startsWith(CONTROL_PIN_PREFIX) }
+                .forEach { key ->
+                    val day = key.substringAfter('.').substringBefore('.')
+                    val epoch = runCatching { LocalDate.parse(day).toEpochDay() }.getOrNull()
                     if (epoch != null && epoch < floor) editor.remove(key)
                 }
             changed = true
@@ -73,7 +102,7 @@ class UsageStatsRepository(context: Context) {
     }
 
     private fun acceptsNew(day: String): Boolean = StatisticsLedgerPolicy.accepts(
-        LocalDate.parse(day), LocalDate.now(), prefs.getLong(KEY_FLOOR, Long.MIN_VALUE),
+        LocalDate.parse(day), localToday(), prefs.getLong(KEY_FLOOR, Long.MIN_VALUE),
     )
 
     private fun eventsKey(day: String) = EVENTS_PREFIX + LocalDate.parse(day).toEpochDay()
@@ -81,6 +110,53 @@ class UsageStatsRepository(context: Context) {
 
     init {
         recoverPendingWrite()
+    }
+
+    internal fun recordUsageBatch(
+        packageName: String,
+        dayToken: String,
+        stream: String,
+        sequence: Long,
+        durationMillis: Long,
+        launchIncrement: Int,
+        limitHitIncrement: Int,
+        reminderIncrement: Int,
+    ): UsageReportStreamPolicy.Result {
+        val day = dayToken.takeIf { it.length == 10 }?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+        if (packageName.isBlank() || packageName.length > 255 || day == null ||
+            !UsageReportStreamPolicy.validStream(stream) || sequence < 1L
+        ) return UsageReportStreamPolicy.Result(UsageReportStreamPolicy.Status.INVALID)
+        val result = synchronized(LOCK) {
+            if (!recoverPendingWrite()) return@synchronized UsageReportStreamPolicy.Result(UsageReportStreamPolicy.Status.RETRY)
+            val floor = prefs.getLong(KEY_FLOOR, Long.MIN_VALUE)
+            if (day.toEpochDay() < floor) {
+                return@synchronized UsageReportStreamPolicy.Result(UsageReportStreamPolicy.Status.EXPIRED, floor)
+            }
+            if (!acceptsNew(day.toString())) {
+                return@synchronized UsageReportStreamPolicy.Result(UsageReportStreamPolicy.Status.RETRY, floor)
+            }
+            val watermarkKey = "$ORDINARY_WATERMARK_PREFIX$packageName.${day.toEpochDay()}"
+            val entries = prefs.getStringSet(watermarkKey, emptySet()).orEmpty()
+            val admission = UsageReportStreamPolicy.admit(entries, stream, sequence)
+            val updated = admission.updated
+                ?: return@synchronized UsageReportStreamPolicy.Result(admission.status, floor)
+            // A single durable commit writes both the usage row and the sequence watermark.
+            // On storage failure the client still owns the original immutable batch.
+            val applied = applyRecord(
+                packageName, durationMillis, launchIncrement, limitHitIncrement,
+                0, 0L, day.toString(), normalizedEventId = null,
+                reminderIncrement = reminderIncrement, clearPending = false,
+                ordinaryWatermark = watermarkKey to updated,
+            )
+            UsageReportStreamPolicy.Result(
+                if (applied) UsageReportStreamPolicy.Status.APPLIED else UsageReportStreamPolicy.Status.RETRY,
+                floor,
+            )
+        }
+        if (result.status == UsageReportStreamPolicy.Status.APPLIED && durationMillis > 0L &&
+            day == localToday()
+        ) refreshProjectionAfterUsage()
+        return result
     }
 
     fun record(
@@ -98,7 +174,7 @@ class UsageStatsRepository(context: Context) {
         requireNewEvent: Boolean = false,
     ): Boolean {
         if (packageName.isBlank() || packageName.length > 255) return false
-        val day = normalizedUsageDayToken(dayToken) ?: return false
+        val day = normalizedUsageDayToken(dayToken, localToday()) ?: return false
         if (eventId != null && !StatisticsEventIdentity.isValid(eventId)) return false
         val applied = synchronized(LOCK) {
             if (!recoverPendingWrite()) return false
@@ -132,17 +208,83 @@ class UsageStatsRepository(context: Context) {
         }
         // Rule storage can read the statistics ledger while refreshing the mirror. Release the
         // ledger lock before taking the rule storage lock. The refresh reads the latest totals.
-        if (applied && durationMillis > 0L && day == LocalDate.now().toString()) {
-            runCatching {
-                com.liuml.apptimelimiter.data.RuleRepository(appContext).refreshUsageProjection()
-            }.onFailure { failure ->
-                android.util.Log.w(
-                    "UsageStatsRepository",
-                    "USAGE_PROJECTION_TRIGGER_FAILED=${failure.javaClass.simpleName}",
-                )
-            }
+        if (applied && durationMillis > 0L && day == localToday().toString()) {
+            refreshProjectionAfterUsage()
         }
         return applied
+    }
+
+    private fun refreshProjectionAfterUsage() {
+        runCatching { refreshUsageProjection() }.onFailure { failure ->
+            android.util.Log.w(
+                "UsageStatsRepository",
+                "USAGE_PROJECTION_TRIGGER_FAILED=${failure.javaClass.simpleName}",
+            )
+        }
+    }
+
+    internal fun recordOrdinaryQuotaHit(
+        packageName: String,
+        day: LocalDate,
+        incidentId: String,
+        groupMembers: Set<String>,
+    ): OrdinaryQuotaHitResult = synchronized(LOCK) {
+        val kind = incidentId.substringBefore('|')
+        val shared = kind == "group-daily" || kind == "group-launch"
+        val perLaunch = kind == "group-launch" || kind == "app-launch"
+        val dayToken = day.toString()
+        if (packageName.isBlank() || packageName.length > 255 || incidentId.isBlank() ||
+            normalizedUsageDayToken(dayToken, localToday()) == null || !recoverPendingWrite()
+        ) return@synchronized OrdinaryQuotaHitResult.FAILED
+
+        // The stats row belongs to the first blocked package, while group identity is shared.
+        val owner = if (shared) ORDINARY_GROUP_QUOTA_OWNER else packageName
+        val eventId = StatisticsEventIdentity.transport("nonroot-quota:$incidentId")
+        val days = if (perLaunch) listOf(dayToken, day.minusDays(1).toString()) else listOf(dayToken)
+        if (days.any { isProcessed(it, owner, eventId) }) {
+            return@synchronized OrdinaryQuotaHitResult.ALREADY_RECORDED
+        }
+        // Match D6 ledger IDs so an already counted hit is not counted on upgrade. Include
+        // former members with a positive row, since membership can change before upgrade.
+        for (candidateDay in days) {
+            val oldPackages = if (shared) {
+                val prefix = "$candidateDay."
+                val former = prefs.all.asSequence()
+                    .filter { (key, value) -> key.startsWith(prefix) && key.endsWith(".limit_hits") &&
+                        (value as? Int ?: 0) > 0 }
+                    .map { (key, _) -> key.removePrefix(prefix).removeSuffix(".limit_hits") }
+                val retained = prefs.getStringSet("$LEGACY_LIMIT_OWNERS_PREFIX$candidateDay", emptySet()).orEmpty()
+                sequenceOf(packageName) + groupMembers.asSequence() + retained.asSequence() + former
+            } else sequenceOf(packageName)
+            if (oldPackages.distinct().any {
+                isProcessed(candidateDay, it, "nonroot-limit:${it.take(80)}:$incidentId")
+            }) return@synchronized OrdinaryQuotaHitResult.ALREADY_RECORDED
+        }
+
+        if (!StatisticsEventIdentity.isValid(eventId) || !acceptsNew(dayToken) ||
+            !StatisticsLedgerPolicy.canInsert(
+                prefs.getStringSet(eventsKey(dayToken), emptySet()).orEmpty().size, false,
+                StatisticsLedgerPolicy.MAX_EVENTS_PER_DAY,
+            ) || !stagePendingWrite(
+                dayToken, packageName, 0L, 0, 1, 0, 0L, eventId, 0, 0, 0,
+                eventOwner = owner,
+                tallyOnly = true,
+            )
+        ) return@synchronized OrdinaryQuotaHitResult.FAILED
+        val applied = applyRecord(
+            packageName = packageName,
+            durationMillis = 0L,
+            launchIncrement = 0,
+            limitHitIncrement = 1,
+            hookVersionCode = 0,
+            hookModeGeneration = 0L,
+            day = dayToken,
+            normalizedEventId = eventId,
+            clearPending = true,
+            eventOwner = owner,
+            tallyOnly = true,
+        )
+        if (applied) OrdinaryQuotaHitResult.RECORDED else OrdinaryQuotaHitResult.FAILED
     }
 
     private fun applyRecord(
@@ -158,10 +300,13 @@ class UsageStatsRepository(context: Context) {
         parentUnlockIncrement: Int = 0,
         extensionIncrement: Int = 0,
         clearPending: Boolean,
+        eventOwner: String = packageName,
+        tallyOnly: Boolean = false,
+        ordinaryWatermark: Pair<String, Set<String>>? = null,
     ): Boolean {
             val processedEventsKey = eventsKey(day)
             val processedEvents = prefs.getStringSet(processedEventsKey, emptySet()).orEmpty().toMutableSet()
-            if (normalizedEventId != null && isProcessed(day, packageName, normalizedEventId)) {
+            if (normalizedEventId != null && isProcessed(day, eventOwner, normalizedEventId)) {
                 return !clearPending || prefs.edit().putBoolean(KEY_PENDING, false).durableCommit()
             }
             if (!acceptsNew(day)) {
@@ -206,10 +351,10 @@ class UsageStatsRepository(context: Context) {
                     "${prefix}extensions",
                     safeAdd(prefs.getInt("${prefix}extensions", 0).coerceAtLeast(0), extensionIncrement.coerceAtLeast(0)),
                 )
-                .putLong("${prefix}last_used_at", System.currentTimeMillis())
+            if (!tallyOnly) editor.putLong("${prefix}last_used_at", wallMillis())
             if (hookVersionCode > 0) {
                 editor
-                    .putLong("heartbeat.$packageName", System.currentTimeMillis())
+                    .putLong("heartbeat.$packageName", wallMillis())
                     .putInt("hook_version.$packageName", hookVersionCode)
                     .putLong(
                         "hook_mode_generation.$packageName",
@@ -217,10 +362,11 @@ class UsageStatsRepository(context: Context) {
                     )
             }
             if (normalizedEventId != null) {
-                processedEvents += StatisticsLedgerPolicy.identity(day, packageName, normalizedEventId)
+                processedEvents += StatisticsLedgerPolicy.identity(day, eventOwner, normalizedEventId)
                 editor.putStringSet(processedEventsKey, processedEvents)
             }
             if (clearPending) editor.putBoolean(KEY_PENDING, false)
+            ordinaryWatermark?.let { (key, streams) -> editor.putStringSet(key, streams) }
             return editor.durableCommit()
     }
 
@@ -236,6 +382,8 @@ class UsageStatsRepository(context: Context) {
         reminderIncrement: Int,
         parentUnlockIncrement: Int,
         extensionIncrement: Int,
+        eventOwner: String? = null,
+        tallyOnly: Boolean = false,
     ): Boolean = prefs.edit()
         .putBoolean(KEY_PENDING, true)
         .putString(KEY_PENDING_DAY, day)
@@ -249,6 +397,8 @@ class UsageStatsRepository(context: Context) {
         .putInt(KEY_PENDING_HOOK_VERSION, hookVersionCode.coerceAtLeast(0))
         .putLong(KEY_PENDING_MODE_GENERATION, hookModeGeneration.coerceAtLeast(0L))
         .putString(KEY_PENDING_EVENT_ID, eventId)
+        .putString(KEY_PENDING_EVENT_OWNER, eventOwner)
+        .putBoolean(KEY_PENDING_TALLY_ONLY, tallyOnly)
         .durableCommit()
 
     private fun isProcessed(day: String, packageName: String, eventId: String): Boolean {
@@ -270,7 +420,7 @@ class UsageStatsRepository(context: Context) {
         if (!prepareLedger()) return@synchronized false
         if (!prefs.getBoolean(KEY_PENDING, false)) return@synchronized true
         val packageName = prefs.getString(KEY_PENDING_PACKAGE, null).orEmpty()
-        val day = normalizedUsageDayToken(prefs.getString(KEY_PENDING_DAY, null))
+        val day = normalizedUsageDayToken(prefs.getString(KEY_PENDING_DAY, null), localToday())
         if (packageName.isBlank() || day == null) {
             return@synchronized prefs.edit().putBoolean(KEY_PENDING, false).durableCommit()
         }
@@ -287,6 +437,8 @@ class UsageStatsRepository(context: Context) {
             parentUnlockIncrement = prefs.getInt(KEY_PENDING_PARENT_UNLOCKS, 0),
             extensionIncrement = prefs.getInt(KEY_PENDING_EXTENSIONS, 0),
             clearPending = true,
+            eventOwner = prefs.getString(KEY_PENDING_EVENT_OWNER, null) ?: packageName,
+            tallyOnly = prefs.getBoolean(KEY_PENDING_TALLY_ONLY, false),
         )
     }
 
@@ -295,12 +447,12 @@ class UsageStatsRepository(context: Context) {
         check(recoverPendingWrite()) { "Statistics storage is unavailable" }
         prefs.all.entries.asSequence()
             .filter { it.key.startsWith("$date.") && it.key.endsWith(".parent_unlocks") }
-            .map { (it.value as? Int ?: 0).coerceAtLeast(0).toLong() }
-            .fold(0L) { sum, value -> (sum + value).coerceAtMost(Int.MAX_VALUE.toLong()) }.toInt()
+            .map { (it.value as? Int ?: 0).coerceAtLeast(0) }
+            .fold(prefs.getInt("$CONTROL_PIN_PREFIX$date", 0).coerceAtLeast(0), ::safeAdd)
     }
 
     fun summaryToday(packageName: String): AppUsageSummary {
-        return summaryForDay(packageName, LocalDate.now())
+        return summaryForDay(packageName, localToday())
     }
 
     fun summaryForDay(packageName: String, date: LocalDate): AppUsageSummary = synchronized(LOCK) {
@@ -312,9 +464,9 @@ class UsageStatsRepository(context: Context) {
             launchCount = prefs.getInt("${prefix}launches", 0).coerceAtLeast(0),
             limitHitCount = prefs.getInt("${prefix}limit_hits", 0).coerceAtLeast(0),
             lastUsedAtMillis = prefs.getLong("${prefix}last_used_at", 0L).coerceAtLeast(0L),
-            lastHookEventAtMillis = if (date == LocalDate.now()) prefs.getLong("heartbeat.$packageName", 0L).coerceAtLeast(0L) else 0L,
-            hookVersionCode = if (date == LocalDate.now()) prefs.getInt("hook_version.$packageName", 0).coerceAtLeast(0) else 0,
-            hookModeGeneration = if (date == LocalDate.now()) prefs.getLong("hook_mode_generation.$packageName", 0L).coerceAtLeast(0L) else 0L,
+            lastHookEventAtMillis = if (date == localToday()) prefs.getLong("heartbeat.$packageName", 0L).coerceAtLeast(0L) else 0L,
+            hookVersionCode = if (date == localToday()) prefs.getInt("hook_version.$packageName", 0).coerceAtLeast(0) else 0,
+            hookModeGeneration = if (date == localToday()) prefs.getLong("hook_mode_generation.$packageName", 0L).coerceAtLeast(0L) else 0L,
             reminderCount = prefs.getInt("${prefix}reminders", 0).coerceAtLeast(0),
             parentUnlockCount = prefs.getInt("${prefix}parent_unlocks", 0).coerceAtLeast(0),
             extensionCount = prefs.getInt("${prefix}extensions", 0).coerceAtLeast(0),
@@ -324,12 +476,58 @@ class UsageStatsRepository(context: Context) {
     fun summariesToday(packageNames: Collection<String>): List<AppUsageSummary> =
         packageNames.map(::summaryToday)
 
-    /** Reports persisted positive evidence only. No row (or a counters-only row) is not measured zero. */
+    private fun readDurationLocked(shownPrefix: String): Long =
+        safeAdd(prefs.getLong("$CONTROL_USAGE_PREFIX${shownPrefix}duration_ms", 0L).coerceAtLeast(0),
+            prefs.getLong("${shownPrefix}duration_ms", 0L).coerceAtLeast(0))
+
+    private fun controlUsageLocked(packageName: String, date: LocalDate): ControlUsageMeasurement {
+        val shown = "$date.$packageName."
+        val retained = "$CONTROL_USAGE_PREFIX$shown"
+        fun read(key: String): Long = prefs.getLong(key, 0L).coerceAtLeast(0)
+        return ControlUsageMeasurement(
+            readDurationLocked(shown),
+            // A subsequent real statistics record supersedes the retained timestamp. Clearing
+            // does not write a new measurement time, even for a counters-only row.
+            if (prefs.contains(shown + "last_used_at")) read(shown + "last_used_at")
+            else read(retained + "last_used_at"),
+            safeAdd(prefs.getInt(retained + "launches", 0).coerceAtLeast(0),
+                prefs.getInt(shown + "launches", 0).coerceAtLeast(0)),
+        )
+    }
+
+    internal fun controlUsageForDay(packageName: String, date: LocalDate): ControlUsageMeasurement =
+        synchronized(LOCK) {
+            check(recoverPendingWrite()) { "Statistics storage is unavailable" }
+            controlUsageLocked(packageName, date)
+        }
+
+    internal fun controlUsageForDay(packageNames: Collection<String>, date: LocalDate): Map<String, ControlUsageMeasurement> =
+        synchronized(LOCK) {
+            check(recoverPendingWrite()) { "Statistics storage is unavailable" }
+            packageNames.associateWith { controlUsageLocked(it, date) }
+        }
+
+    internal fun authoritativePersonalDurationForDay(packageName: String, date: LocalDate, systemMillis: Long): Long =
+        AppUsagePolicy.authoritativeTotalMillis(systemMillis, controlUsageForDay(packageName, date).durationMillis)
+
+    internal fun controlUsageMirrorEntry(packageName: String, date: LocalDate, nowWallMillis: Long): ControlUsageMeasurement? =
+        controlUsageForDay(packageName, date).takeIf {
+            val day = date.toString()
+            MirrorUsagePolicy.isFresh(day, it.measuredAtMillis, day, nowWallMillis)
+        }
+
+    internal fun controlDurationsToday(packageNames: Collection<String>): Map<String, Long> = synchronized(LOCK) {
+        check(recoverPendingWrite()) { "Statistics storage is unavailable" }
+        val date = localToday()
+        packageNames.associateWith { readDurationLocked("$date.$it.") }
+    }
+
+    /** Reports persisted positive control evidence only. No row is not measured zero. */
     fun recordedDurationsForDay(packageNames: Collection<String>, date: LocalDate): Map<String, Long> = synchronized(LOCK) {
         check(recoverPendingWrite()) { "Statistics storage is unavailable" }
         packageNames.mapNotNull { pkg ->
-            val key = "$date.$pkg.duration_ms"
-            runCatching { prefs.getLong(key, -1L) }.getOrNull()?.takeIf { it > 0L }?.let { pkg to it }
+            runCatching { readDurationLocked("$date.$pkg.") }.getOrNull()
+                ?.takeIf { it > 0L }?.let { pkg to it }
         }.toMap()
     }
 
@@ -435,12 +633,16 @@ class UsageStatsRepository(context: Context) {
         packageName: String,
         hookVersionCode: Int,
         hookModeGeneration: Long,
+        preserveNewerGeneration: Boolean = false,
     ): Boolean {
         if (packageName.isBlank() || hookVersionCode <= 0) return false
         return synchronized(LOCK) {
             if (!recoverPendingWrite()) return@synchronized false
+            if (preserveNewerGeneration && hookModeGeneration < prefs.getLong("hook_mode_generation.$packageName", 0L)) {
+                return@synchronized false
+            }
             prefs.edit()
-                .putLong("heartbeat.$packageName", System.currentTimeMillis())
+                .putLong("heartbeat.$packageName", wallMillis())
                 .putInt("hook_version.$packageName", hookVersionCode)
                 .putLong(
                     "hook_mode_generation.$packageName",
@@ -450,16 +652,64 @@ class UsageStatsRepository(context: Context) {
         }
     }
 
-    fun clearAll() {
-        synchronized(LOCK) {
-            check(prefs.edit().clear().durableCommit()) { "Statistics clear failed" }
+    fun clearDisplayHistory() = synchronized(LOCK) {
+        // Hold the same lock from replay through the clear commit. Otherwise a staged event
+        // can be replayed after the clear or lose the control usage it already contributed.
+        check(recoverPendingWrite()) { "Statistics clear failed" }
+        val today = localToday()
+        val editor = prefs.edit()
+        val retainedPackages = linkedSetOf<Pair<LocalDate, String>>()
+        val pinSeeds = linkedMapOf<LocalDate, Int>()
+        val legacyLimitOwners = linkedMapOf<LocalDate, MutableSet<String>>()
+        val lastAcceptedDay = today.plusDays(MAX_FUTURE_DAYS)
+        for ((key, value) in prefs.all) {
+            val match = DISPLAY_KEY.matchEntire(key) ?: continue
+            val (dayToken, packageName, field) = match.destructured
+            val day = runCatching { LocalDate.parse(dayToken) }.getOrNull() ?: continue
+            editor.remove(key)
+            // Cleared positive rows can name former members for exact legacy ledger lookups.
+            // Retain package names only, never amounts or proof inferred from a name alone.
+            if (field == "limit_hits" && (value as? Int ?: 0) > 0 &&
+                !day.isBefore(today.minusDays(1)) && !day.isAfter(lastAcceptedDay)
+            ) legacyLimitOwners.getOrPut(day) { linkedSetOf() }.add(packageName)
+            // Record accepts a one-day future skew. Preserve that positive evidence under its
+            // own day rather than mixing it into today's quota or losing it at tomorrow's read.
+            if (day < today || day > lastAcceptedDay) continue
+            when (field) {
+                "duration_ms", "last_used_at", "launches" -> retainedPackages.add(day to packageName)
+                "parent_unlocks" -> {
+                    val old = pinSeeds[day] ?: prefs.getInt("$CONTROL_PIN_PREFIX$day", 0).coerceAtLeast(0)
+                    pinSeeds[day] = safeAdd(old, (value as? Int ?: 0).coerceAtLeast(0))
+                }
+            }
         }
+        for ((day, packageName) in retainedPackages) {
+            val usage = controlUsageLocked(packageName, day)
+            val key = "$CONTROL_USAGE_PREFIX$day.$packageName."
+            editor.putLong(key + "duration_ms", usage.durationMillis)
+            editor.putLong(key + "last_used_at", usage.measuredAtMillis)
+            editor.putInt(key + "launches", usage.launchCount)
+        }
+        for ((day, observed) in legacyLimitOwners) {
+            val key = "$LEGACY_LIMIT_OWNERS_PREFIX$day"
+            val existing = prefs.getStringSet(key, emptySet()).orEmpty()
+            val bounded = (existing.asSequence().sorted() + observed.asSequence().sorted())
+                .distinct().take(StatisticsLedgerPolicy.MAX_EVENTS_PER_DAY).toSet()
+            editor.putStringSet(key, bounded)
+        }
+        for ((day, seed) in pinSeeds) if (seed > 0) editor.putInt("$CONTROL_PIN_PREFIX$day", seed)
+        check(editor.durableCommit()) { "Statistics clear failed" }
     }
-
-    private fun dayToken(): String = LocalDate.now().toString()
 
     private companion object {
         const val PREFS_NAME = "usage_statistics"
+        const val ORDINARY_WATERMARK_PREFIX = "ordinary_usage_watermark."
+        const val CONTROL_USAGE_PREFIX = "control_usage."
+        const val CONTROL_PIN_PREFIX = "control_pin_seed."
+        const val LEGACY_LIMIT_OWNERS_PREFIX = "legacy_limit_owners."
+        private val DISPLAY_KEY = Regex(
+            """(\d{4}-\d{2}-\d{2})\.(.{1,255})\.(duration_ms|launches|limit_hits|last_used_at|reminders|parent_unlocks|extensions)""",
+        )
         const val EVENTS_PREFIX = "event_ledger."
         const val RESERVATIONS_PREFIX = "reminder_ledger."
         const val KEY_LEDGER_READY = "event_ledger_ready"
@@ -482,6 +732,10 @@ class UsageStatsRepository(context: Context) {
         const val KEY_PENDING_HOOK_VERSION = "provider_outbox_hook_version"
         const val KEY_PENDING_MODE_GENERATION = "provider_outbox_mode_generation"
         const val KEY_PENDING_EVENT_ID = "provider_outbox_event_id"
+        const val KEY_PENDING_EVENT_OWNER = "provider_outbox_event_owner"
+        const val KEY_PENDING_TALLY_ONLY = "provider_outbox_tally_only"
+        // Outside the Android package namespace, used only by the local ordinary quota writer.
+        const val ORDINARY_GROUP_QUOTA_OWNER = "#nonroot-group-quota"
     }
 }
 
@@ -505,3 +759,5 @@ internal fun normalizedUsageDayToken(
 
 private const val MAX_PENDING_DAYS = 31L
 private const val MAX_FUTURE_DAYS = 1L
+
+internal enum class OrdinaryQuotaHitResult { RECORDED, ALREADY_RECORDED, FAILED }

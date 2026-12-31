@@ -8,19 +8,26 @@ internal class ScopeSyncScheduler(
     private val perform: (Ticket) -> Unit,
     private val settled: (Ticket, ScopeSyncResult) -> Unit = { _, _ -> },
 ) {
-    data class Ticket(val id: Long, val automatic: Boolean)
+    data class Ticket(val id: Long, val automatic: Boolean, val allowRevoked: Boolean = false)
     private data class Pending(val ticket: Ticket, val callbacks: List<(ScopeSyncResult) -> Unit>, var cancel: (() -> Unit)? = null)
     private val lock = Any()
     private var sequence = 0L
     private var active: Pending? = null
     private var automaticPending = false
-    private val manualPending = mutableListOf<(ScopeSyncResult) -> Unit>()
+    private data class ManualRequest(val callback: (ScopeSyncResult) -> Unit, val allowRevoked: Boolean)
+    private val manualPending = mutableListOf<ManualRequest>()
 
-    fun request(automatic: Boolean, callback: ((ScopeSyncResult) -> Unit)? = null) {
+    fun request(automatic: Boolean, callback: ((ScopeSyncResult) -> Unit)? = null) =
+        enqueue(automatic, callback, allowRevoked = false)
+
+    fun requestReauthorization(callback: (ScopeSyncResult) -> Unit) =
+        enqueue(automatic = false, callback = callback, allowRevoked = true)
+
+    private fun enqueue(automatic: Boolean, callback: ((ScopeSyncResult) -> Unit)?, allowRevoked: Boolean) {
         var rejected = false
         val next = synchronized(lock) {
             if (callback != null) {
-                if (manualPending.size >= 128) rejected = true else manualPending += callback
+                if (manualPending.size >= 128) rejected = true else manualPending += ManualRequest(callback, allowRevoked)
             }
             automaticPending = automaticPending || automatic
             takeNext()
@@ -31,7 +38,10 @@ internal class ScopeSyncScheduler(
 
     private fun takeNext(): Pending? {
         if (active != null || (!automaticPending && manualPending.isEmpty())) return null
-        val next = Pending(Ticket(++sequence, manualPending.isEmpty()), manualPending.toList())
+        val next = Pending(
+            Ticket(++sequence, manualPending.isEmpty(), manualPending.any { it.allowRevoked }),
+            manualPending.map { it.callback },
+        )
         manualPending.clear()
         automaticPending = false
         active = next

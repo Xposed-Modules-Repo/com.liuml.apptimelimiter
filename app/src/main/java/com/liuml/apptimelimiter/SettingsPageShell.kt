@@ -21,6 +21,7 @@ import com.liuml.apptimelimiter.ui.FunctionIcon
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -46,8 +47,9 @@ internal fun SettingsPageShell(
         Point().also { context.getSystemService(WindowManager::class.java)?.defaultDisplay?.getRealSize(it) }.y
     }
     var windowTopPx by remember { mutableIntStateOf(0) }
-    val categories = if (zh) listOf("PIN 与安全", "保护方式", "外观", "提醒与延时", "统计与诊断", "应用设置", "数据与备份", "帮助与支持")
-        else listOf("PIN & security", "Protection", "Appearance", "Reminders & extensions", "Statistics & diagnostics", "App settings", "Data & backups", "Help & support")
+    val supportTitle = stringResource(R.string.audit_support_section)
+    val categories = if (zh) listOf("PIN 与安全", "保护方式", "外观", "提醒与延时", "统计与诊断", "应用设置", "数据与备份", supportTitle)
+        else listOf("PIN & security", "Protection", "Appearance", "Reminders & extensions", "Statistics & diagnostics", "App settings", "Data & backups", supportTitle)
     val descriptions = if (zh) listOf(
         "管控锁、PIN 与每日解锁次数", "LSPosed、普通保护与强停增强", "颜色主题、明暗模式与时间短句",
         "使用时间提示、提醒与延时额度", "使用记录、诊断与日志", "桌面图标、最近任务与设备管理",

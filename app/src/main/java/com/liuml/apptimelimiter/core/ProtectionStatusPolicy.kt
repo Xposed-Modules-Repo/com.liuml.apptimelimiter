@@ -13,12 +13,20 @@ enum class ScopeState {
 
 enum class HookVerificationState {
     RUNNING_CURRENT,
-    VERIFIED_CURRENT,
+    HISTORICAL_ONLY,
     IN_SCOPE_IDLE,
     YIELDED,
     PENDING_REOPEN,
     OUTDATED,
     FAILED,
+    NOT_APPLICABLE,
+}
+
+enum class TargetProtectionVerification {
+    CURRENT_VERIFIED,
+    HISTORICAL_ONLY,
+    PENDING,
+    NOT_PROTECTED,
     NOT_APPLICABLE,
 }
 
@@ -48,6 +56,7 @@ enum class ProtectionProductMessage {
     SCOPE_UNKNOWN,
     LSPOSED_SCOPE_READY,
     HOOK_PENDING_REOPEN,
+    HOOK_HISTORICAL_ONLY,
     HOOK_OUTDATED,
     HOOK_FAILED,
 }
@@ -63,6 +72,7 @@ data class TargetProtectionStatus(
     val controller: EffectiveController,
     val health: ProtectionHealth,
     val message: ProtectionProductMessage,
+    val verification: TargetProtectionVerification = TargetProtectionVerification.NOT_APPLICABLE,
 )
 
 data class ProtectionOverview(
@@ -90,17 +100,18 @@ data class TargetProtectionInput(
 )
 
 object ProtectionStatusPolicy {
+    /** A readable framework can verify the current Hook. A stored heartbeat only proves history. */
     fun resolveTarget(input: TargetProtectionInput): TargetProtectionStatus {
         val scopeState = scopeState(input)
         val hookState = hookState(input)
         val basicReady = input.accessibilityEnabled && input.usageAccessGranted
         val controller = when (input.selectedMode) {
             ProtectionMode.XPOSED -> when (hookState) {
-                HookVerificationState.RUNNING_CURRENT,
-                HookVerificationState.VERIFIED_CURRENT,
+                HookVerificationState.RUNNING_CURRENT -> EffectiveController.XPOSED
+                HookVerificationState.HISTORICAL_ONLY,
                 HookVerificationState.IN_SCOPE_IDLE,
-                -> EffectiveController.XPOSED
-                HookVerificationState.PENDING_REOPEN -> EffectiveController.WAITING_REOPEN
+                HookVerificationState.PENDING_REOPEN,
+                -> EffectiveController.WAITING_REOPEN
                 else -> EffectiveController.INACTIVE
             }
             ProtectionMode.ACCESSIBILITY -> if (basicReady) {
@@ -110,17 +121,23 @@ object ProtectionStatusPolicy {
             }
         }
         val message = productMessage(input, scopeState, hookState, controller)
+        val verification = when {
+            input.selectedMode.usesNonRoot -> TargetProtectionVerification.NOT_APPLICABLE
+            !input.hasSavedRule || scopeState == ScopeState.NOT_IN_SCOPE ||
+                hookState == HookVerificationState.OUTDATED ||
+                hookState == HookVerificationState.FAILED -> TargetProtectionVerification.NOT_PROTECTED
+            hookState == HookVerificationState.RUNNING_CURRENT -> TargetProtectionVerification.CURRENT_VERIFIED
+            hookState == HookVerificationState.HISTORICAL_ONLY -> TargetProtectionVerification.HISTORICAL_ONLY
+            else -> TargetProtectionVerification.PENDING
+        }
         val health = when {
             !input.hasSavedRule -> ProtectionHealth.REPAIR_REQUIRED
             input.selectedMode.usesNonRoot -> when (controller) {
                 EffectiveController.ACCESSIBILITY_FALLBACK -> ProtectionHealth.DEGRADED
                 else -> ProtectionHealth.HEALTHY
             }
-            scopeState == ScopeState.NOT_IN_SCOPE ||
-                hookState == HookVerificationState.OUTDATED ||
-                hookState == HookVerificationState.FAILED -> ProtectionHealth.REPAIR_REQUIRED
-            scopeState == ScopeState.UNKNOWN ||
-                controller == EffectiveController.WAITING_REOPEN -> ProtectionHealth.DEGRADED
+            verification == TargetProtectionVerification.NOT_PROTECTED -> ProtectionHealth.REPAIR_REQUIRED
+            verification != TargetProtectionVerification.CURRENT_VERIFIED -> ProtectionHealth.DEGRADED
             else -> ProtectionHealth.HEALTHY
         }
         return TargetProtectionStatus(
@@ -134,6 +151,7 @@ object ProtectionStatusPolicy {
             controller = controller,
             health = health,
             message = message,
+            verification = verification,
         )
     }
 
@@ -155,8 +173,8 @@ object ProtectionStatusPolicy {
             else -> targets.any { it.scopeState == ScopeState.UNKNOWN }
         }
         val effective = when (selectedMode) {
-            ProtectionMode.XPOSED -> targets.any {
-                it.controller == EffectiveController.XPOSED
+            ProtectionMode.XPOSED -> targets.isNotEmpty() && targets.all {
+                it.verification == TargetProtectionVerification.CURRENT_VERIFIED
             }
             ProtectionMode.ACCESSIBILITY -> targets.isNotEmpty() && targets.any {
                 it.controller == EffectiveController.ACCESSIBILITY ||
@@ -184,26 +202,24 @@ object ProtectionStatusPolicy {
     }
 
     private fun hookState(input: TargetProtectionInput): HookVerificationState {
-        val currentHeartbeat = input.hookVersionCode >= input.currentVersionCode &&
-            input.hookModeGeneration >= input.selectedModeGeneration
         if (input.selectedMode.usesNonRoot) {
             return HookVerificationState.NOT_APPLICABLE
         }
-        if (input.managedHookState == ManagedAppHookState.NOT_IN_SCOPE) {
-            return HookVerificationState.NOT_APPLICABLE
-        }
-        if (input.managedHookState == ManagedAppHookState.RUNNING_FAILED) {
-            return HookVerificationState.FAILED
-        }
-        if (input.managedHookState == ManagedAppHookState.RUNNING_STALE) {
-            return HookVerificationState.OUTDATED
+        val historical = input.hookVersionCode > 0 ||
+            input.managedHookState == ManagedAppHookState.LEGACY_VERIFIED
+        if (!input.frameworkConnected) {
+            return if (historical || input.managedHookState == ManagedAppHookState.RUNNING_CURRENT) {
+                HookVerificationState.HISTORICAL_ONLY
+            } else {
+                HookVerificationState.PENDING_REOPEN
+            }
         }
         return when (input.managedHookState) {
             ManagedAppHookState.RUNNING_CURRENT -> HookVerificationState.RUNNING_CURRENT
             ManagedAppHookState.IN_SCOPE_IDLE -> HookVerificationState.IN_SCOPE_IDLE
-            ManagedAppHookState.LEGACY_VERIFIED -> HookVerificationState.VERIFIED_CURRENT
-            ManagedAppHookState.COMPATIBILITY_PENDING -> if (currentHeartbeat) {
-                HookVerificationState.VERIFIED_CURRENT
+            ManagedAppHookState.LEGACY_VERIFIED -> HookVerificationState.HISTORICAL_ONLY
+            ManagedAppHookState.COMPATIBILITY_PENDING -> if (historical) {
+                HookVerificationState.HISTORICAL_ONLY
             } else {
                 HookVerificationState.PENDING_REOPEN
             }
@@ -229,6 +245,8 @@ object ProtectionStatusPolicy {
             !input.usageAccessGranted &&
             input.selectedMode.usesNonRoot -> ProtectionProductMessage.USAGE_ACCESS_MISSING
         scopeState == ScopeState.NOT_IN_SCOPE -> ProtectionProductMessage.SCOPE_MISSING
+        hookState == HookVerificationState.HISTORICAL_ONLY ->
+            ProtectionProductMessage.HOOK_HISTORICAL_ONLY
         scopeState == ScopeState.UNKNOWN &&
             hookState == HookVerificationState.PENDING_REOPEN ->
             ProtectionProductMessage.SCOPE_UNKNOWN

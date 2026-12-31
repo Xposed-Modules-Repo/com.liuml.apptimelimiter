@@ -70,6 +70,7 @@
     <string name="group_daily_total_title">Group shared daily duration</string>
     <string name="group_daily_total_description">Group members share one daily allowance</string>
     <string name="group_allow_skip_once">Allow skipping the plan once</string>
+    <string name="group_member_selection_help">Selected apps move to the top. Apps in another group cannot be selected. Apps with personal rules can join, and those rules pause while the apps are in the group.</string>
     <string name="group_delete_action">Delete group</string>
     <string name="rule_current_title">Current rule</string>
     <string name="action_refresh">Refresh</string>

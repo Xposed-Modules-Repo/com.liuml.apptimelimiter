@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="full_audit_language">语言</string>
+    <string name="full_audit_display_language">选择时停的界面语言。</string>
+    <string name="full_audit_follow_system">跟随系统</string>
+    <string name="full_audit_settings">设置</string>
+    <string name="full_audit_hook_outside">未加入作用域</string>
+    <string name="full_audit_hook_idle">已入域，待验证</string>
+    <string name="full_audit_hook_verified">已验证</string>
+    <string name="full_audit_hook_restart">需要重启</string>
+    <string name="full_audit_hook_failed">运行异常</string>
+    <string name="full_audit_hook_historical">曾验证</string>
+    <string name="full_audit_hook_pending">Hook 待验证</string>
+    <string name="full_audit_rule_enabled">规则已启用</string>
+    <string name="full_audit_hook_scope_unknown">作用域待确认</string>
+</resources>

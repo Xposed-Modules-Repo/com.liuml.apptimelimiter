@@ -166,6 +166,81 @@ class UiTextTest {
         }
     }
 
+    @Test
+    fun `audited settings and personal rule labels keep exact bilingual wording`() {
+        val cases = mapOf(
+            "管控页兼容性" to "Restriction page compatibility",
+            "在计划、全屏提醒和管控页显示" to "Show on session plans, full-screen reminders, and restriction pages",
+            "隐藏后台任务卡片" to "Hide Time Stop from Recents",
+            "概览" to "Overview",
+            "每日与每轮额度" to "Daily and session allowances",
+            "打开前等待" to "Wait before opening",
+            "单日启动次数限制" to "Daily launch limit",
+            "休息、延时与兼容" to "Cooldown, extensions, and compatibility",
+            "关于时停" to "About Time Stop",
+        )
+        cases.forEach { (chinese, english) ->
+            assertEquals(chinese, english, UiText.translate(chinese, SupportedLanguage.ENGLISH))
+            assertEquals(chinese, UiText.translate(chinese, SupportedLanguage.CHINESE))
+        }
+    }
+
+    @Test
+    fun `rule editor formats translate known labels and keep unknown content`() {
+        val cases = mapOf(
+            "请填写基础等待" to "Enter base wait.",
+            "每日允许打开次数 必须是整数" to "Launches per day must be a whole number.",
+            "每轮使用上限 必须在 1–1440 范围内" to "Session usage limit must be between 1 and 1440.",
+            "每轮使用上限（分钟）" to "Session usage limit (minutes)",
+            "最大等待不能低于基础等待（11 秒）" to "Maximum wait must be at least the base wait (11 sec).",
+            "今日按 — 分钟计算；关闭递减后按此处计算" to
+                "Today uses — min. If daily reduction is disabled, this field sets the allowance.",
+            "请至少开启一项管控规则。当前输入已保留。" to
+                "Enable at least one control rule. Your entries have been kept.",
+            "每日 10 分钟（递减中） · 每轮 11 分钟 · 休息 12 秒" to
+                "Daily 10 min (reducing) · Per session 11 min · Cooldown 12 sec",
+            "未知应用（分钟）" to "未知应用（分钟）",
+            "请填写未知字段" to "请填写未知字段",
+        )
+        cases.forEach { (chinese, english) ->
+            assertEquals(chinese, english, UiText.translate(chinese, SupportedLanguage.ENGLISH))
+            assertEquals(chinese, UiText.translate(chinese, SupportedLanguage.CHINESE))
+        }
+    }
+
+    @Test
+    fun `group editor translates section labels and validation without modifying source names`() {
+        val cases = mapOf(
+            "基本时长与时段" to "Time limits and schedule",
+            "打开前决策" to "Before opening",
+            "高级执行" to "Advanced enforcement",
+            "分组每日共享时长（分钟）" to "Group shared daily duration (minutes)",
+            "Group shared daily duration（分钟）" to "Group shared daily duration (minutes)",
+            "请填写Group shared daily duration" to "Enter group shared daily duration.",
+            "Group shared daily duration 必须是整数" to "Group shared daily duration must be a whole number.",
+            "Group shared daily duration 必须在 1–1440 范围内" to
+                "Group shared daily duration must be between 1 and 1440.",
+            "每轮使用上限（分钟）" to "Session usage limit (minutes)",
+            "请填写分组名称。草稿已保留。" to "Enter a group name. Your draft is kept.",
+            "请修正打开前等待的标记字段。草稿已保留。" to "Correct the marked wait fields. Your draft is kept.",
+            "请补全有效时段。草稿已保留。" to "Complete the valid time windows. Your draft is kept.",
+            "请至少开启一项分组规则。草稿已保留。" to "Enable at least one group rule. Your draft is kept.",
+            "请至少选择一个成员应用。草稿已保留。" to "Select at least one member app. Your draft is kept.",
+            "请修正时长字段中的错误。草稿已保留。" to "Correct the errors in the duration fields. Your draft is kept.",
+            "正在保存…" to "Saving…",
+            "正在保存，请稍候…" to "Saving, please wait…",
+            "正在删除…" to "Deleting…",
+            "测试 App（入组后暂停个人设置）" to "测试 App (personal settings pause when added)",
+            "测试 App（已在 我的组 A）" to "测试 App (in 我的组 A)",
+            "删除 我的组 A？" to "Delete 我的组 A?",
+            "我的组 A（分钟）" to "我的组 A（分钟）",
+        )
+        cases.forEach { (source, english) ->
+            assertEquals(source, english, UiText.translate(source, SupportedLanguage.ENGLISH))
+            assertEquals(source, UiText.translate(source, SupportedLanguage.CHINESE))
+        }
+    }
+
     private companion object {
         val CJK = Regex("[\\u4e00-\\u9fff]")
     }

@@ -132,4 +132,52 @@ class MirrorUsagePolicyTest {
         assertFalse(text.contains("42m"))
     }
 
+    @Test
+    fun unavailableEnglishUsageOmitsAbsentZeroAndNegativeDailyLimits() {
+        for (limit in listOf(null, 0L, -1L)) {
+            for ((state, used) in listOf(MirrorUsagePolicy.STATE_UNKNOWN to -1L, MirrorUsagePolicy.STATE_STALE to 42L * 60_000L)) {
+                assertEquals(
+                    "Usage tracking is temporarily unavailable. Pick how long this session may last.",
+                    MirrorUsagePolicy.summaryText(true, state, used, limit),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun unavailableChineseUsageOmitsAbsentZeroAndNegativeDailyLimits() {
+        for (limit in listOf(null, 0L, -1L)) {
+            for ((state, used) in listOf(MirrorUsagePolicy.STATE_UNKNOWN to -1L, MirrorUsagePolicy.STATE_STALE to 42L * 60_000L)) {
+                assertEquals(
+                    "暂时读不到用量。请选择本次可以使用多久。",
+                    MirrorUsagePolicy.summaryText(false, state, used, limit),
+                )
+            }
+        }
+    }
+
+    @Test
+    fun unavailableUsagePreservesPositiveDailyLimitInBothLanguages() {
+        val limit = 90L * 60_000L
+        assertEquals(
+            "Daily limit: 1h 30m.  Usage tracking is temporarily unavailable. Pick how long this session may last.",
+            MirrorUsagePolicy.summaryText(true, MirrorUsagePolicy.STATE_UNKNOWN, -1L, limit),
+        )
+        assertEquals(
+            "每日上限：1h 30m。 暂时读不到用量。请选择本次可以使用多久。",
+            MirrorUsagePolicy.summaryText(false, MirrorUsagePolicy.STATE_UNKNOWN, -1L, limit),
+        )
+    }
+
+    @Test
+    fun freshUsageKeepsExistingUsedAndRemainingTextInBothLanguages() {
+        val state = MirrorUsagePolicy.STATE_FRESH
+        val used = 42L * 60_000L
+        val limit = 90L * 60_000L
+        assertEquals("Used 42m today.", MirrorUsagePolicy.summaryText(true, state, used, 0L))
+        assertEquals("今日已用 42m。", MirrorUsagePolicy.summaryText(false, state, used, null))
+        assertEquals("Used 42m today, 48m left.", MirrorUsagePolicy.summaryText(true, state, used, limit))
+        assertEquals("今日已用 42m，剩余 48m。", MirrorUsagePolicy.summaryText(false, state, used, limit))
+    }
+
 }

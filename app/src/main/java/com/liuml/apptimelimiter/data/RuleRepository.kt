@@ -16,6 +16,11 @@ import com.liuml.apptimelimiter.core.SharedCooldownClaim
 import com.liuml.apptimelimiter.core.SharedCooldownPolicy
 import com.liuml.apptimelimiter.core.SharedCooldownRecord
 import com.liuml.apptimelimiter.core.CooldownClock
+import com.liuml.apptimelimiter.core.SharedExtensionHandoffPolicy
+import com.liuml.apptimelimiter.core.SharedExtensionIdentity
+import com.liuml.apptimelimiter.core.SharedExtensionPageProof
+import com.liuml.apptimelimiter.core.SharedExtensionRejected
+import com.liuml.apptimelimiter.core.SharedExtensionSettlement
 import com.liuml.apptimelimiter.core.SharedGroupSessionAction
 import com.liuml.apptimelimiter.core.SharedGroupSessionPolicy
 import com.liuml.apptimelimiter.core.SharedGroupSessionRecord
@@ -32,6 +37,7 @@ import com.liuml.apptimelimiter.core.MonotonicVersionPolicy
 import com.liuml.apptimelimiter.core.RuleRuntimeIdentity
 import com.liuml.apptimelimiter.core.SessionReplanPolicy
 import com.liuml.apptimelimiter.core.PackageNamePolicy
+import com.liuml.apptimelimiter.core.PersonalRuleDisableRequest
 import com.liuml.apptimelimiter.core.PomodoroConfig
 import com.liuml.apptimelimiter.core.ProtectionModePolicy
 import com.liuml.apptimelimiter.core.TimeQuotePolicy
@@ -179,6 +185,40 @@ class RuleRepository(context: Context) {
         saveLocked(rule)
     }
 
+    internal enum class PersonalDisableResult { APPLIED, STALE, CANCELLED, FAILED }
+
+    // The displayed rule version binds the tap to the row. Membership changes retain a
+    // version even after leaving a group, and a restored storage image has its own generation.
+    internal fun personalDisableTarget(packageName: String, displayedVersion: Long) =
+        PersonalRuleDisableRequest.Target(
+            packageName, displayedVersion,
+            prefs.getLong("$KEY_PACKAGE_GROUP_VERSION_PREFIX$packageName", 0L),
+            rulesetGeneration(),
+        )
+
+    internal fun disablePersonalRule(
+        request: PersonalRuleDisableRequest,
+        privateLockEnabled: () -> Boolean,
+    ): PersonalDisableResult = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        val packageName = request.target.packageName
+        val current = getRuleLocked(packageName, reconcileCalendar = false)
+        val grouped = prefs.getString("$KEY_PACKAGE_GROUP_PREFIX$packageName", null) != null
+        if (!request.target.matches(personalDisableTarget(packageName, current.version), current.enabled, grouped)) {
+            return@synchronized PersonalDisableResult.STALE
+        }
+        var allowed = false
+        val written = saveLocked(current.copy(enabled = false), beforeCommit = {
+            val lockRequiredNow = prefs.getBoolean(KEY_CHILD_LOCK_ENABLED, false) || privateLockEnabled()
+            allowed = request.claimWrite(lockRequiredNow)
+            allowed
+        })
+        when {
+            written && allowed -> PersonalDisableResult.APPLIED
+            !allowed -> PersonalDisableResult.CANCELLED
+            else -> PersonalDisableResult.FAILED
+        }
+    }
+
     private fun validPersonalRule(rule: AppRule): Boolean =
         PackageNamePolicy.isValid(rule.packageName) && rule.packageName != appContext.packageName &&
             (rule.dailyReductionPlan?.let(DailyReductionPolicy::valid) != false)
@@ -188,7 +228,7 @@ class RuleRepository(context: Context) {
             DailyReductionPolicy.decode(prefs.getString("${prefix(rule.packageName)}daily_reduction", null)),
             grouped, today)
 
-    private fun saveLocked(rule: AppRule): Boolean {
+    private fun saveLocked(rule: AppRule, beforeCommit: () -> Boolean = { true }): Boolean {
         if (!validPersonalRule(rule)) return false
         val grouped = groupForPackage(rule.packageName) != null
         val today = LocalDate.now()
@@ -201,7 +241,7 @@ class RuleRepository(context: Context) {
         if (rule.packageName in packages && RuleConfiguration.matches(prepared, existing)) return true
         val editor = prefs.edit()
         stagePersonalRule(editor, prepared, existing.version)
-        if (!editor.commit()) return false
+        if (!beforeCommit() || !editor.commit()) return false
         grantRuleAccess(rule.packageName)
         retryMirrorSync()
         com.liuml.apptimelimiter.ipc.XposedRootSchedule.refresh(appContext)
@@ -384,10 +424,48 @@ class RuleRepository(context: Context) {
         return if (group != null) group.cooldownEnabled else rule.enabled && rule.cooldownEnabled
     }
 
-    fun preOpenExtensionDenied(packageName: String, sessionId: String): Boolean =
-        com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext).roundExtensionDenied(
-            packageName, groupForPackage(packageName)?.id.orEmpty(), sessionId,
-            CooldownClock.bootCount(appContext), getGlobalSettings().protectionModeGeneration)
+    fun preOpenExtensionDenied(packageName: String, sessionId: String): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        val settings = getGlobalSettings()
+        val mode = settings.protectionModeGeneration
+        val group = groupForPackage(packageName)
+        val boot = CooldownClock.bootCount(appContext)
+        val activeGroup = group?.takeIf {
+            it.enabled && it.perLaunchEnabled && settings.protectionMode == ProtectionMode.XPOSED &&
+                groupExtensionSessionMatches(it, sessionId, boot)
+        }
+
+        // A peer shares a valid departure. Revalidate its source against the current app rule,
+        // since a single app revision does not necessarily restart the group's clock.
+        fun belongsToCurrentAuthority(key: String): Boolean {
+            val source = key.substringBefore('|')
+            return activeGroup != null && source in activeGroup.packageNames &&
+                groupForPackage(source)?.id == activeGroup.id &&
+                key == SharedExtensionDepartures.authorityKey(source, extensionAuthorityIdentity(source))
+        }
+        if (activeGroup != null && SharedExtensionDepartures.authorityKeys(sessionId, mode)
+                .any(::belongsToCurrentAuthority)) return@synchronized true
+        val db = com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext)
+        db.roundExtensionDenied(packageName, group?.id.orEmpty(), sessionId, boot, mode) ||
+            (activeGroup != null && db.sharedExtensionDepartureKeys(activeGroup.id, sessionId, boot, mode)
+                .any(::belongsToCurrentAuthority))
+    }
+
+    /** A verified exit is durable only for the exact authority that admitted the page. */
+    internal fun persistSharedExtensionDeparture(page: SharedExtensionIdentity, mode: Long): Boolean =
+        synchronized(STORAGE_LIFECYCLE_LOCK) {
+            val group = groupForPackage(page.packageName) ?: return@synchronized false
+            val settings = getGlobalSettings()
+            val boot = CooldownClock.bootCount(appContext)
+            check(boot >= 0) { "extension_boot_unavailable" }
+            if (!group.enabled || !group.perLaunchEnabled || settings.protectionMode != ProtectionMode.XPOSED ||
+                settings.protectionModeGeneration != mode ||
+                !groupExtensionSessionMatches(group, page.round, boot) ||
+                page.authorityIdentity != extensionAuthorityIdentity(page.packageName)) return@synchronized false
+            com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext)
+                .saveSharedExtensionDeparture(group.id, page.round, boot, mode,
+                    SharedExtensionDepartures.authorityKey(page.packageName, page.authorityIdentity))
+            true
+        }
 
     /** Reads remaining quota without consuming a slot. */
     fun previewExtension(packageName: String, sessionId: String): ExtensionQuotaDecision = synchronized(STORAGE_LIFECYCLE_LOCK) {
@@ -435,6 +513,10 @@ class RuleRepository(context: Context) {
             val roundLedger = readOpportunityLedger(packageName)
             val roundRow = roundLedger.sessions.optJSONObject(safeSession)
             val opportunity = opportunityClaim?.let { request ->
+                if (request.managerPageRequired) {
+                    checkSharedManagerPresentation(packageName, request.owner, safeSession,
+                        request.authorityIdentity, request.managerPageProof)
+                }
                 if (opportunityReceipt(packageName, safeSession, dayToken, requestId, request.bootCount) != null) {
                     return previewExtension(packageName, safeSession).copy(allowed = true)
                 }
@@ -448,9 +530,17 @@ class RuleRepository(context: Context) {
                 ) return previewExtension(packageName, safeSession).copy(allowed = false)
                 val groupedHook = group != null && settings.protectionMode == ProtectionMode.XPOSED
                 val sharedHandoff = roundRow?.optBoolean("shared_handoff") == true
-                if (sharedHandoff && (group == null || request.owner == null ||
-                    !groupOpportunityOwnerIsCurrent(group.id, packageName, request.owner.processSession))
-                ) return previewExtension(packageName, safeSession).copy(allowed = false)
+                val independent = request.managerPageProof?.independent
+                if (independent != null && (!sharedHandoff ||
+                        !independent.claimIsCurrent(requestId, android.os.SystemClock.elapsedRealtime()))) {
+                    throw SharedExtensionRejected("original_task_proof_expired")
+                }
+                if (sharedHandoff) {
+                    if (roundRow?.optString("authority_lifetime") != SharedExtensionDepartures.authorityLifetime)
+                        return previewExtension(packageName, safeSession).copy(allowed = false)
+                    checkSharedExtensionOwner(group, packageName, request.owner, safeSession,
+                        request.authorityIdentity, request.managerPageProof?.identity, requireSettled = independent != null)
+                }
                 val groupIdentity = group?.let { "${it.id}|${it.version}|${settings.protectionModeGeneration}" }
                 val stored = roundRow?.takeIf {
                     it.optInt("boot", -1) == request.bootCount &&
@@ -541,6 +631,10 @@ class RuleRepository(context: Context) {
                         untimedChoice = opportunityClaim?.owner != null))
                         .writeOwner(opportunityClaim?.owner)
                         .put("package", packageName).put("request", requestId)
+                        .put("receipt_process", opportunityClaim?.owner?.processSession.orEmpty())
+                        .put("receipt_incident", opportunityClaim?.owner?.incident.orEmpty())
+                        .put("receipt_handoff", opportunityClaim?.managerPageProof?.identity?.handoffId.orEmpty())
+                        .put("receipt_task", opportunityClaim?.managerPageProof?.identity?.originalTaskId ?: -1)
                         .put("boot", opportunityClaim?.bootCount).put("day", dayToken)
                         .put("touched", SystemClock.elapsedRealtime())
                         .put("receipt_millis", duration).put("receipt_deadline", deadline)
@@ -556,13 +650,16 @@ class RuleRepository(context: Context) {
                 )
                 editor.putString(opportunity.key, opportunity.payload.toString())
             }
-            if (!editor
-                    .putString(globalPrefix + "day", decision.nextState.dayToken)
-                    .putInt(globalPrefix + "count", decision.nextState.dailyUsedCount)
-                    .putInt(globalPrefix + "free_count", decision.nextState.freeUsedCount)
-                    .putString(sessionPrefix + "id", decision.nextState.sessionId)
-                    .putInt(sessionPrefix + "count", decision.nextState.sessionUsedCount)
-                    .commit()) {
+            editor.putString(globalPrefix + "day", decision.nextState.dayToken)
+                .putInt(globalPrefix + "count", decision.nextState.dailyUsedCount)
+                .putInt(globalPrefix + "free_count", decision.nextState.freeUsedCount)
+                .putString(sessionPrefix + "id", decision.nextState.sessionId)
+                .putInt(sessionPrefix + "count", decision.nextState.sessionUsedCount)
+            if (!commitExtensionEdit(editor, opportunityClaim?.managerPageRequired == true,
+                    opportunityClaim?.managerPageProof) {
+                    opportunityClaim?.managerPageProof?.independent
+                        ?.claimIsCurrent(requestId, android.os.SystemClock.elapsedRealtime()) != false
+                }) {
                 FAILED_EXTENSION_STORES.add(prefs)
                 throw IllegalStateException("extension_quota_persist_failed")
             }
@@ -582,6 +679,8 @@ class RuleRepository(context: Context) {
         val localChoice: Boolean = false,
         val ordinaryRemainingMillis: Long = 0L,
         val entryOpenedElapsed: Long = 0L,
+        val managerPageRequired: Boolean = false,
+        val managerPageProof: SharedExtensionPageProof? = null,
     )
 
     data class OpportunityOwner(val packageName: String, val processSession: String, val incident: String)
@@ -634,6 +733,38 @@ class RuleRepository(context: Context) {
     private fun groupOpportunityOwnerIsCurrent(groupId: String, pkg: String, processSession: String): Boolean =
         getGroupPerLaunchSession(groupId).activeOwnerId.startsWith("$pkg|$processSession:")
 
+    private fun commitExtensionEdit(
+        editor: android.content.SharedPreferences.Editor, requireManagerPage: Boolean, proof: SharedExtensionPageProof?,
+        stillEligible: () -> Boolean = { true },
+    ): Boolean {
+        if (!requireManagerPage) return editor.commit()
+        return (proof ?: throw SharedExtensionRejected("manager_presentation_changed"))
+            .commitIfPresented(stillEligible, editor::commit)
+    }
+
+    private fun checkSharedManagerPresentation(
+        pkg: String, owner: OpportunityOwner?, round: String, authority: String, proof: SharedExtensionPageProof?,
+    ) {
+        if (owner == null || owner.packageName != pkg ||
+            proof?.authorizes(pkg, owner.processSession, owner.incident, round, authority) != true) {
+            throw SharedExtensionRejected("manager_presentation_changed")
+        }
+    }
+
+    private fun checkSharedExtensionOwner(
+        group: AppGroup?, pkg: String, owner: OpportunityOwner?, round: String,
+        authority: String, visiblePage: SharedExtensionIdentity?, requireSettled: Boolean = false,
+    ) {
+        if (group?.enabled != true || !group.perLaunchEnabled || owner?.packageName != pkg ||
+            getGlobalSettings().protectionMode != ProtectionMode.XPOSED) throw SharedExtensionRejected("authority_changed")
+        val current = getGroupPerLaunchSession(group.id)
+        if (current.memberSetRevision != RuleRuntimeIdentity.groupMembershipRevision(group)) {
+            throw SharedExtensionRejected("membership_changed")
+        }
+        SharedExtensionHandoffPolicy.rejection(current, pkg, owner.processSession, owner.incident, round,
+            authority, visiblePage, settledExtensionPages[group.id], requireSettled)?.let { throw SharedExtensionRejected(it) }
+    }
+
     fun extensionOpportunity(
         pkg: String, sessionId: String, operation: String, selected: Int, now: Long,
         maxMinutes: Int, boot: Int, authorityIdentity: String,
@@ -644,13 +775,22 @@ class RuleRepository(context: Context) {
         expectedDay: String = "",
         presentedAt: Long = 0L,
         sharedHandoff: Boolean = false,
+        managerPageRequired: Boolean = false,
+        managerPageProof: SharedExtensionPageProof? = null,
     ): ExtensionOpportunity = synchronized(STORAGE_LIFECYCLE_LOCK) {
         check(prefs !in FAILED_EXTENSION_STORES) { "Extension storage unavailable" }
         check(boot >= 0 && authorityIdentity == extensionAuthorityIdentity(pkg)) { "extension_authority_changed" }
         val group = groupForPackage(pkg)
         check(group == null || groupExtensionSessionMatches(group, sessionId, boot)) { "extension_session_changed" }
+        if (sharedHandoff && operation !in setOf("close", "forfeit") && preOpenExtensionDenied(pkg, sessionId))
+            return@synchronized ExtensionOpportunity(phase = ExtensionOpportunity.Phase.CLOSED)
         val ledger = readOpportunityLedger(pkg)
         val row = ledger.sessions.optJSONObject(sessionId)
+        // If both departure stores failed before a process death, an old picker still cannot reopen.
+        if (sharedHandoff && operation !in setOf("close", "forfeit") && row?.optBoolean("shared_handoff") == true &&
+            row.optString("authority_lifetime") != SharedExtensionDepartures.authorityLifetime &&
+            row.optString("phase") != ExtensionOpportunity.Phase.CLOSED.name)
+            return@synchronized ExtensionOpportunity(phase = ExtensionOpportunity.Phase.CLOSED)
         val reserveLocal = operation == "reserve_local"
         val twoStepLocal = operation == "prepare_local" || operation == "start_local"
         // Pre-limit banners keep the quota deadline; a visible at-limit page starts here.
@@ -682,8 +822,16 @@ class RuleRepository(context: Context) {
         val ownerChanged = row != null && owner != null && !row.hasOwner(owner)
         val groupClockIdentity = group?.let { "${it.id}|${it.version}|${getGlobalSettings().protectionModeGeneration}" }
         if (sharedHandoff) {
-            check(group?.enabled == true && group.perLaunchEnabled && owner != null &&
-                groupOpportunityOwnerIsCurrent(group.id, pkg, owner.processSession)) { "extension_owner_changed" }
+            if (managerPageRequired) checkSharedManagerPresentation(pkg, owner, sessionId, authorityIdentity, managerPageProof)
+            val independent = managerPageProof?.independent
+            if (independent?.entryIsCurrent(android.os.SystemClock.elapsedRealtime()) == false)
+                throw SharedExtensionRejected("original_task_proof_expired")
+            checkSharedExtensionOwner(group, pkg, owner, sessionId, authorityIdentity, managerPageProof?.identity,
+                requireSettled = independent != null)
+            if (ownerChanged && managerPageProof != null &&
+                !groupOpportunityOwnerIsCurrent(checkNotNull(group).id, pkg, checkNotNull(owner).processSession)) {
+                throw SharedExtensionRejected("opportunity_owner_changed")
+            }
             if (row != null && (!row.optBoolean("shared_handoff") ||
                 row.optString("entry_identity") != groupClockIdentity || row.optString("entry_day") != day)) {
                 return@synchronized closed()
@@ -725,6 +873,7 @@ class RuleRepository(context: Context) {
             if (groupedHook) next.put("entry_day", day)
                 .put("entry_identity", if (sharedHandoff) groupClockIdentity else authorityIdentity)
             if (sharedHandoff) next.put("shared_handoff", true)
+                .put("authority_lifetime", SharedExtensionDepartures.authorityLifetime)
             if (reserveLocal || twoStepLocal || row?.optBoolean("local_entry") == true) next.put("local_entry", true)
             if (operation == "start_entry" || row?.optBoolean("presentation_clock") == true)
                 next.put("presentation_clock", true)
@@ -740,12 +889,16 @@ class RuleRepository(context: Context) {
             if (row != null && current.phase == ExtensionOpportunity.Phase.CLOSED) {
                 // A compatibility read may assume ownership after a successful claim.
                 for (key in listOf("package", "request", "day", "receipt_millis", "receipt_deadline",
-                    "receipt_authority", "receipt_group_id")) {
+                     "receipt_authority", "receipt_group_id", "receipt_process", "receipt_incident",
+                    "receipt_handoff", "receipt_task")) {
                     if (row.has(key)) next.put(key, row.get(key))
                 }
             }
             ledger.sessions.put(sessionId, next)
-            if (!prefs.edit().putString(ledger.key, ledger.payload.toString()).commit()) {
+            val editor = prefs.edit().putString(ledger.key, ledger.payload.toString())
+            if (!commitExtensionEdit(editor, sharedHandoff && managerPageRequired, managerPageProof) {
+                    managerPageProof?.independent?.entryIsCurrent(android.os.SystemClock.elapsedRealtime()) != false
+                }) {
                 FAILED_EXTENSION_STORES.add(prefs)
                 throw IllegalStateException("extension_opportunity_persist_failed")
             }
@@ -765,6 +918,31 @@ class RuleRepository(context: Context) {
             row.optInt("boot", -1) != boot || row.optString("day") != day) return@synchronized null
         ExtensionReceipt(row.optLong("receipt_millis"), row.optLong("receipt_deadline"))
             .takeIf { it.durationMillis > 0L && it.deadlineElapsedMillis > 0L }
+    }
+
+    /** Reconcile a known submission. Never grant, transfer or mutate an opportunity. */
+    internal fun currentSharedSubmissionReceipt(
+        page: SharedExtensionIdentity, day: String, requestId: String, minutes: Int,
+    ): ExtensionReceipt? = synchronized(STORAGE_LIFECYCLE_LOCK) {
+        check(prefs !in FAILED_EXTENSION_STORES) { "Extension storage unavailable" }
+        val pkg = page.packageName
+        val boot = CooldownClock.bootCount(appContext)
+        val group = groupForPackage(pkg) ?: return@synchronized null
+        if (getGlobalSettings().protectionMode != ProtectionMode.XPOSED || !group.enabled || !group.perLaunchEnabled ||
+            day != LocalDate.now().toString() || page.authorityIdentity != extensionAuthorityIdentity(pkg) ||
+            !groupExtensionSessionMatches(group, page.round, boot)) return@synchronized null
+        val row = readOpportunityLedger(pkg).sessions.optJSONObject(page.round) ?: return@synchronized null
+        if (!row.optBoolean("shared_handoff") ||
+            row.optString("phase") != ExtensionOpportunity.Phase.CLOSED.name ||
+            row.optString("receipt_process") != page.processSession ||
+            row.optString("receipt_incident") != page.incident ||
+            row.optString("receipt_handoff") != page.handoffId ||
+            row.optInt("receipt_task", -1) != page.originalTaskId ||
+            row.optString("receipt_authority") != page.authorityIdentity ||
+            row.optString("receipt_group_id") != group.id) return@synchronized null
+        opportunityReceipt(pkg, page.round, day, requestId, boot)?.takeIf {
+            it.durationMillis == minutes * 60_000L && it.deadlineElapsedMillis > SystemClock.elapsedRealtime()
+        }
     }
 
     fun activeExtensionForRound(pkg: String, sessionId: String, boot: Int, now: Long): ExtensionReceipt? =
@@ -1336,6 +1514,7 @@ class RuleRepository(context: Context) {
         durationMillis: Long,
         nowMillis: Long,
         nowElapsedMillis: Long,
+        visibleSharedPage: SharedExtensionIdentity? = null,
     ): SharedCooldownClaim? = synchronized(STORAGE_LIFECYCLE_LOCK) {
         val prefix = "group-launch|$groupId|"
         if (incidentId.startsWith(prefix)) {
@@ -1343,9 +1522,27 @@ class RuleRepository(context: Context) {
             val group = groupForPackage(sourcePackage) ?: return@synchronized null
             val boot = CooldownClock.bootCount(appContext)
             if (group.id != groupId || !groupExtensionSessionMatches(group, round, boot) ||
-                (processSession.isNotBlank() && !groupOpportunityOwnerIsCurrent(groupId, sourcePackage, processSession)) ||
                 activeExtensionForRound(sourcePackage, round, boot, nowElapsedMillis) != null
             ) return@synchronized null
+            if (processSession.isNotBlank() && !groupOpportunityOwnerIsCurrent(groupId, sourcePackage, processSession)) {
+                // A natural end is reported by the original target only after the visible manager
+                // page closes the shared offer. Do not start cooldown while that offer can grant time.
+                val page = visibleSharedPage ?: return@synchronized null
+                val owner = OpportunityOwner(sourcePackage, processSession, page.incident)
+                val row = readOpportunityLedger(sourcePackage).sessions.optJSONObject(round) ?: return@synchronized null
+                val scope = "$groupId|${group.version}|${getGlobalSettings().protectionModeGeneration}"
+                if (!row.optBoolean("shared_handoff") || row.optInt("boot", -1) != boot ||
+                    row.optString("entry_day") != LocalDate.now().toString() || row.optString("entry_identity") != scope ||
+                    row.optString("phase") != ExtensionOpportunity.Phase.CLOSED.name || !row.hasOwner(owner) ||
+                    getGroupPerLaunchSession(groupId).activeOwnerId.isNotEmpty()
+                ) return@synchronized null
+                try {
+                    checkSharedExtensionOwner(group, sourcePackage, owner, round,
+                        extensionAuthorityIdentity(sourcePackage), page)
+                } catch (_: SharedExtensionRejected) {
+                    return@synchronized null
+                }
+            }
         }
         claimGroupCooldown(groupId, incidentId, sourcePackage, occurredAtMillis, durationMillis, nowMillis, nowElapsedMillis)
     }
@@ -1443,13 +1640,15 @@ class RuleRepository(context: Context) {
         segmentMillis: Long,
         nowElapsedMillis: Long,
         resetGapMillis: Long,
+        settlementLaunch: SharedExtensionIdentity? = null,
     ): SharedGroupSessionUpdate = synchronized(STORAGE_LIFECYCLE_LOCK) {
         val prefix = groupPrefix(groupId)
         val memberSetRevision = getGroup(groupId)
             ?.let(RuleRuntimeIdentity::groupMembershipRevision)
             ?: Long.MIN_VALUE
+        val before = getGroupPerLaunchSession(groupId)
         val update = SharedGroupSessionPolicy.update(
-            existing = getGroupPerLaunchSession(groupId),
+            existing = before,
             action = action,
             groupVersion = groupVersion,
             bootCount = bootCount,
@@ -1488,7 +1687,30 @@ class RuleRepository(context: Context) {
                 )
                 .commit(),
         ) { "Failed to persist group per-launch session" }
-        update
+        val verified = settlementLaunch?.takeIf {
+            val group = groupForPackage(it.packageName)
+            group?.id == groupId && group.version == groupVersion && group.enabled && group.perLaunchEnabled &&
+                getGlobalSettings().protectionMode == ProtectionMode.XPOSED &&
+                it.authorityIdentity == extensionAuthorityIdentity(it.packageName)
+        }
+        val settled = SharedExtensionHandoffPolicy.afterUpdate(
+            settledExtensionPages[groupId], verified, action, ownerId, expectedSessionId, before, update,
+        )
+        if (settled == null) settledExtensionPages.remove(groupId)
+        else {
+            settledExtensionPages[groupId] = settled
+            if (settledExtensionPages.size > 128) settledExtensionPages.remove(settledExtensionPages.keys.first())
+        }
+        val sharedLeaveOutcome = when {
+            settlementLaunch == null -> null
+            verified == null -> "authority_changed"
+            update.restarted || update.staleRequest -> "round_changed"
+            ownerId != before.activeOwnerId -> "owner_changed"
+            !update.segmentAccepted -> "segment_rejected"
+            settled == null -> "scope_rejected"
+            else -> "settled"
+        }
+        update.copy(sharedLeaveOutcome = sharedLeaveOutcome)
     }
 
     fun deleteGroup(groupId: String): Boolean = synchronized(STORAGE_LIFECYCLE_LOCK) {
@@ -2089,7 +2311,8 @@ class RuleRepository(context: Context) {
      */
     private fun refreshUsageMirrorLocked(source: SharedPreferences) {
         if (source !== primaryPrefs) return
-        val today = java.time.LocalDate.now().toString()
+        val measurementDay = java.time.LocalDate.now()
+        val today = measurementDay.toString()
         val nowWall = System.currentTimeMillis()
         val stats = com.liuml.apptimelimiter.statistics.UsageStatsRepository(appContext)
         val packages = source.getStringSet(KEY_PACKAGES, emptySet()).orEmpty().toSortedSet()
@@ -2097,28 +2320,22 @@ class RuleRepository(context: Context) {
         var changed = false
         val freshDurations = LinkedHashMap<String, Pair<Long, Long>>() // pkg -> used, measuredAt
         packages.forEach { pkg ->
-            val summary = runCatching { stats.summaryToday(pkg) }.getOrNull()
+            val summary = runCatching { stats.controlUsageMirrorEntry(pkg, measurementDay, nowWall) }.getOrNull()
             val prefix = com.liuml.apptimelimiter.core.MirrorUsagePolicy.packagePrefix(pkg)
             val usedKey = prefix + com.liuml.apptimelimiter.core.MirrorUsagePolicy.SUFFIX_TODAY_USED_MS
             val dayKey = prefix + com.liuml.apptimelimiter.core.MirrorUsagePolicy.SUFFIX_DAY
             val atKey = prefix + com.liuml.apptimelimiter.core.MirrorUsagePolicy.SUFFIX_MEASURED_AT_MS
-            val fresh = summary != null && com.liuml.apptimelimiter.core.MirrorUsagePolicy.isFresh(
-                measuredDay = today,
-                measuredAtMillis = summary.lastUsedAtMillis,
-                today = today,
-                nowWallMillis = nowWall,
-            )
-            if (fresh) {
-                val used = summary!!.durationMillis.coerceAtLeast(0L)
-                freshDurations[pkg] = used to summary.lastUsedAtMillis
+            if (summary != null) {
+                val used = summary.durationMillis
+                freshDurations[pkg] = used to summary.measuredAtMillis
                 if (source.getLong(usedKey, Long.MIN_VALUE) != used) {
                     editor.putLong(usedKey, used); changed = true
                 }
                 if (source.getString(dayKey, null) != today) {
                     editor.putString(dayKey, today); changed = true
                 }
-                if (source.getLong(atKey, Long.MIN_VALUE) != summary.lastUsedAtMillis) {
-                    editor.putLong(atKey, summary.lastUsedAtMillis); changed = true
+                if (source.getLong(atKey, Long.MIN_VALUE) != summary.measuredAtMillis) {
+                    editor.putLong(atKey, summary.measuredAtMillis); changed = true
                 }
             } else if (source.contains(usedKey) || source.contains(dayKey) || source.contains(atKey)) {
                 editor.remove(usedKey); editor.remove(dayKey); editor.remove(atKey); changed = true
@@ -2243,6 +2460,8 @@ class RuleRepository(context: Context) {
         private val GROUP_COOLDOWN_LOCK = Any()
 
         private val STORAGE_LIFECYCLE_LOCK = Any()
+        // A manager restart loses visibility evidence. Never reconstruct it from persisted empty ownership.
+        private val settledExtensionPages = LinkedHashMap<String, SharedExtensionSettlement>()
 
         /** 镜像裁剪计数订阅者（界面层注册）；数据层只发布，不直接写诊断。 */
         @Volatile private var mirrorPruneListener: ((Int) -> Unit)? = null

@@ -30,6 +30,10 @@ data class ProtectionPresentationSnapshot(
     val severity: ProtectionPresentationSeverity,
     val targetCount: Int,
     val explicitIssuePackages: Set<String> = emptySet(),
+    val verifiedCount: Int = 0,
+    val historicalCount: Int = 0,
+    val pendingCount: Int = 0,
+    val unprotectedCount: Int = 0,
 )
 
 object ProtectionPresentationPolicy {
@@ -67,49 +71,33 @@ object ProtectionPresentationPolicy {
         selectedMode: ProtectionMode,
         targets: Collection<TargetProtectionStatus>,
     ): ProtectionPresentationSnapshot {
-        val explicitIssues = targets.filter { status ->
-            status.scopeState == ScopeState.NOT_IN_SCOPE ||
-                status.hookState == HookVerificationState.OUTDATED ||
-                status.hookState == HookVerificationState.FAILED
+        val explicitIssues = targets.filter {
+            it.verification == TargetProtectionVerification.NOT_PROTECTED
         }.mapTo(linkedSetOf(), TargetProtectionStatus::packageName)
-        if (explicitIssues.isNotEmpty()) {
-            return ProtectionPresentationSnapshot(
-                selectedMode = selectedMode,
-                state = ProtectionPresentationState.XPOSED_REPAIR_REQUIRED,
-                severity = ProtectionPresentationSeverity.REPAIR_REQUIRED,
-                targetCount = targets.size,
-                explicitIssuePackages = explicitIssues,
-            )
-        }
-        val hookVerified = targets.any {
-            it.hookState == HookVerificationState.RUNNING_CURRENT ||
-                it.hookState == HookVerificationState.VERIFIED_CURRENT
-        }
-        if (hookVerified) {
-            return ProtectionPresentationSnapshot(
-                selectedMode = selectedMode,
-                state = ProtectionPresentationState.XPOSED_HOOK_VERIFIED,
-                severity = ProtectionPresentationSeverity.HEALTHY,
-                targetCount = targets.size,
-            )
-        }
-        val scopeReady = targets.any {
-            it.scopeState == ScopeState.IN_SCOPE ||
-                it.hookState == HookVerificationState.IN_SCOPE_IDLE
-        }
+        val verified = targets.count { it.verification == TargetProtectionVerification.CURRENT_VERIFIED }
+        val historical = targets.count { it.verification == TargetProtectionVerification.HISTORICAL_ONLY }
+        val unprotected = targets.count { it.verification == TargetProtectionVerification.NOT_PROTECTED }
+        val allVerified = verified == targets.size
+        val allScopesReady = targets.all { it.scopeState == ScopeState.IN_SCOPE }
         return ProtectionPresentationSnapshot(
             selectedMode = selectedMode,
-            state = if (scopeReady) {
-                ProtectionPresentationState.XPOSED_SCOPE_READY
-            } else {
-                ProtectionPresentationState.XPOSED_WAITING_VERIFICATION
+            state = when {
+                explicitIssues.isNotEmpty() -> ProtectionPresentationState.XPOSED_REPAIR_REQUIRED
+                allVerified -> ProtectionPresentationState.XPOSED_HOOK_VERIFIED
+                allScopesReady -> ProtectionPresentationState.XPOSED_SCOPE_READY
+                else -> ProtectionPresentationState.XPOSED_WAITING_VERIFICATION
             },
-            severity = if (scopeReady) {
-                ProtectionPresentationSeverity.HEALTHY
-            } else {
-                ProtectionPresentationSeverity.INFORMATION
+            severity = when {
+                explicitIssues.isNotEmpty() -> ProtectionPresentationSeverity.REPAIR_REQUIRED
+                allVerified -> ProtectionPresentationSeverity.HEALTHY
+                else -> ProtectionPresentationSeverity.INFORMATION
             },
             targetCount = targets.size,
+            explicitIssuePackages = explicitIssues,
+            verifiedCount = verified,
+            historicalCount = historical,
+            pendingCount = targets.size - verified - historical - unprotected,
+            unprotectedCount = unprotected,
         )
     }
 

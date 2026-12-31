@@ -37,6 +37,7 @@ import com.liuml.apptimelimiter.core.UsageReportingPolicy
 import com.liuml.apptimelimiter.core.UsageMilestonePolicy
 import com.liuml.apptimelimiter.core.SharedCooldownPolicy
 import com.liuml.apptimelimiter.core.RestrictionExecutionResult
+import com.liuml.apptimelimiter.core.ProtectionExecutionPolicy
 import com.liuml.apptimelimiter.core.RestrictionRequest
 import com.liuml.apptimelimiter.core.ControlSessionToken
 import com.liuml.apptimelimiter.core.ControlSessionTokenPolicy
@@ -52,6 +53,7 @@ import com.liuml.apptimelimiter.security.PomodoroRuntimeRepository
 import com.liuml.apptimelimiter.core.PomodoroPolicy
 import com.liuml.apptimelimiter.core.PomodoroPhase
 import com.liuml.apptimelimiter.statistics.DeviceUsageStatsRepository
+import com.liuml.apptimelimiter.statistics.OrdinaryQuotaHitResult
 import com.liuml.apptimelimiter.statistics.UsageStatsRepository
 import java.time.LocalDate
 import java.time.ZoneId
@@ -113,6 +115,8 @@ class ForegroundControlCoordinator(
     private val dailyLaunchUnknownLoggedPackages = mutableSetOf<String>()
     private val recordedLimitIncidents = linkedSetOf<String>()
     private val closedExtensionRounds = linkedSetOf<Pair<String, String>>()
+    private var restrictionEntryScope: RestrictionEntryScope? = null
+    private var restrictionEntryPresentation = com.liuml.apptimelimiter.ui.ExtensionEntryPresentation()
     private val lastSignalElapsedMillis = mutableMapOf<String, Long>()
     private val compatibilityRetryAfterElapsedMillis = mutableMapOf<String, Long>()
     private val activeParentOverridePackages = mutableSetOf<String>()
@@ -1364,8 +1368,8 @@ class ForegroundControlCoordinator(
         val systemSummaries = runCatching {
             deviceUsageRepository.usageSnapshot(trackedPackages, usageDay, reuseCached = group?.dailyEnabled != true).summaries
         }.getOrDefault(emptyMap())
-        val moduleSummaries = runCatching { usageRepository.summariesForDay(trackedPackages, usageDay) }
-            .getOrDefault(emptyList()).associateBy { it.packageName }
+        val moduleUsed = runCatching { usageRepository.controlUsageForDay(packageName, usageDay).durationMillis }
+            .getOrDefault(0L)
         val nowElapsed = SystemClock.elapsedRealtime()
         val sessionUsed = NonRootSessionPolicy.foregroundUsedMillis(session, nowElapsed)
         val activeSegment = (
@@ -1382,7 +1386,7 @@ class ForegroundControlCoordinator(
         }
         val groupSessionUsed = safeAdd(groupSession?.usedMillis ?: 0L, activeSegment)
         val appModuleUsed = safeAdd(
-            moduleSummaries[packageName]?.durationMillis ?: 0L,
+            moduleUsed,
             activeSegment,
         )
         val round = if (personal) session.sessionId else groupSession?.sessionId.orEmpty()
@@ -1442,20 +1446,18 @@ class ForegroundControlCoordinator(
         group?.let { repository.consumeExpiredGroupCooldown(it.id, nowMillis) }
         val nowElapsedForCooldown = SystemClock.elapsedRealtime()
         val cooldownBootCount = com.liuml.apptimelimiter.core.CooldownClock.bootCount(appContext)
-        val appCooldownEnd = if (personal && rule.cooldownEnabled) {
-            val record = runtimeStore.getAppCooldown(packageName)
+        val appCooldown = if (personal && rule.cooldownEnabled) runtimeStore.getAppCooldown(packageName) else null
+        val appCooldownEnd = appCooldown?.let { record ->
             nowMillis + SharedCooldownPolicy.remainingMillisDual(
                 record,
                 nowMillis,
                 nowElapsedForCooldown,
                 cooldownBootCount,
             )
-        } else {
-            0L
-        }
-        val groupCooldownEnd = group?.takeIf { it.cooldownEnabled }
-            ?.let {
-                val record = repository.getGroupCooldownRecord(it.id)
+        } ?: 0L
+        val groupCooldown = group?.takeIf { it.cooldownEnabled }?.let { repository.getGroupCooldownRecord(it.id) }
+        val groupCooldownEnd = groupCooldown
+            ?.let { record ->
                 nowMillis + SharedCooldownPolicy.remainingMillisDual(
                     record,
                     nowMillis,
@@ -1465,6 +1467,11 @@ class ForegroundControlCoordinator(
             }
             ?: 0L
         val effectiveCooldownEnd = maxOf(appCooldownEnd, groupCooldownEnd)
+        val effectiveCooldownIncident = when {
+            appCooldownEnd > maxOf(nowMillis, groupCooldownEnd) -> appCooldown?.incidentId
+            groupCooldownEnd > maxOf(nowMillis, appCooldownEnd) -> groupCooldown?.incidentId
+            else -> null
+        }.orEmpty()
         val dailyLaunchUsed = if (personal && rule.dailyLaunchLimitEnabled) {
             runCatching {
                 com.liuml.apptimelimiter.security.ManagerControlDatabase.get(appContext)
@@ -1527,6 +1534,7 @@ class ForegroundControlCoordinator(
             scheduleTransitionAt = scheduleDecision.nextTransition?.toInstant()?.toEpochMilli(),
             scheduleIncidentToken = scheduleIncidentToken,
             cooldownEndsAtMillis = effectiveCooldownEnd,
+            cooldownIncidentId = effectiveCooldownIncident,
             groupPerLaunchSessionId = groupSession?.sessionId.orEmpty(),
             appReminderUsedMillis = appReminderUsed,
             appReminderSource = if ((systemSummaries[packageName]?.durationMillis ?: 0L) > appModuleUsed) "system" else "module",
@@ -2661,23 +2669,31 @@ class ForegroundControlCoordinator(
             }
         }
         val nowMillis = System.currentTimeMillis()
+        val incidentDay = LocalDate.now()
         var cooldownEnd = result.cooldownEndsAtMillis
         var incidentId = ""
+        var statsQuotaIncidentId = ""
         var newIncident = false
         if (reason == NonRootBlockReason.QUOTA) {
-            incidentId = QuotaIncidentPolicy.incidentId(
+            val reachedKinds = result.decision.reachedKinds
+            val roundId = if (QuotaKind.GROUP_PER_LAUNCH in reachedKinds) {
+                result.groupPerLaunchSessionId.ifBlank { result.session.sessionId }
+            } else {
+                result.session.sessionId
+            }
+            fun identify(kinds: Set<QuotaKind>) = QuotaIncidentPolicy.incidentId(
                 packageName = packageName,
                 groupId = result.group?.id.orEmpty(),
-                dayToken = LocalDate.now().toString(),
-                processSessionId = if (
-                    QuotaKind.GROUP_PER_LAUNCH in result.decision.reachedKinds
-                ) {
-                    result.groupPerLaunchSessionId.ifBlank { result.session.sessionId }
-                } else {
-                    result.session.sessionId
-                },
-                reachedKinds = result.decision.reachedKinds,
+                dayToken = incidentDay.toString(),
+                processSessionId = roundId,
+                reachedKinds = kinds,
             ).orEmpty()
+            incidentId = identify(reachedKinds)
+            // Launch-count evidence can coexist with a time-quota block. It must not replace
+            // the round identity used by statistics or alter the existing cooldown identity.
+            statsQuotaIncidentId = if (QuotaKind.APP_DAILY_LAUNCH in reachedKinds) {
+                identify(reachedKinds - QuotaKind.APP_DAILY_LAUNCH)
+            } else incidentId
             if (incidentId.isNotBlank()) {
                 val configuredDurationMillis = (
                     result.group?.takeIf { it.cooldownEnabled }?.cooldownSeconds
@@ -2783,33 +2799,41 @@ class ForegroundControlCoordinator(
             } else {
                 false
             }
-        val recordHit = NonRootLimitHitPolicy.shouldRecord(
+        val statsIncident = NonRootLimitHitPolicy.incidentToRecord(
             reason = reason,
-            quotaIncidentIsNew = newIncident,
-            scheduleIncidentIsNew = scheduleIncidentIsNew,
+            quotaIncidentId = statsQuotaIncidentId,
+            newScheduleIncidentToken = result.scheduleIncidentToken.takeIf { scheduleIncidentIsNew },
         )
-        // A limit hit is a control event, not optional usage-duration telemetry. It must remain
-        // visible when the user disables duration statistics.
-        if (recordHit) {
-            val statsPersisted = usageRepository.record(
+        // Restrictions are counted even when optional duration and launch telemetry is disabled.
+        if (statsIncident != null) {
+            val statsPersisted = if (reason == NonRootBlockReason.QUOTA) {
+                when (usageRepository.recordOrdinaryQuotaHit(
+                    packageName, incidentDay, statsIncident, result.group?.packageNames.orEmpty(),
+                )) {
+                    OrdinaryQuotaHitResult.RECORDED -> true
+                    OrdinaryQuotaHitResult.ALREADY_RECORDED -> null
+                    OrdinaryQuotaHitResult.FAILED -> false
+                }
+            } else {
+                usageRepository.record(
                     packageName = packageName,
                     durationMillis = 0L,
                     launchIncrement = 0,
                     limitHitIncrement = 1,
                     hookVersionCode = 0,
-                    dayToken = LocalDate.now().toString(),
-                    eventId = "nonroot-limit:${packageName.take(80)}:" +
-                        (if (reason == NonRootBlockReason.SCHEDULE) result.scheduleIncidentToken else incidentId),
+                    dayToken = incidentDay.toString(),
+                    eventId = "nonroot-limit:${packageName.take(80)}:$statsIncident",
                 )
-            log(
-                packageName,
-                "STATS_LIMIT_HIT_PERSISTED",
-                "day=${LocalDate.now()}, increment=1, incident=" +
-                    "${if (reason == NonRootBlockReason.SCHEDULE) result.scheduleIncidentToken else incidentId}, " +
-                    "persisted=$statsPersisted",
-                if (statsPersisted) "INFO" else "WARN",
-            )
-            if (!statsPersisted) {
+            }
+            if (statsPersisted != null) {
+                log(
+                    packageName,
+                    "STATS_LIMIT_HIT_PERSISTED",
+                    "day=$incidentDay, increment=1, incident=$statsIncident, persisted=$statsPersisted",
+                    if (statsPersisted) "INFO" else "WARN",
+                )
+            }
+            if (statsPersisted == false) {
                 log(
                     packageName,
                     "NON_ROOT_USAGE_PERSIST_FAILED",
@@ -3468,9 +3492,17 @@ class ForegroundControlCoordinator(
             putExtra(LimitBlockActivity.EXTRA_EXTENSION_ROUND_ID, extensionRound)
             putExtra(LimitBlockActivity.EXTRA_EXTENSION_FORFEITED,
                 runtimeStore.wasExtensionWarningOffered(result.group?.id ?: result.packageName, extensionRound))
+            putExtra(LimitBlockActivity.EXTRA_EXTENSION_ENTRY_EXPIRED,
+                restrictionEntryScope == restrictionEntryScope(result, incidentId) &&
+                    restrictionEntryPresentation.expired)
             putExtra(LimitBlockActivity.EXTRA_INCIDENT_ID, incidentId)
             result.targetTask?.let { task ->
-                val bridge = com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.managerBridge(executor,
+                val enhancement = result.settings.accessibilityForceStopEnhancement
+                val bridge = if (ProtectionExecutionPolicy.canOfferManagedTaskClose(
+                        result.settings.protectionMode, enhancement, task.taskId >= 0,
+                        shizuku.state.value == ShizukuExecutionState.READY,
+                    )
+                ) com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.managerBridge(executor,
                     stillCurrent = {
                         !destroyed && sessions[result.packageName]?.sessionId == result.session.sessionId &&
                             LimitBlockActivity.isRestrictionPageForegroundFor(result.packageName)
@@ -3492,9 +3524,9 @@ class ForegroundControlCoordinator(
                             com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.removeTask(result.packageName, task.taskId)
                             else -> false
                         }
-                    })
+                    }) else null
                 putExtras(Bundle().apply {
-                    putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, bridge)
+                    bridge?.let { putBinder(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.EXTRA, it) }
                     putString(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.MODE, task.windowMode.name)
                     putInt(com.liuml.apptimelimiter.ipc.TargetTaskExitBridge.TASK_ID, task.taskId)
                 })
@@ -3680,6 +3712,10 @@ class ForegroundControlCoordinator(
         var extensionFlow: com.liuml.apptimelimiter.ui.ExtensionChoiceFlow? = null
 
         fun canExtend(): Boolean = restrictionExtensionAction(result, cooldownEnd).enabled
+        fun canClose(): Boolean = ProtectionExecutionPolicy.canOfferManagedTaskClose(
+            result.settings.protectionMode, result.settings.accessibilityForceStopEnhancement,
+            task.taskId >= 0, shizuku.state.value == ShizukuExecutionState.READY,
+        )
         // Defined as a lambda because click callbacks may finish after another window replaced this panel.
         val refreshControls: () -> Unit = {
             val copy = com.liuml.apptimelimiter.core.RestrictionPagePresentationPolicy.copy(
@@ -3694,26 +3730,36 @@ class ForegroundControlCoordinator(
             }
             panel.setRestrictionDetails(extra.takeIf(String::isNotBlank))
             panel.update(copy.title, copy.message, result.settings.childLockEnabled, false, busy)
+            panel.exitButton.text = if (canClose()) {
+                if (english) "Close this app window" else "关闭此应用窗口"
+            } else {
+                if (english) "Close the app manually" else "手动关闭应用"
+            }
             extensionFlow?.refresh()
         }
         panel = com.liuml.apptimelimiter.ui.WindowRestrictionPanel(service,
             com.liuml.apptimelimiter.ui.TargetUiPalette.resolve(service, result.settings.themeMode, result.settings.themeColor), english,
             onExit = {
                 if (!busy && current()) {
-                    busy = true
-                    extensionFlow?.close()
-                    refreshControls()
-                    executor.execute {
-                        val closed = current() && when (result.settings.accessibilityForceStopEnhancement) {
-                            com.liuml.apptimelimiter.data.ForceStopEnhancement.ROOT -> rootExecutor.removeTask(pkg, task.taskId)
-                            com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.removeTask(pkg, task.taskId)
-                            else -> false
-                        }
-                        handler.post {
-                            if (!current()) return@post
-                            busy = false
-                            if (closed) { overlay.dismiss("window_closed"); recoverForegroundFromUsageStats() }
-                            else { refreshControls(); panel.showStatus(if (english) "Use the floating-window close control" else "请使用小窗关闭按钮") }
+                    if (!canClose()) {
+                        refreshControls()
+                        panel.showStatus(if (english) "Use the floating-window close control" else "请使用小窗关闭按钮")
+                    } else {
+                        busy = true
+                        extensionFlow?.close()
+                        refreshControls()
+                        executor.execute {
+                            val closed = current() && when (result.settings.accessibilityForceStopEnhancement) {
+                                com.liuml.apptimelimiter.data.ForceStopEnhancement.ROOT -> rootExecutor.removeTask(pkg, task.taskId)
+                                com.liuml.apptimelimiter.data.ForceStopEnhancement.SHIZUKU -> shizuku.removeTask(pkg, task.taskId)
+                                else -> false
+                            }
+                            handler.post {
+                                if (!current()) return@post
+                                busy = false
+                                if (closed) { overlay.dismiss("window_closed"); recoverForegroundFromUsageStats() }
+                                else { refreshControls(); panel.showStatus(if (english) "Use the floating-window close control" else "请使用小窗关闭按钮") }
+                            }
                         }
                     }
                 }
@@ -3788,6 +3834,11 @@ class ForegroundControlCoordinator(
         }
         val round = extensionRound(result)
         if (round.isNotBlank()) {
+            val entryScope = restrictionEntryScope(result, incident)
+            if (restrictionEntryScope != entryScope) {
+                restrictionEntryScope = entryScope
+                restrictionEntryPresentation = com.liuml.apptimelimiter.ui.ExtensionEntryPresentation()
+            }
             extensionFlow = com.liuml.apptimelimiter.ui.ExtensionChoiceFlow(
                 appContext, pkg, panel, round, result.session.sessionId,
                 identity.getString(RuleContract.KEY_INCIDENT_ID).orEmpty(),
@@ -3801,6 +3852,7 @@ class ForegroundControlCoordinator(
                     }
                 },
                 requireWindowFocus = false,
+                entryPresentation = restrictionEntryPresentation,
                 submissionEligible = { current() && panel.isAttachedToWindow && canExtend() },
             )
             panel.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
@@ -4331,6 +4383,25 @@ class ForegroundControlCoordinator(
         }
     }
 
+    private fun restrictionEntryScope(result: EvaluationResult, incident: String) = RestrictionEntryScope(
+        result.packageName, extensionRound(result),
+        if (result.decision.blockingReason == NonRootBlockReason.COOLDOWN && result.cooldownIncidentId.isNotBlank()) {
+            result.cooldownIncidentId
+        } else incident.ifBlank { "nonroot:${result.packageName}:${result.session.sessionId}" },
+        result.session.sessionId, result.rule.version, result.group?.version ?: 0L,
+        result.settings.protectionModeGeneration,
+    )
+
+    private data class RestrictionEntryScope(
+        val target: String,
+        val round: String,
+        val incident: String,
+        val session: String,
+        val ruleVersion: Long,
+        val groupVersion: Long,
+        val modeGeneration: Long,
+    )
+
     private data class EvaluationResult(
         val packageName: String,
         val foregroundDetectedAtMillis: Long,
@@ -4345,6 +4416,7 @@ class ForegroundControlCoordinator(
         val scheduleTransitionAt: Long?,
         val scheduleIncidentToken: String,
         val cooldownEndsAtMillis: Long,
+        val cooldownIncidentId: String,
         val groupPerLaunchSessionId: String,
         val appReminderUsedMillis: Long,
         val appReminderSource: String,

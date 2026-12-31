@@ -88,6 +88,32 @@ class XposedStatusPolicyTest {
     }
 
     @Test
+    fun staleCachedRunningTargetIsHistoryEvenIfServiceWasMarkedConnected() {
+        val stale = XposedFrameworkSnapshot(
+            connected = true,
+            stale = true,
+            scopePackages = setOf(PACKAGE),
+            runningTargets = listOf(XposedRunningTarget(PACKAGE, 20, HookTargetState.UP_TO_DATE)),
+        )
+        val status = XposedStatusPolicy.resolve(PACKAGE, stale, 0, 20)
+        assertEquals(ManagedAppHookState.LEGACY_VERIFIED, status)
+        assertFalse(XposedStatusPolicy.isScopeReady(status))
+    }
+
+    @Test
+    fun frameworkReloadInProgressIsNotVerifiedOrDefinitivelyFailed() {
+        val snapshot = XposedFrameworkSnapshot(
+            connected = true,
+            scopePackages = setOf(PACKAGE),
+            runningTargets = listOf(XposedRunningTarget(PACKAGE, 20, HookTargetState.RELOADING)),
+        )
+        assertEquals(
+            ManagedAppHookState.COMPATIBILITY_PENDING,
+            XposedStatusPolicy.resolve(PACKAGE, snapshot, 0, 20),
+        )
+    }
+
+    @Test
     fun processMatchingDoesNotConfuseSimilarPackageNames() {
         assertTrue(XposedStatusPolicy.processBelongsToPackage(PACKAGE, PACKAGE))
         assertTrue(XposedStatusPolicy.processBelongsToPackage("$PACKAGE:push", PACKAGE))

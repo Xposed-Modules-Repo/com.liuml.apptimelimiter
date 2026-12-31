@@ -4,6 +4,8 @@ data class UsageTransition(
     val packageName: String,
     override val timestampMillis: Long,
     val foreground: Boolean,
+    val activityClass: String? = null,
+    val stopped: Boolean = false,
 ) : UsageTimelineEvent
 
 data class ScreenInteractiveTransition(
@@ -31,6 +33,7 @@ data class CalculatedUsageSummary(
 data class CalculatedUsageSnapshot(
     val summaries: Map<String, CalculatedUsageSummary> = emptyMap(),
     val totalDurationMillis: Long = 0L,
+    val queryWindow: StatisticsSystemQueryWindow? = null,
 )
 
 /** Calculates durations strictly inside [startMillis, endMillis]. */
@@ -78,7 +81,14 @@ object UsageEventDurationCalculator {
                 },
             )
         }
-        val foreground = tracked.associateWith { false }.toMutableMap()
+        // The public event stream identifies a class, not its instances. If a package has
+        // unnamed lifecycle events, don't guess which class they started or closed.
+        val packageFallback = transitions.asSequence().filterIsInstance<UsageTransition>()
+            .filter { it.timestampMillis <= endMillis && it.activityClass.isNullOrBlank() }
+            .mapTo(mutableSetOf(), UsageTransition::packageName)
+        val activeClasses = mutableMapOf<String, MutableSet<String>>()
+        val durationForeground = mutableSetOf<String>()
+        val legacyForeground = tracked.associateWith { false }.toMutableMap()
         val controlDepth = mutableMapOf<String, Int>()
         // Track intervals admitted by the OS event stream separately from control suppression.
         // A hide must not revive an Activity whose resume happened while the screen was off.
@@ -107,9 +117,11 @@ object UsageEventDurationCalculator {
         fun initializeBoundary() {
             if (boundaryInitialized) return
             if (interactive) {
-                foreground.filterValues { it }.keys.forEach { packageName ->
+                durationForeground.forEach { packageName ->
                     countingEligible.add(packageName)
                     startCounting(packageName, startMillis)
+                }
+                legacyForeground.filterValues { it }.keys.forEach { packageName ->
                     // A session carried across midnight still contributes one use session today.
                     launchCounts[packageName] = 1
                     lastUsedAt[packageName] = startMillis
@@ -144,21 +156,41 @@ object UsageEventDurationCalculator {
                 is UsageTransition -> {
                     val packageName = transition.packageName
                     if (packageName !in tracked) return
-                    if (transition.foreground) {
-                        if (foreground[packageName] != true) {
-                            foreground[packageName] = true
+                    // Keep launch counts and last-used on exactly the old package event path.
+                    if (!transition.stopped) {
+                        if (transition.foreground && legacyForeground[packageName] != true) {
+                            legacyForeground[packageName] = true
                             if (!beforeBoundary && interactive) {
-                                countingEligible.add(packageName)
                                 val started = transition.timestampMillis.coerceAtLeast(startMillis)
-                                startCounting(packageName, started)
                                 launchCounts[packageName] = launchCounts.getValue(packageName) + 1
                                 lastUsedAt[packageName] = maxOf(lastUsedAt.getValue(packageName), started)
                             }
+                        } else if (!transition.foreground) {
+                            legacyForeground[packageName] = false
                         }
-                    } else if (foreground[packageName] == true) {
+                    }
+                    val cls = transition.activityClass
+                    val isForeground = if (packageName in packageFallback || cls.isNullOrBlank()) {
+                        // Older platforms retain their existing package-level behaviour.
+                        if (transition.stopped) return
+                        transition.foreground
+                    } else {
+                        val byClass = activeClasses.getOrPut(packageName, ::mutableSetOf)
+                        if (transition.foreground) {
+                            if (interactive) byClass.add(cls)
+                        } else {
+                            if (!byClass.remove(cls)) return
+                        }
+                        byClass.isNotEmpty()
+                    }
+                    if (isForeground && durationForeground.add(packageName)) {
+                        if (!beforeBoundary && interactive) {
+                            countingEligible.add(packageName)
+                            startCounting(packageName, transition.timestampMillis.coerceAtLeast(startMillis))
+                        }
+                    } else if (!isForeground && durationForeground.remove(packageName)) {
                         countingEligible.remove(packageName)
                         if (!beforeBoundary) stopCounting(packageName, transition.timestampMillis)
-                        foreground[packageName] = false
                     }
                 }
 
@@ -170,14 +202,16 @@ object UsageEventDurationCalculator {
                             // Some ROMs omit their pause event, which otherwise makes every
                             // previously opened app count the same future screen-on intervals.
                         } else {
-                            foreground.filterValues { it }.keys.forEach { packageName ->
+                            durationForeground.forEach { packageName ->
                                 stopCounting(packageName, transition.timestampMillis)
                             }
                         }
                     }
                     if (!transition.interactive) {
                         countingEligible.clear()
-                        foreground.keys.forEach { foreground[it] = false }
+                        legacyForeground.keys.forEach { legacyForeground[it] = false }
+                        durationForeground.clear()
+                        activeClasses.clear()
                         startedAt.clear()
                         totalStartedAt = null
                     }
@@ -223,12 +257,8 @@ object UsageEventDurationCalculator {
                 val duration = durations.getValue(packageName).coerceIn(0L, maxDuration)
                 CalculatedUsageSummary(
                     durationMillis = duration,
-                    // Some OEMs omit the first foreground event while still exposing a valid interval.
-                    launchCount = if (duration > 0L) {
-                        launchCounts.getValue(packageName).coerceAtLeast(1)
-                    } else {
-                        launchCounts.getValue(packageName)
-                    },
+                    // Legacy counting increments whenever its old duration could be positive.
+                    launchCount = launchCounts.getValue(packageName),
                     lastUsedAtMillis = lastUsedAt.getValue(packageName),
                 )
             },

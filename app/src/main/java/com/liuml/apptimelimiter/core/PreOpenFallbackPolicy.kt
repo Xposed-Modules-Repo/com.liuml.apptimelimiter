@@ -12,6 +12,20 @@ object PreOpenFallbackPolicy {
     const val TICKET_REJECTED = "ticket_rejected"
     const val DEGRADE_FAILED = "degrade_failed"
 
+    enum class BackAction { SKIP, WAIT, PLAN_REQUIRED, IN_PROGRESS }
+
+    /**
+     * Back can request the same skip as the visible action only after the original wait and
+     * when the page permits skipping. It never grants admission or closes the target by itself.
+     */
+    fun backAction(remainingWaitMillis: Long, allowSkip: Boolean, actionInProgress: Boolean): BackAction =
+        when {
+            actionInProgress -> BackAction.IN_PROGRESS
+            remainingWaitMillis > 0L -> BackAction.WAIT
+            !allowSkip -> BackAction.PLAN_REQUIRED
+            else -> BackAction.SKIP
+        }
+
     enum class Surface { TICKET, LOCAL_DIALOG }
 
     data class Decision(val surface: Surface, val reason: String)

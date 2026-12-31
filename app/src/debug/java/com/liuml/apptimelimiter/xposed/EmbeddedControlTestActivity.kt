@@ -7,6 +7,13 @@ import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import com.liuml.apptimelimiter.data.AppThemeColor
+import com.liuml.apptimelimiter.data.AppThemeMode
+import com.liuml.apptimelimiter.ui.TargetUiPalette
+import com.liuml.apptimelimiter.ui.WindowRestrictionPanel
 
 /** Debug-only window fixture. No rule, permission, database or preference writes. */
 class EmbeddedControlTestActivity : Activity() {
@@ -35,6 +42,23 @@ class EmbeddedControlTestActivity : Activity() {
         repeat?.let(handler::removeCallbacks)
         host.clear()
         super.onDestroy()
+    }
+
+    internal fun mountRestrictionForInsets(): WindowRestrictionPanel {
+        host.clear()
+        retainOnResume = true
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        // A preceding target child consumes dispatch. The restriction still needs the root snapshot.
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { _, _ ->
+            WindowInsetsCompat.CONSUMED
+        }
+        return WindowRestrictionPanel(this, TargetUiPalette.resolve(this, AppThemeMode.LIGHT, AppThemeColor.GREEN),
+            english = true, onExit = {}, onPin = {}, onExtend = {}, windowInsetsHandledByHost = true,
+        ).also {
+            panel = it
+            check(host.showRestriction(this, session, it) { fallbackCount++ })
+            ViewCompat.requestApplyInsets(window.decorView)
+        }
     }
 
     fun showAgain(): Boolean = host.show(this, session, panel) { fallbackCount++ }

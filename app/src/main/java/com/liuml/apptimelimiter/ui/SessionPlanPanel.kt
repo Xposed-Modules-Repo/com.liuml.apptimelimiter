@@ -19,6 +19,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
 import android.widget.TextView
+import com.liuml.apptimelimiter.core.PreOpenFallbackPolicy
 import com.liuml.apptimelimiter.core.SessionPlanDurationPolicy
 import com.liuml.apptimelimiter.core.UsageRowWirePolicy
 
@@ -62,6 +63,7 @@ class SessionPlanPanel(
     private val groupUsagePending: Boolean = false,
     private val onRetryGroupUsage: (() -> Unit)? = null,
     extensionChoiceEnabled: Boolean? = null,
+    extensionChoiceUnknown: Boolean = false,
 ) : ControlPanelView(context, colors, english, fullPage, compact = true) {
     private val waitHandler = Handler(Looper.getMainLooper())
     private val createdAtElapsed = SystemClock.elapsedRealtime()
@@ -79,6 +81,8 @@ class SessionPlanPanel(
     private var busy = false
     private var validating = false
     private var renderedWaitReady = false
+    private val backWaitMessage get() =
+        ui.text("等待尚未结束，暂不能继续。可选择退出应用。", "Keep waiting, or choose to exit the app.")
     private val canChooseExtension = extensionChoiceEnabled?.takeIf { fullPage && planningEnabled }
     private var extensionCheck: CheckBox? = null
     private var waitLabel: TextView? = null
@@ -139,6 +143,12 @@ class SessionPlanPanel(
             ControlPanelStyle.TextRole.HELPER,
         ), ui.matchWrap(bottomMargin = 8))
         canChooseExtension?.let(::buildExtensionChoice)
+        if (fullPage && planningEnabled && extensionChoiceUnknown && canChooseExtension == null) {
+            body.addView(ui.textView(
+                ui.text("暂时无法确认延时设置，仍可继续本次计划。", "Extension settings are unavailable. You can still continue."),
+                ControlPanelStyle.TextRole.HELPER,
+            ), ui.matchWrap(bottomMargin = 8))
+        }
         if (groupUsagePending && onRetryGroupUsage != null) {
             startButton = addAction(ui.text("重试核对用量", "Retry checking usage"), primary = true) {
                 requestAction(onRetryGroupUsage)
@@ -192,7 +202,7 @@ class SessionPlanPanel(
 
     private fun buildExtensionChoice(enabled: Boolean) {
         val label = ui.text("允许本次延时", "Allow extension for this session")
-        val hint = ui.text("未开启延时功能", "Extensions are disabled")
+        val hint = ui.text("未开启延时功能", "Extensions are off")
         val check = CheckBox(context).apply {
             text = label
             setTextColor(colors.textPrimary)
@@ -210,9 +220,13 @@ class SessionPlanPanel(
             check.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
             check.alpha = 0.55f
             val row = LinearLayout(context).apply {
+                orientation = VERTICAL
                 isFocusable = true
                 contentDescription = "$label, " + ui.text("未选中", "Unchecked") + ", $hint"
-                addView(check, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                addView(check, ui.matchWrap())
+                addView(ui.textView(hint, ControlPanelStyle.TextRole.HELPER).apply {
+                    importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, ui.matchWrap())
                 setOnClickListener { Toast.makeText(context, hint, Toast.LENGTH_SHORT).show() }
             }
             body.addView(row, ui.matchWrap(bottomMargin = 8))
@@ -220,8 +234,21 @@ class SessionPlanPanel(
     }
 
     fun handleBack(): Boolean {
-        skipWhenReady()
+        when (PreOpenFallbackPolicy.backAction(
+            remainingWaitMillis = remainingWaitMillis(), allowSkip = allowSkip, actionInProgress = busy || validating,
+        )) {
+            PreOpenFallbackPolicy.BackAction.SKIP -> skipWhenReady()
+            PreOpenFallbackPolicy.BackAction.WAIT -> setFeedback(backWaitMessage)
+            PreOpenFallbackPolicy.BackAction.PLAN_REQUIRED ->
+                setFeedback(ui.text("本次必须先设置计划，或退出应用。", "Choose a required plan, or exit the app."))
+            PreOpenFallbackPolicy.BackAction.IN_PROGRESS -> Unit
+        }
         return true
+    }
+
+    /** The host uses this label when it can only guide the user to close the target. */
+    fun useManualExitLabel() {
+        exitButton.text = ui.text("手动关闭应用", "Close the app manually")
     }
 
     private fun skipWhenReady() {
@@ -302,13 +329,18 @@ class SessionPlanPanel(
     }
 
     private fun buildPlanChoices() {
+        val value = ui.textView("", ControlPanelStyle.TextRole.VALUE)
+        customValue = value
         if (remainingOnly == null && sliderMaximum > 0) {
-            body.addView(ui.textView(ui.text("自定义时长", "Custom duration"),
-                ControlPanelStyle.TextRole.LABEL), ui.matchWrap(topMargin = 8))
+            val title = ui.textView(ui.text("本次计划时长", "Planned duration"), ControlPanelStyle.TextRole.LABEL).apply {
+                importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            value.importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+            body.addView(ui.durationReadout(title, value), ui.matchWrap(topMargin = 6, bottomMargin = 4))
+        } else {
+            value.gravity = Gravity.CENTER
+            body.addView(value, ui.matchWrap(topMargin = 6, bottomMargin = 4))
         }
-        customValue = ui.textView("", ControlPanelStyle.TextRole.VALUE).apply {
-            gravity = Gravity.CENTER
-        }.also { body.addView(it, ui.matchWrap(topMargin = 6, bottomMargin = 4)) }
         if (remainingOnly == null && sliderMaximum > 0) {
             slider = ui.minuteSeekBar(
                 context, sliderMaximum, (selectedMillis / 60_000L).toInt(),
@@ -317,9 +349,14 @@ class SessionPlanPanel(
                     selectedMillis = SessionPlanDurationPolicy.normalizeSliderMinutes(progress) * 60_000L
                     updateActions()
                 }
-            }.also { body.addView(it, ui.matchWrap()) }
-            body.addView(ui.textView(ui.text("1—$sliderMaximum 分钟", "1–$sliderMaximum min"),
-                ControlPanelStyle.TextRole.HELPER), ui.matchWrap())
+            }.also { body.addView(it) }
+            body.addView(ui.durationReadout(
+                ui.durationEndpoint().apply { text = RuntimeControlSpec.minutes(1, ui.english) },
+                ui.durationEndpoint().apply {
+                    text = RuntimeControlSpec.minutes(sliderMaximum.toLong(), ui.english)
+                    if (sliderMaximum == 1) visibility = GONE
+                },
+            ), ui.matchWrap())
         }
         helper = ui.textView("", ControlPanelStyle.TextRole.HELPER).also {
             body.addView(it, ui.matchWrap(topMargin = 6, bottomMargin = 8))
@@ -333,6 +370,7 @@ class SessionPlanPanel(
 
     private fun updateWait() {
         val remaining = remainingWaitMillis()
+        if (remaining == 0L && feedbackView.text.toString() == backWaitMessage) setFeedback(null)
         val seconds = remaining / 1000L + if (remaining % 1000L > 0L) 1L else 0L
         val label = when {
             remaining > 0L -> ui.text("打开前等待 $seconds 秒", "Wait $seconds seconds before opening")
@@ -367,7 +405,7 @@ class SessionPlanPanel(
         if (canChooseExtension == true) extensionCheck?.isEnabled = !busy
         val allowed = SessionPlanDurationPolicy.durationAllowed(selectedMillis, maxAllowedMillis)
         val durationLabel = if (selectedMillis % 60_000L == 0L) {
-            ui.text("${selectedMillis / 60_000L} 分钟", "${selectedMillis / 60_000L} min")
+            RuntimeControlSpec.minutes(selectedMillis / 60_000L, ui.english)
         } else {
             // The displayed rounded seconds do not alter the exact positive millisecond draft.
             val seconds = selectedMillis / 1000L + if (selectedMillis % 1000L > 0L) 1L else 0L
@@ -375,7 +413,9 @@ class SessionPlanPanel(
         }
         customValue?.text = durationLabel
         customValue?.setTextColor(if (allowed) colors.primary else colors.textSecondary)
-        slider?.contentDescription = ui.text("计划使用 $durationLabel", "Plan for $durationLabel")
+        slider?.let {
+            ui.setMinuteSeekBarSemantics(it, ui.text("本次计划时长", "Planned duration"), it.progress)
+        }
         helper?.text = when {
             remainingOnly != null -> ui.text("剩余额度不足 1 分钟，可选择使用剩余时间", "Less than one minute remains; you can choose the remaining allowance")
             !allowed && maxAllowedMillis == 0L -> ui.text("当前没有可计划的剩余时间", "No remaining allowance is available")

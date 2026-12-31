@@ -1,0 +1,6 @@
+Time Stop 0.11.32 Beta 1
+
+- Fixed an LSPosed restriction flow where the original app could still be blocked immediately after a correct PIN. The original extension expiry remains in effect.
+- Fixed stale per-app rules after disabling protection for an individual app in either Accessibility or LSPosed mode.
+- Fixed duplicate usage totals when a statistics batch was retried after a lost acknowledgement in Accessibility mode.
+- Improved theme preview and persistence when reopening the app.

@@ -70,6 +70,7 @@
     <string name="group_daily_total_title">分组每日共享时长</string>
     <string name="group_daily_total_description">组内成员共同消耗一个每日额度</string>
     <string name="group_allow_skip_once">允许本次不计划</string>
+    <string name="group_member_selection_help">已选应用会自动置顶，其他分组中的应用不可选。已有个人规则的应用可以加入，其个人规则在组内期间暂停。</string>
     <string name="group_delete_action">删除分组</string>
     <string name="rule_current_title">当前规则</string>
     <string name="action_refresh">刷新</string>

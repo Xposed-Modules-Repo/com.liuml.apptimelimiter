@@ -4,8 +4,10 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.res.ColorStateList
+import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.util.TypedValue
@@ -18,8 +20,10 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.liuml.apptimelimiter.core.EmbeddedSafeAreaPolicy.Edges
 
 /** Display only: owners supply authoritative copy, action eligibility and completion. */
 @SuppressLint("ViewConstructor")
@@ -29,10 +33,13 @@ open class ControlPanelView(
     english: Boolean,
     private val fullPage: Boolean = true,
     private val compact: Boolean = false,
+    private val windowInsetsHandledByHost: Boolean = false,
 ) : LinearLayout(context) {
     val ui = ControlPanelStyle(context, palette, english)
     val statusView = ui.textView("", ControlPanelStyle.TextRole.LABEL)
-    val titleView = ui.textView("", ControlPanelStyle.TextRole.TITLE)
+    val titleView = ui.textView("", ControlPanelStyle.TextRole.TITLE).apply {
+        ViewCompat.setAccessibilityHeading(this, true)
+    }
     val descriptionView = ui.textView("", ControlPanelStyle.TextRole.BODY)
     val body = LinearLayout(context).apply { orientation = VERTICAL }
     val actions = LinearLayout(context).apply { orientation = VERTICAL }
@@ -57,25 +64,29 @@ open class ControlPanelView(
     private val bodyHost = FrameLayout(context)
     private val pickerScroll = ScrollView(context).apply { visibility = GONE }
     private val pinnedAction = FrameLayout(context).apply { visibility = GONE }
+    private var pinnedEntry: View? = null
+    private var pinnedOutcome: View? = null
+    private var showPinnedEntry = false
+    private var showPinnedOutcome = false
     private val bodyParams = ui.matchWrap()
+    private val shortWindow = resources.configuration.screenHeightDp in 1..420
+    private val baseHorizontal = ui.dp(if (compact && shortWindow) 12 else 18)
+    private val baseVertical = ui.dp(if (compact && shortWindow) 6 else 12)
     private var identityKey: Pair<String?, String?>? = null
 
     init {
         orientation = VERTICAL
         isClickable = true
-        val shortWindow = resources.configuration.screenHeightDp in 1..420
-        val horizontal = ui.dp(if (compact && shortWindow) 12 else 18)
-        val vertical = ui.dp(if (compact && shortWindow) 6 else 12)
-        setPadding(horizontal, vertical, horizontal, vertical)
+        setPadding(baseHorizontal, baseVertical, baseHorizontal, baseVertical)
         background = ui.background(palette.surface, if (fullPage) 0f else if (compact) 8f else 24f)
-        if (fullPage) {
+        if (fullPage && !windowInsetsHandledByHost) {
             ViewCompat.setOnApplyWindowInsetsListener(this) { view, insets ->
                 val safe = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
                         WindowInsetsCompat.Type.ime(),
                 )
-                view.setPadding(horizontal + safe.left, vertical + safe.top,
-                    horizontal + safe.right, vertical + safe.bottom)
+                view.setPadding(baseHorizontal + safe.left, baseVertical + safe.top,
+                    baseHorizontal + safe.right, baseVertical + safe.bottom)
                 insets
             }
         }
@@ -134,6 +145,19 @@ open class ControlPanelView(
         setUsageLines(emptyList())
     }
 
+    internal fun applyEmbeddedSafeArea(safe: Edges): Boolean {
+        if (!windowInsetsHandledByHost) return false
+        val left = baseHorizontal + safe.left
+        val top = baseVertical + safe.top
+        val right = baseHorizontal + safe.right
+        val bottom = baseVertical + safe.bottom
+        if (paddingLeft == left && paddingTop == top && paddingRight == right && paddingBottom == bottom) {
+            return false
+        }
+        setPadding(left, top, right, bottom)
+        return true
+    }
+
     private fun divider() = View(context).apply {
         setBackgroundColor(ui.colors.outline)
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -187,16 +211,36 @@ open class ControlPanelView(
     }
 
     internal fun setCompactExtensionControls(entry: View, selection: View) {
-        pinnedAction.removeAllViews()
+        pinnedEntry?.let(pinnedAction::removeView)
+        pinnedEntry = entry
         pinnedAction.addView(entry, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         pickerScroll.removeAllViews()
         pickerScroll.addView(selection, ViewGroup.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
 
+    internal fun setCompactExtensionOutcome(view: View) {
+        pinnedOutcome?.let(pinnedAction::removeView)
+        pinnedOutcome = view
+        pinnedAction.addView(view, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        updatePinnedAction()
+    }
+
+    internal fun showCompactExtensionOutcome(show: Boolean) {
+        showPinnedOutcome = show
+        updatePinnedAction()
+    }
+
     internal fun showCompactExtensionControls(entry: Boolean, selection: Boolean) {
-        pinnedAction.visibility = if (entry) VISIBLE else GONE
+        showPinnedEntry = entry
         pickerScroll.visibility = if (selection) VISIBLE else GONE
         bodyScroll.visibility = if (selection) GONE else VISIBLE
+        updatePinnedAction()
+    }
+
+    private fun updatePinnedAction() {
+        val outcome = showPinnedOutcome && !showPinnedEntry && pickerScroll.visibility != VISIBLE
+        pinnedOutcome?.visibility = if (outcome) VISIBLE else GONE
+        pinnedAction.visibility = if (showPinnedEntry || outcome) VISIBLE else GONE
     }
 
     private class UsageRegion(context: Context) : android.widget.FrameLayout(context) {
@@ -280,11 +324,13 @@ open class ControlPanelView(
 class ControlPanelStyle(
     private val context: Context,
     val colors: TargetUiColors,
-    private val english: Boolean,
+    internal val english: Boolean,
 ) {
     private val actionRanks = java.util.WeakHashMap<TextView, Boolean>()
     enum class TextRole { LABEL, APP_NAME, TITLE, BODY, HELPER, VALUE }
     fun dp(value: Int) = (value * context.resources.displayMetrics.density + .5f).toInt()
+    internal fun sp(value: Float) =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, value, context.resources.displayMetrics)
     fun text(chinese: String, englishText: String) = if (english) englishText else chinese
 
     fun textView(value: String, role: TextRole = TextRole.BODY) = TextView(context).apply {
@@ -312,14 +358,15 @@ class ControlPanelStyle(
         gravity = Gravity.CENTER
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
         typeface = Typeface.DEFAULT_BOLD
-        minHeight = dp(48)
-        minimumHeight = dp(48)
-        minWidth = 0
-        minimumWidth = 0
+        minHeight = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
+        minimumHeight = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
+        minWidth = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
+        minimumWidth = dp(RuntimeControlSpec.ACTION_MIN_HEIGHT_DP)
         setSingleLine(false)
         maxLines = Int.MAX_VALUE
         ellipsize = null
         setPadding(dp(14), dp(12), dp(14), dp(12))
+        stateListAnimator = null
         setActionPrimary(this, primary)
         setOnClickListener { if (isEnabled) onClick() }
         setActionEnabled(this, enabled)
@@ -333,9 +380,27 @@ class ControlPanelStyle(
             arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
             intArrayOf(colors.textSecondary, if (primary) colors.onPrimary else colors.onPrimaryContainer),
         ))
-        view.background = RippleDrawable(ColorStateList.valueOf(colors.outline),
-            background(if (primary) colors.primary else colors.primaryContainer, 14f), null)
+        view.background = actionRipple(
+            fill = if (primary) colors.primary else colors.primaryContainer,
+            foreground = if (primary) colors.onPrimary else colors.onPrimaryContainer,
+            outlined = !primary,
+        )
         view.backgroundTintList = null
+    }
+
+    internal fun actionRipple(
+        fill: Int, foreground: Int, fillDrawable: Drawable? = null, outlined: Boolean = false,
+    ): RippleDrawable {
+        val radius = RuntimeControlSpec.ACTION_CORNER_DP.toFloat()
+        val pressed = ColorUtils.setAlphaComponent(foreground, 51)
+        val focused = ColorUtils.setAlphaComponent(foreground, 36)
+        return RippleDrawable(
+            ColorStateList(arrayOf(intArrayOf(android.R.attr.state_focused), intArrayOf()), intArrayOf(focused, pressed)),
+            fillDrawable ?: background(fill, radius).apply {
+                if (outlined) setStroke(dp(1), this@ControlPanelStyle.colors.outline)
+            },
+            background(Color.WHITE, radius),
+        )
     }
 
     fun setActionEnabled(view: TextView, enabled: Boolean) {

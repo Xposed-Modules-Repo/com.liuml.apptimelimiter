@@ -6,12 +6,14 @@ import android.content.Context
 import android.os.*
 import com.liuml.apptimelimiter.core.TargetTaskExitPolicy
 import com.liuml.apptimelimiter.core.TargetWindowMode
+import com.liuml.apptimelimiter.core.IndependentExtensionBinding
 
 /** A capability for one original task. The manager cannot supply another task or a command. */
-class TargetTaskExitBridge(
+class TargetTaskExitBridge internal constructor(
     activity: Activity,
     private val managerUid: Int,
     private val onConfirmedClosed: (() -> Unit)? = null,
+    private val isAcceptedPresentation: ((IndependentExtensionBinding) -> Boolean)? = null,
     private val stillCurrent: () -> Boolean,
 ) : Binder() {
     private val context = activity.applicationContext
@@ -23,6 +25,56 @@ class TargetTaskExitBridge(
     private var unverifiedCallerLogged = false
 
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        if (code == CHECK_ORIGINAL_TASK) {
+            if (managerUid <= 0 || Binder.getCallingUid() != managerUid) return false
+            val acceptedPresentation = isAcceptedPresentation ?: return false
+            data.enforceInterface(DESCRIPTOR)
+            val requested = IndependentExtensionBinding(data.readString().orEmpty(), data.readString().orEmpty(),
+                data.readInt(), data.readInt())
+            val deadline = data.readLong()
+            val receiver = ResultReceiver.CREATOR.createFromParcel(data)
+            handler.post {
+                val observed = runCatching {
+                    if (deadline - SystemClock.elapsedRealtime() !in 1L..CHECK_TIMEOUT_MILLIS ||
+                        closing || confirmedClosed || !stillCurrent() || requested.originalTask != boundTaskId ||
+                        !acceptedPresentation(requested)) return@runCatching 0L
+                    val manager = context.getSystemService(ActivityManager::class.java) ?: return@runCatching 0L
+                    val info = manager.appTasks.singleOrNull { taskId(it.taskInfo) == boundTaskId }?.taskInfo
+                        ?: return@runCatching 0L
+                    if (!TargetTaskExitPolicy.matches(context.packageName, boundTaskId, Process.myUid() / 100000,
+                            info.baseActivity?.packageName, taskId(info), Process.myUid() / 100000)) return@runCatching 0L
+                    SystemClock.elapsedRealtime().takeIf { it < deadline } ?: 0L
+                }.getOrDefault(0L)
+                receiver.send(if (observed > 0L) TASK_PRESENT else FAILED, Bundle().apply {
+                    putLong(TASK_OBSERVED, observed)
+                })
+            }
+            return true
+        }
+        if (code == RETURN) {
+            // Returning to a window requires an authenticated manager caller and this task only.
+            if (managerUid <= 0 || Binder.getCallingUid() != managerUid) return false
+            data.enforceInterface(DESCRIPTOR)
+            val expiresAt = data.readLong()
+            val receiver = ResultReceiver.CREATOR.createFromParcel(data)
+            handler.post {
+                val returned = runCatching {
+                    if (expiresAt - SystemClock.elapsedRealtime() !in 1L..1_500L ||
+                        closing || confirmedClosed || !stillCurrent()) return@runCatching false
+                    val manager = context.getSystemService(ActivityManager::class.java) ?: return@runCatching false
+                    val task = manager.appTasks.singleOrNull { taskId(it.taskInfo) == boundTaskId }
+                        ?: return@runCatching false
+                    val info = task.taskInfo ?: return@runCatching false
+                    if (!TargetTaskExitPolicy.matches(context.packageName, boundTaskId,
+                            Process.myUid() / 100000, info.baseActivity?.packageName,
+                            taskId(info), Process.myUid() / 100000)) return@runCatching false
+                    task.moveToFront()
+                    true
+                }.getOrDefault(false)
+                receiver.send(if (returned) RETURN_REQUESTED else FAILED, null)
+            }
+            return true
+        }
         if (code != CLOSE) return false
         // An unknown manager uid (the module package may be invisible to the target, Android 11+)
         // must not disable the exit capability: the caller is still bound by `stillCurrent()` and
@@ -91,7 +143,69 @@ class TargetTaskExitBridge(
         const val REQUEST_DEADLINE_MILLIS = 6_000L
         const val CONFIRMATION_TIMEOUT_MILLIS = 6_000L
         private const val CLOSE = IBinder.FIRST_CALL_TRANSACTION
+        private const val RETURN = CLOSE + 1
+        private const val RETURN_REQUESTED = 2
+        private const val CHECK_ORIGINAL_TASK = RETURN + 1
+        private const val TASK_PRESENT = 3
+        private const val TASK_OBSERVED = "observed"
+        private const val CHECK_TIMEOUT_MILLIS = 750L
+        internal const val PRESENTATION_REPLY = "visibility_acceptance_reply"
+        internal const val PRESENTATION_ACCEPTED = 1
+        private const val PRESENTATION_ID = "visibility_presentation"
+        private const val PRESENTATION_TASK = "visibility_page_task"
         private const val DESCRIPTOR = "com.liuml.apptimelimiter.TargetTaskExit"
+
+        internal fun writePresentation(to: Bundle, binding: IndependentExtensionBinding) {
+            to.putString(com.liuml.apptimelimiter.LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID, binding.attempt)
+            to.putString(PRESENTATION_ID, binding.presentation)
+            to.putInt(PRESENTATION_TASK, binding.pageTask)
+            to.putInt(TASK_ID, binding.originalTask)
+        }
+
+        internal fun readPresentation(from: Bundle?): IndependentExtensionBinding? = from?.let {
+            IndependentExtensionBinding(
+                it.getString(com.liuml.apptimelimiter.LimitBlockActivity.EXTRA_LAUNCH_ATTEMPT_ID).orEmpty(),
+                it.getString(PRESENTATION_ID).orEmpty(), it.getInt(PRESENTATION_TASK, -1), it.getInt(TASK_ID, -1),
+            )
+        }
+
+        internal fun readPresentationReply(from: Bundle?): ResultReceiver? = runCatching {
+            @Suppress("DEPRECATION")
+            (from?.getParcelable(PRESENTATION_REPLY) as? ResultReceiver)
+        }.getOrNull()
+
+        /** One-way request. Neither main queue waits for the other, including on timeout. */
+        internal fun checkOriginalTask(
+            binder: IBinder, binding: IndependentExtensionBinding, handler: Handler, complete: (Long) -> Unit,
+        ) {
+            val started = SystemClock.elapsedRealtime()
+            val deadline = started + CHECK_TIMEOUT_MILLIS
+            var finished = false
+            fun deliver(observed: Long) {
+                if (finished) return
+                finished = true
+                complete(observed)
+            }
+            val receiver = object : ResultReceiver(handler) {
+                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
+                    val now = SystemClock.elapsedRealtime()
+                    val observed = resultData?.getLong(TASK_OBSERVED) ?: 0L
+                    deliver(if (resultCode == TASK_PRESENT && observed in started..now && now < deadline) observed else 0L)
+                }
+            }
+            val data = Parcel.obtain()
+            val sent = try {
+                data.writeInterfaceToken(DESCRIPTOR)
+                data.writeString(binding.attempt)
+                data.writeString(binding.presentation)
+                data.writeInt(binding.pageTask)
+                data.writeInt(binding.originalTask)
+                data.writeLong(deadline)
+                receiver.writeToParcel(data, 0)
+                binder.transact(CHECK_ORIGINAL_TASK, data, null, IBinder.FLAG_ONEWAY)
+            } catch (_: Exception) { false } finally { data.recycle() }
+            if (sent) handler.postDelayed({ deliver(0L) }, CHECK_TIMEOUT_MILLIS) else deliver(0L)
+        }
 
         /** Manager-owned capability: the caller cannot choose a package, user or task. */
         fun managerBridge(executor: java.util.concurrent.Executor, stillCurrent: () -> Boolean,
@@ -141,6 +255,29 @@ class TargetTaskExitBridge(
         private fun taskId(info: ActivityManager.RecentTaskInfo?): Int {
             checkNotNull(info) { "task_info_unavailable" }
             return if (Build.VERSION.SDK_INT >= 29) info.taskId else info.id
+        }
+
+        internal fun returnToTarget(
+            binder: IBinder, handler: Handler, receiptExpiresAt: Long, complete: (Boolean) -> Unit,
+        ) {
+            var finished = false
+            fun deliver(result: Boolean) {
+                if (finished) return
+                finished = true
+                complete(result)
+            }
+            val receiver = object : ResultReceiver(handler) {
+                override fun onReceiveResult(resultCode: Int, resultData: Bundle?) =
+                    deliver(resultCode == RETURN_REQUESTED)
+            }
+            val data = Parcel.obtain()
+            val sent = try {
+                data.writeInterfaceToken(DESCRIPTOR)
+                data.writeLong(minOf(receiptExpiresAt, SystemClock.elapsedRealtime() + 1_500L))
+                receiver.writeToParcel(data, 0)
+                binder.transact(RETURN, data, null, IBinder.FLAG_ONEWAY)
+            } catch (_: Exception) { false } finally { data.recycle() }
+            if (sent) handler.postDelayed({ deliver(false) }, 1_500L) else deliver(false)
         }
 
         fun request(binder: IBinder, receiver: ResultReceiver): Boolean {

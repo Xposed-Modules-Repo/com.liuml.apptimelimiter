@@ -21,6 +21,22 @@ object MirrorFieldPolicy {
 
     /** 写进镜像的 schema 标记键；它只存在于镜像，不写 `rules_manager`。 */
     const val KEY_MIRROR_SCHEMA: String = "mirror_schema"
+    /** Public rendering hint, never a grant. The suffix distinguishes pre-projection mirrors. */
+    const val PLAN_EXTENSION_CAPABILITY_V1: String = "plan_extension_capability_v1"
+    fun planExtensionCapabilityKey(packageName: String): String =
+        "$PREFIX_RULE$packageName.$PLAN_EXTENSION_CAPABILITY_V1"
+
+    fun readPlanExtensionCapability(
+        packageName: String,
+        getBoolean: (key: String, defaultValue: Boolean) -> Boolean,
+    ): Boolean? = runCatching {
+        val key = planExtensionCapabilityKey(packageName)
+        // Opposite defaults distinguish an absent key from either stored Boolean value.
+        val value = getBoolean(key, false)
+        val confirmed = getBoolean(key, true)
+        value.takeIf { it == confirmed }
+    }.getOrNull()
+
     const val KEY_RETAINED_PORTABLE_PACKAGES = "storage.portable_retained_packages"
 
     const val PREFIX_RULE: String = "rule."
@@ -64,6 +80,7 @@ object MirrorFieldPolicy {
         "per_launch_enabled",
         "per_launch_limit_seconds",
         "allow_ordinary_extension",
+        PLAN_EXTENSION_CAPABILITY_V1,
         "session_planning_enabled",
         "pre_open_skip_allowed",
         "pre_open_wait_enabled",
@@ -228,7 +245,26 @@ object MirrorFieldPolicy {
      * 调用方要求 `Map<String, *>`（`SharedPreferences.all` 的类型）。
      */
     fun project(values: Map<String, *>): Map<String, *> =
-        values.filterKeys { isAllowed(it) }
+        values.filterKeys { isAllowed(it) && !it.endsWith(".$PLAN_EXTENSION_CAPABILITY_V1") }.toMutableMap().apply {
+            // Only the manager can resolve both settings. The original global switch and
+            // every quota parameter remain private. Missing projected hints mean unknown.
+            val stored = values["global.extension_enabled"]
+            if (stored != null && stored !is Boolean) return@apply
+            val candidates = (values["configured_packages"] as? Set<*>).orEmpty().filterIsInstance<String>() +
+                values.keys.filter { it.startsWith(PREFIX_PACKAGE_GROUP) }.map { it.removePrefix(PREFIX_PACKAGE_GROUP) }
+            candidates.filter(PackageNamePolicy::isValid).forEach { pkg ->
+                val group = (values["$PREFIX_PACKAGE_GROUP$pkg"] as? String)?.takeIf(String::isNotBlank)
+                val grouped = group != null && values.containsKey("$PREFIX_GROUP$group.name") &&
+                    pkg in (values["$PREFIX_GROUP$group.packages"] as? Set<*>).orEmpty()
+                val personal = values["$PREFIX_RULE$pkg.allow_ordinary_extension"]
+                when {
+                    stored == false -> put(planExtensionCapabilityKey(pkg), false)
+                    grouped -> put(planExtensionCapabilityKey(pkg), true)
+                    personal == null -> put(planExtensionCapabilityKey(pkg), true)
+                    personal is Boolean -> put(planExtensionCapabilityKey(pkg), personal)
+                }
+            }
+        }
 
     /** 被裁掉的键（用于诊断与守卫测试；不写日志到世界可读区）。 */
     fun deniedKeys(values: Map<String, *>): List<String> =

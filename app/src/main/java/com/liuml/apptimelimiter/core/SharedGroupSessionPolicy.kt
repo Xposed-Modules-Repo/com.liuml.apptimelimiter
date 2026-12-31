@@ -42,6 +42,9 @@ data class SharedGroupSessionUpdate(
     val ownerTransferred: Boolean,
     val staleRequest: Boolean,
     val restartReason: SharedGroupSessionRestart? = null,
+    val sharedLeaveOutcome: String? = null,
+    // True only for a refresh of the previous owner, never acquisition from an empty round.
+    val sameOwnerEnter: Boolean = false,
 )
 
 /**
@@ -196,6 +199,10 @@ object SharedGroupSessionPolicy {
             ownerTransferred = transferred,
             staleRequest = false,
             restartReason = restartReason,
+            sameOwnerEnter = action == SharedGroupSessionAction.ENTER && !needsRestart &&
+                bootCount >= 0 && ownerId.isNotBlank() && existing.activeOwnerId == ownerId &&
+                expectedSessionId == existing.sessionId && groupVersion == existing.groupVersion &&
+                memberSetRevision == existing.memberSetRevision,
         )
     }
 }

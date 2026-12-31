@@ -50,6 +50,7 @@ object LocalPlanPanelFactory {
             planningEnabled = snapshot.getBoolean("planningEnabled", true),
             extensionChoiceEnabled = snapshot.takeIf { !replan && it.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED) }
                 ?.getBoolean(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED),
+            extensionChoiceUnknown = !replan && !snapshot.containsKey(RuleContract.KEY_PRE_OPEN_EXTENSION_ENABLED),
             waitDeadlineElapsed = if (replan) null else snapshot.getLong("createdElapsed") + snapshot.getLong("waitSeconds") * 1_000L,
             fullPage = fullPage, limitSliderToAllowance = replan).also {
                 it.restoreExtensionChoice(snapshot.takeIf { bundle -> bundle.containsKey(LocalPlanBridge.KEY_DRAFT_EXTENSION) }

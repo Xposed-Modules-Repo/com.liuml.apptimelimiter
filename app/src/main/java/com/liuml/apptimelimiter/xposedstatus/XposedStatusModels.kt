@@ -53,6 +53,8 @@ data class ScopeSyncSnapshot(
     val requestState: ScopeRequestState? = null,
     val targetGeneration: String = "",
     val updatedAtMillis: Long = 0L,
+    /** Previously observed in scope, still configured, and absent from a readable scope. */
+    val revokedPackages: Set<String> = emptySet(),
 ) {
     fun stateFor(packageName: String): ScopeSyncPackageState = when {
         !connected || stale -> ScopeSyncPackageState.FRAMEWORK_UNREADABLE
@@ -79,8 +81,14 @@ object XposedStatusPolicy {
         legacyHookVersionCode: Int,
         currentVersionCode: Int,
     ): ManagedAppHookState {
-        if (!snapshot.connected) {
-            return if (legacyHookVersionCode >= currentVersionCode) {
+        val targets = snapshot.runningTargets.filter {
+            processBelongsToPackage(it.processName, packageName)
+        }
+        if (!snapshot.connected || snapshot.stale) {
+            val previouslyObserved = legacyHookVersionCode > 0 || targets.any {
+                it.state == HookTargetState.UP_TO_DATE && it.loadedVersionCode >= currentVersionCode
+            }
+            return if (previouslyObserved) {
                 ManagedAppHookState.LEGACY_VERIFIED
             } else {
                 ManagedAppHookState.COMPATIBILITY_PENDING
@@ -89,11 +97,8 @@ object XposedStatusPolicy {
         if (packageName !in snapshot.scopePackages) {
             return ManagedAppHookState.NOT_IN_SCOPE
         }
-        val targets = snapshot.runningTargets.filter {
-            processBelongsToPackage(it.processName, packageName)
-        }
         if (targets.isEmpty()) {
-            return if (legacyHookVersionCode >= currentVersionCode) {
+            return if (legacyHookVersionCode > 0) {
                 ManagedAppHookState.LEGACY_VERIFIED
             } else {
                 ManagedAppHookState.IN_SCOPE_IDLE
@@ -105,20 +110,24 @@ object XposedStatusPolicy {
         if (
             targets.any {
                 it.state == HookTargetState.STALE ||
-                    it.state == HookTargetState.RELOADING ||
-                    it.state == HookTargetState.UNKNOWN ||
-                    it.loadedVersionCode < currentVersionCode
+                    (it.loadedVersionCode > 0 && it.loadedVersionCode < currentVersionCode)
             }
         ) {
             return ManagedAppHookState.RUNNING_STALE
+        }
+        if (targets.any { it.state != HookTargetState.UP_TO_DATE || it.loadedVersionCode <= 0 }) {
+            return if (legacyHookVersionCode > 0) {
+                ManagedAppHookState.LEGACY_VERIFIED
+            } else {
+                ManagedAppHookState.COMPATIBILITY_PENDING
+            }
         }
         return ManagedAppHookState.RUNNING_CURRENT
     }
 
     fun isScopeReady(state: ManagedAppHookState): Boolean =
         state == ManagedAppHookState.IN_SCOPE_IDLE ||
-            state == ManagedAppHookState.RUNNING_CURRENT ||
-            state == ManagedAppHookState.LEGACY_VERIFIED
+            state == ManagedAppHookState.RUNNING_CURRENT
 
     internal fun processBelongsToPackage(processName: String, packageName: String): Boolean =
         processName == packageName || processName.startsWith("$packageName:")

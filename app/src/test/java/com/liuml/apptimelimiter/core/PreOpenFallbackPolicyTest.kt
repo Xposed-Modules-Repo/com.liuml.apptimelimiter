@@ -9,6 +9,16 @@ import org.junit.Test
  */
 class PreOpenFallbackPolicyTest {
     @Test
+    fun backOnlyRequestsSkipWhenTheExistingWaitIsCompleteAndSkipIsAllowed() {
+        val action = PreOpenFallbackPolicy::backAction
+        assertEquals(PreOpenFallbackPolicy.BackAction.WAIT, action(1L, true, false))
+        assertEquals(PreOpenFallbackPolicy.BackAction.WAIT, action(1L, false, false))
+        assertEquals(PreOpenFallbackPolicy.BackAction.PLAN_REQUIRED, action(0L, false, false))
+        assertEquals(PreOpenFallbackPolicy.BackAction.SKIP, action(0L, true, false))
+        assertEquals(PreOpenFallbackPolicy.BackAction.IN_PROGRESS, action(0L, true, true))
+    }
+
+    @Test
     fun aTicketKeepsTheCurrentSurface() {
         val decision = PreOpenFallbackPolicy.decide(ticketObtained = true, threw = false)
 

@@ -19,7 +19,6 @@ import android.util.Base64
 import android.util.Log
 import com.liuml.apptimelimiter.BuildConfig
 import com.liuml.apptimelimiter.core.ControlActionResult
-import com.liuml.apptimelimiter.core.AppUsagePolicy
 import com.liuml.apptimelimiter.core.PreOpenDecisionGatePolicy
 import com.liuml.apptimelimiter.core.QuotaKind
 import com.liuml.apptimelimiter.core.PreOpenGateTransactionPolicy as GatePolicy
@@ -45,6 +44,10 @@ import com.liuml.apptimelimiter.core.TemporaryOverrideIdentity
 import com.liuml.apptimelimiter.core.GroupUsagePolicy
 import com.liuml.apptimelimiter.statistics.SharedGroupUsageReader
 import com.liuml.apptimelimiter.data.AppGroup
+import com.liuml.apptimelimiter.LimitBlockActivity
+import com.liuml.apptimelimiter.core.SharedExtensionIdentity
+import com.liuml.apptimelimiter.core.SharedExtensionPageProof
+import com.liuml.apptimelimiter.core.SharedExtensionRejected
 import com.liuml.apptimelimiter.data.GlobalSettings
 import com.liuml.apptimelimiter.core.SharedCooldownClaimStatus
 import com.liuml.apptimelimiter.core.SharedGroupSessionAction
@@ -112,17 +115,26 @@ class RuleProvider : ContentProvider() {
             group?.version ?: 0L, settings.protectionMode, settings.protectionModeGeneration, 0L)
     }
 
-    private fun hasForegroundEvidence(ctx: Context, pkg: String, ownRequest: Boolean, request: Bundle?): Boolean {
+    private fun hasForegroundEvidence(ctx: Context, pkg: String, ownRequest: Boolean, request: Bundle?): Boolean =
+        foregroundEvidenceFailure(ctx, pkg, ownRequest, request) == null
+
+    private fun foregroundEvidenceFailure(ctx: Context, pkg: String, ownRequest: Boolean, request: Bundle?): String? {
         val callerUid = Binder.getCallingUid()
         val callerPid = Binder.getCallingPid()
         val session = request?.getString(RuleContract.KEY_PROCESS_SESSION_ID).orEmpty()
         val cleared = Binder.clearCallingIdentity()
         return try {
-            if (ctx.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true ||
-                ctx.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false) false
-            else if (ownRequest) com.liuml.apptimelimiter.security.ControlResumeEvidence.accessibilityMatches(pkg, session, SystemClock.elapsedRealtime())
-            else resumeEvidence.matches(session, pkg, callerUid, callerPid,
-                request?.getString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY).orEmpty())
+            when {
+                ctx.getSystemService(android.os.PowerManager::class.java)?.isInteractive != true -> "screen_unconfirmed"
+                ctx.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked != false -> "keyguard_unconfirmed"
+                ownRequest -> "accessibility_resume_unconfirmed".takeUnless {
+                    com.liuml.apptimelimiter.security.ControlResumeEvidence.accessibilityMatches(pkg, session, SystemClock.elapsedRealtime())
+                }
+                else -> "resume_capability_unconfirmed".takeUnless {
+                    resumeEvidence.matches(session, pkg, callerUid, callerPid,
+                        request?.getString(RuleContract.KEY_CONTROL_RESUME_CAPABILITY).orEmpty())
+                }
+            }
         } finally { Binder.restoreCallingIdentity(cleared) }
     }
 
@@ -346,14 +358,10 @@ class RuleProvider : ContentProvider() {
                     // Authoritative today total for this package: the larger of system UsageStats
                     // and the module's own accounting (only this package is queried, so the group
                     // branch's broader lookup is not repeated).
-                    val moduleMillis = UsageStatsRepository(appContext)
-                        .summariesToday(listOf(packageName))
-                        .firstOrNull()
-                        ?.durationMillis
-                        ?: -1L
-                    AppUsagePolicy.authoritativeTotalMillis(
+                    UsageStatsRepository(appContext).authoritativePersonalDurationForDay(
+                        packageName = packageName,
+                        date = LocalDate.now(),
                         systemMillis = usageLookup.durations[packageName] ?: 0L,
-                        moduleMillis = moduleMillis,
                     )
                 } else {
                     -1L
@@ -672,12 +680,23 @@ class RuleProvider : ContentProvider() {
                     RuleContract.KEY_INCIDENT_OCCURRED_AT_MS,
                     nowMillis,
                 ) ?: nowMillis
+                val processSession = extras?.getString(RuleContract.KEY_PROCESS_SESSION_ID).orEmpty()
+                val visibleSharedPage = if (group.perLaunchEnabled && Binder.getCallingUid() != Process.myUid() &&
+                    incidentId.startsWith("group-launch|${group.id}|")) {
+                    LimitBlockActivity.verifiedSharedPage(packageName)?.let { proof ->
+                        proof.identity.takeIf {
+                            incidentId == "group-launch|${group.id}|${it.round}" &&
+                                it.matchesTargetCaller(Binder.getCallingPid(), extras?.getInt(TargetTaskExitBridge.TASK_ID, -1) ?: -1) &&
+                                verifiedSharedExtensionPageProof(ruleRepository, packageName, processSession, it.incident, it.round) === proof
+                        }
+                    }
+                } else null
                 val claim = runCatching {
                     ruleRepository.claimHookGroupCooldown(
                         groupId = group.id,
                         incidentId = incidentId,
                         sourcePackage = packageName,
-                        processSession = extras?.getString(RuleContract.KEY_PROCESS_SESSION_ID).orEmpty(),
+                        processSession = processSession,
                         occurredAtMillis = occurredAtMillis,
                         durationMillis = if (group.cooldownEnabled) {
                             group.cooldownSeconds.coerceIn(
@@ -689,6 +708,7 @@ class RuleProvider : ContentProvider() {
                         },
                         nowMillis = nowMillis,
                         nowElapsedMillis = nowElapsedMillis,
+                        visibleSharedPage = visibleSharedPage,
                     )
                 }.getOrElse { return denied() } ?: return Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, true)
@@ -857,11 +877,14 @@ class RuleProvider : ContentProvider() {
                 val untimed = extras?.getInt(RuleContract.KEY_EXTENSION_FLOW_VERSION) == RuleContract.EXTENSION_FLOW_VERSION_UNTIMED
                 if (untimed && (!validExtensionIdentifier(managerSession, 160) || !validExtensionIdentifier(incident, 240)))
                     return denied("missing_control_identity")
-                val sharedHandoff = untimed && extras?.getBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF) == true &&
-                    ruleRepository.getGlobalSettings().protectionMode == ProtectionMode.XPOSED &&
-                    ruleRepository.groupForPackage(pkg)?.perLaunchEnabled == true
-                if (sharedHandoff && !own && !hasForegroundEvidence(appContext, pkg, false, extras))
+                val groupedHook = hasSharedHookExtension(ruleRepository, pkg)
+                if (own && groupedHook && !untimed) return denied("invalid_extension_request")
+                val sharedHandoff = untimed && groupedHook &&
+                    (own || extras?.getBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF) == true)
+                if (sharedHandoff && !own && !hasForegroundEvidence(appContext, pkg, false, extras)) {
+                    sharedExtensionRejection(appContext, pkg, operation, "foreground_unverified")
                     return denied("stale_session")
+                }
                 val reserveLocal = operation in setOf("reserve_local", "prepare_local", "start_local")
                 val owner = if (untimed || reserveLocal ||
                     (operation == "forfeit" && validExtensionIdentifier(managerSession, 160) &&
@@ -877,10 +900,24 @@ class RuleProvider : ContentProvider() {
                 val managerOwnsVisible = !own || (validExtensionIdentifier(managerSession, 160) &&
                     controlRuntime.read(runtimeToken(ruleRepository, pkg, managerSession), SystemClock.elapsedRealtime())
                         ?.let { it.state == ControlRuntimeState.RESTRICTION_VISIBLE && it.incident == incident } == true)
-                if (!managerOwnsVisible && !(untimed && operation == "close")) return denied("stale_session")
+                if (!managerOwnsVisible && !(untimed && operation == "close")) {
+                    if (sharedHandoff) sharedExtensionRejection(appContext, pkg, operation, "runtime_not_visible")
+                    return denied("stale_session")
+                }
+                val managerPageRequired = own && sharedHandoff
+                val managerPageProof = if (managerPageRequired)
+                    managerSharedExtensionPage(ruleRepository, pkg, managerSession, incident, session, extras) else null
+                if (managerPageRequired && managerPageProof == null) {
+                    sharedExtensionRejection(appContext, pkg, operation, "manager_presentation_changed")
+                    return denied("stale_session")
+                }
                 val authority = extensionOpportunityAuthority(appContext, ruleRepository, pkg, session, incident)
-                if (authority.usageUnavailable && operation in setOf("read", "reserve", "start_entry", "prepare_local", "start_local"))
+                if (authority.usageUnavailable && operation in setOf("read", "reserve", "start_entry", "prepare_local", "start_local")) {
+                    if (sharedHandoff) sharedExtensionRejection(appContext, pkg, operation, "usage_unavailable")
                     return denied(if (authority.groupUsagePending) "group_usage_pending" else "extension_opportunity_unavailable")
+                }
+                if (sharedHandoff && authority.maxMinutes <= 0 && operation in setOf("read", "reserve", "start_entry", "open", "select"))
+                    sharedExtensionRejection(appContext, pkg, operation, "authority_no_minutes")
                 if ((reserveLocal || (operation == "forfeit" && extras?.containsKey(RuleContract.KEY_EXTENSION_BOOT) == true)) &&
                     (extras?.getInt(RuleContract.KEY_EXTENSION_BOOT, -1) != authority.boot ||
                         extras?.getString(RuleContract.KEY_EXTENSION_AUTHORITY_IDENTITY) != authority.identity ||
@@ -896,9 +933,13 @@ class RuleProvider : ContentProvider() {
                         expectedDay = extras?.getString(RuleContract.KEY_DAY_TOKEN).orEmpty(),
                         presentedAt = extras?.getLong(RuleContract.KEY_EXTENSION_PRESENTED_ELAPSED) ?: 0L,
                         sharedHandoff = sharedHandoff,
+                        managerPageRequired = managerPageRequired,
+                        managerPageProof = managerPageProof,
                     )
                 }.getOrElse { failure ->
-                    return denied(if (failure.message == "extension_owner_changed") "stale_session"
+                    if (sharedHandoff) sharedExtensionRejection(appContext, pkg, operation,
+                        (failure as? SharedExtensionRejected)?.reason ?: sharedFailureReason(failure))
+                    return denied(if (failure is SharedExtensionRejected || failure.message == "extension_owner_changed") "stale_session"
                         else "extension_opportunity_unavailable")
                 }
                 Bundle().apply {
@@ -920,6 +961,9 @@ class RuleProvider : ContentProvider() {
                     )
                 ) return denied("inactive_protection_mode")
                 val flow = extras?.getInt(RuleContract.KEY_EXTENSION_FLOW_VERSION) ?: 0
+                if (Binder.getCallingUid() == Process.myUid() && hasSharedHookExtension(ruleRepository, packageName) &&
+                    extras?.getBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY) != true
+                ) return denied("invalid_extension_request")
                 if (flow == RuleContract.EXTENSION_FLOW_VERSION_LOCAL &&
                     extras?.getBoolean(RuleContract.KEY_EXTENSION_RECEIPT_ONLY) != true &&
                     extras?.containsKey(RuleContract.KEY_EXTENSION_MINUTES) != true
@@ -1116,6 +1160,10 @@ class RuleProvider : ContentProvider() {
                 }
                 if (method == "request_free_extension") {
                     if (!own) return denied("manager_only")
+                    if (hasSharedHookExtension(ruleRepository, pkg) &&
+                        (extras?.containsKey(RuleContract.KEY_EXTENSION_MINUTES) != true ||
+                            extras.containsKey(RuleContract.KEY_EXTENSION_WARNING_OPENED_AT))
+                    ) return denied("invalid_extension_request")
                     if (extras?.containsKey(RuleContract.KEY_EXTENSION_MINUTES) == true) {
                         if (extras.containsKey(RuleContract.KEY_EXTENSION_WARNING_OPENED_AT)) {
                             val settings = ruleRepository.getGlobalSettings()
@@ -1132,7 +1180,8 @@ class RuleProvider : ContentProvider() {
                                     (group != null || round == session)
                             }
                         }
-                        return claimExtensionOpportunity(appContext, ruleRepository, pkg, extras, session) {
+                        return claimExtensionOpportunity(appContext, ruleRepository, pkg, extras, session,
+                            managerRestriction = true) {
                             controlRuntime.read(runtimeToken(ruleRepository, pkg, session), SystemClock.elapsedRealtime())
                                 ?.let { it.state == ControlRuntimeState.RESTRICTION_VISIBLE &&
                                     it.incident == extras.getString(RuleContract.KEY_INCIDENT_ID) } == true
@@ -1306,10 +1355,9 @@ class RuleProvider : ContentProvider() {
                 val packageName = arg.orEmpty()
                 if (!PackageNamePolicy.isValid(packageName)) return denied("invalid_package")
                 if (!isCallerAllowed(packageName)) return denied("caller_mismatch")
+                val settings = ruleRepository.getGlobalSettings()
                 if (
-                    !ProtectionExecutionPolicy.acceptHookSideEffect(
-                        ruleRepository.getGlobalSettings().protectionMode,
-                    )
+                    !ProtectionExecutionPolicy.acceptHookSideEffect(settings.protectionMode)
                 ) {
                     return denied("inactive_protection_mode")
                 }
@@ -1349,6 +1397,27 @@ class RuleProvider : ContentProvider() {
                     Settings.Global.BOOT_COUNT,
                     -1,
                 )
+                var sharedLeaveTransport = "no_candidate"
+                val settlementLaunch = if (action == SharedGroupSessionAction.LEAVE &&
+                    Binder.getCallingUid() != Process.myUid()) {
+                    val process = request.getString(RuleContract.KEY_PROCESS_SESSION_ID).orEmpty()
+                    val incident = request.getString(RuleContract.KEY_INCIDENT_ID).orEmpty()
+                    val handoff = request.getString(LimitBlockActivity.EXTRA_SHARED_EXTENSION_LAUNCH).orEmpty()
+                    val task = request.getInt(TargetTaskExitBridge.TASK_ID, -1)
+                    val authority = "${request.getLong(RuleContract.KEY_VERSION, -1)}|" +
+                        "${request.getLong(RuleContract.KEY_GROUP_VERSION, -1)}|" +
+                        request.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, -1)
+                    val candidate = SharedExtensionIdentity(packageName, process, incident, expectedSessionId, authority, task, handoff)
+                    sharedLeaveTransport = when {
+                        handoff.isBlank() -> "no_candidate"
+                        !validExtensionIdentifier(process, 160) || !validExtensionIdentifier(incident, 240) ||
+                            !validExtensionIdentifier(expectedSessionId, 160) || !validExtensionIdentifier(handoff, 64) -> "invalid_identity"
+                        !candidate.matchesTargetCaller(Binder.getCallingPid(), task) -> "caller_task_or_pid_mismatch"
+                        !ownerId.startsWith("$packageName|$process:") -> "owner_identity_mismatch"
+                        else -> "authenticated"
+                    }
+                    candidate.takeIf { sharedLeaveTransport == "authenticated" }
+                } else null
                 val update = runCatching {
                     ruleRepository.updateGroupPerLaunchSession(
                         groupId = group.id,
@@ -1361,6 +1430,7 @@ class RuleProvider : ContentProvider() {
                         segmentMillis = segmentMillis,
                         nowElapsedMillis = SystemClock.elapsedRealtime(),
                         resetGapMillis = resetGapMillis,
+                        settlementLaunch = settlementLaunch,
                     )
                 }.getOrElse { error ->
                     diagnosticParentAuth(
@@ -1390,7 +1460,10 @@ class RuleProvider : ContentProvider() {
                         event,
                         "group=${group.id} session=${update.record.sessionId.take(48)} " +
                             "used=${update.record.usedMillis} action=$action " +
-                            "accepted=${update.segmentAccepted}",
+                            "accepted=${update.segmentAccepted}" +
+                            if (action == SharedGroupSessionAction.LEAVE) {
+                                " sharedLeave=${update.sharedLeaveOutcome ?: sharedLeaveTransport}"
+                            } else "",
                     )
                 }
                 Bundle().apply {
@@ -1405,6 +1478,14 @@ class RuleProvider : ContentProvider() {
                         RuleContract.KEY_GROUP_SESSION_OWNER_TRANSFERRED,
                         update.ownerTransferred,
                     )
+                    // The regular ENTER result is unchanged. A client may retain a pending
+                    // departure only on an explicit receipt for the same rule, group and owner.
+                    if (update.sameOwnerEnter &&
+                        request.getLong(RuleContract.KEY_GROUP_VERSION, -1L) == group.version &&
+                        request.getLong(RuleContract.KEY_PROTECTION_MODE_GENERATION, -1L) ==
+                            settings.protectionModeGeneration &&
+                        request.getLong(RuleContract.KEY_VERSION, -1L) == ruleRepository.getRule(packageName).version
+                    ) putBoolean(RuleContract.KEY_GROUP_SESSION_SAME_OWNER_ENTER, true)
                     putBoolean(
                         RuleContract.KEY_GROUP_SESSION_SEGMENT_ACCEPTED,
                         update.segmentAccepted,
@@ -1645,7 +1726,10 @@ class RuleProvider : ContentProvider() {
             RuleContract.METHOD_CREATE_PARENT_AUTH_CHALLENGE -> {
                 val packageName = arg.orEmpty()
                 if (!PackageNamePolicy.isValid(packageName)) return denied("invalid_package")
-                val ownRequest = Binder.getCallingUid() == Process.myUid()
+                val callerUid = Binder.getCallingUid()
+                val ownRequest = callerUid == Process.myUid()
+                val taskEntry = extras?.getBoolean(RuleContract.KEY_PARENT_AUTH_TASK_ENTRY) == true
+                if (ownRequest && taskEntry) return denied("invalid_task_entry")
                 if (!ownRequest && !isCallerAllowed(packageName)) {
                     return denied("caller_mismatch")
                 }
@@ -1688,7 +1772,37 @@ class RuleProvider : ContentProvider() {
                 }
                 val token = generateBreakSessionToken()
                 val runtimeIdentity = runtimeToken(ruleRepository, packageName, sessionId)
-                val runtime = controlRuntime.claim(runtimeIdentity, incidentId, SystemClock.elapsedRealtime())
+                val fromVisibleRestriction = extras?.containsKey(RuleContract.KEY_PARENT_RESTRICTION_PAGE_PROOF) == true
+                val runtime = if (fromVisibleRestriction && extras != null) {
+                    val proof = extras.getString(RuleContract.KEY_PARENT_RESTRICTION_PAGE_PROOF).orEmpty()
+                    val pageIncident = extras.getString(RuleContract.KEY_PARENT_RESTRICTION_PAGE_INCIDENT).orEmpty()
+                    if (!ownRequest || runtimeIdentity.protectionMode != ProtectionMode.XPOSED ||
+                        runtimeIdentity.ruleVersion != identity.ruleVersion ||
+                        runtimeIdentity.groupVersion != identity.groupVersion ||
+                        runtimeIdentity.modeGeneration != identity.protectionModeGeneration ||
+                        proof.length != 36 || !isValidRestrictionUiIncident(pageIncident) ||
+                        !com.liuml.apptimelimiter.LimitBlockActivity.matchesParentRestrictionPage(
+                            proof, runtimeIdentity, pageIncident,
+                        )
+                    ) return denied("parent_restriction_page_unconfirmed")
+                    val checkedAt = SystemClock.elapsedRealtime()
+                    val pageOwner = controlRuntime.read(runtimeIdentity, checkedAt)
+                        ?.takeIf { it.incident == pageIncident }
+                        ?: return denied("parent_restriction_owner_changed")
+                    if (pageOwner.state == ControlRuntimeState.OVERRIDE_PENDING) {
+                        // This CREATE is already serialized with activation and challenge completion.
+                        // Check the package scope, even if a grant is tied to a different session.
+                        val allowance = ParentAuthStore.hasPackageAllowance(packageName, runtimeIdentity.ruleVersion,
+                            runtimeIdentity.groupVersion, runtimeIdentity.modeGeneration, checkedAt, requireConfirmedEnd = true)
+                        if (allowance != false) return denied("parent_allowance_not_ended")
+                        if (!controlRuntime.transition(runtimeIdentity, pageIncident,
+                                ControlRuntimeState.EXECUTING_RESTRICTION, checkedAt) ||
+                            !controlRuntime.transition(runtimeIdentity, pageIncident,
+                                ControlRuntimeState.RESTRICTION_VISIBLE, checkedAt)
+                        ) return denied("runtime_auth_transition_failed")
+                    }
+                    pageOwner
+                } else controlRuntime.claim(runtimeIdentity, incidentId, SystemClock.elapsedRealtime())
                     ?: return denied("control_session_owned")
                 if (!controlRuntime.transition(runtimeIdentity, runtime.incident,
                         ControlRuntimeState.WAITING_PARENT_AUTH, SystemClock.elapsedRealtime())) {
@@ -1696,12 +1810,15 @@ class RuleProvider : ContentProvider() {
                         "PARENT_AUTH_TRANSITION_REJECTED", "state=${runtime.state.name}; sameIncident=${runtime.incident == incidentId}")
                     return denied("runtime_auth_transition_failed")
                 }
+                if (fromVisibleRestriction && runtimeToken(ruleRepository, packageName, sessionId) != runtimeIdentity)
+                    return denied(RuleContract.REASON_STALE_CONTROL_IDENTITY)
                 val challenge = ParentAuthStore.issue(
                     token = token,
                     identity = identity,
                     incidentId = runtime.incident,
                     reason = reason,
                     nowMillis = nowMillis,
+                    taskCallerUid = callerUid.takeIf { taskEntry },
                 )
                 diagnosticParentAuth(
                     appContext,
@@ -1721,7 +1838,30 @@ class RuleProvider : ContentProvider() {
                 if (Binder.getCallingUid() != Process.myUid()) return denied()
                 val token = extras?.getString(RuleContract.KEY_PARENT_AUTH_TOKEN)
                     .orEmpty().take(MAX_BREAK_SESSION_TOKEN_LENGTH)
-                val challenge = ParentAuthStore.consumeForUi(token, System.currentTimeMillis())
+                // Only the manager PIN Activity can submit provenance it obtained from Android.
+                val taskCaller = if (extras?.getBoolean(RuleContract.KEY_PARENT_AUTH_TASK_ENTRY) == true) {
+                    val callerPackage = extras.getString(RuleContract.KEY_PARENT_AUTH_TASK_CALLER_PACKAGE)
+                        ?.takeIf(PackageNamePolicy::isValid) ?: return denied("task_entry_caller_invalid")
+                    val uid = extras.getInt(RuleContract.KEY_PARENT_AUTH_TASK_CALLER_UID, -1)
+                    if (uid < 0 || uid == Process.myUid()) return denied("task_entry_caller_invalid")
+                    com.liuml.apptimelimiter.security.ParentAuthTaskEntryPolicy.Caller(callerPackage, uid)
+                } else null
+                val challenge = ParentAuthStore.consumeForUi(token, System.currentTimeMillis(), taskCaller) { pending ->
+                    val identity = pending.identity
+                    val nowElapsed = SystemClock.elapsedRealtime()
+                    val settings = ruleRepository.getGlobalSettings()
+                    val runtime = controlRuntime.read(
+                        runtimeToken(ruleRepository, identity.packageName, identity.processSessionId), nowElapsed,
+                    )
+                    nowElapsed in pending.createdAtElapsedMillis until pending.expiresAtElapsedMillis &&
+                        !settings.protectionMode.usesNonRoot && settings.childLockEnabled &&
+                        ChildLockRepository(appContext).isEnabled() &&
+                        settings.protectionModeGeneration == identity.protectionModeGeneration &&
+                        isConfiguredPackage(ruleRepository, identity.packageName) &&
+                        ruleRepository.getRule(identity.packageName).version == identity.ruleVersion &&
+                        (ruleRepository.groupForPackage(identity.packageName)?.version ?: 0L) == identity.groupVersion &&
+                        runtime?.incident == pending.incidentId && runtime.state == ControlRuntimeState.WAITING_PARENT_AUTH
+                }
                     ?: return denied()
                 Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, true)
@@ -1844,23 +1984,38 @@ class RuleProvider : ContentProvider() {
                 val activation = method == RuleContract.METHOD_ACTIVATE_PARENT_OVERRIDE
                 val runtimeToken = runtimeToken(ruleRepository, packageName, identity.processSessionId)
                 val record = controlRuntime.read(runtimeToken, nowElapsedMillis)
+                val expectedBinding = if (extras?.containsKey(RuleContract.KEY_PARENT_ACTIVATION_BINDING) == true) {
+                    extras.getString(RuleContract.KEY_PARENT_ACTIVATION_BINDING)
+                        ?.takeIf { it.length == 36 && !ownRequest } ?: return denied("parent_pending_mismatch")
+                } else null
+                val existing = ParentAuthStore.getOverride(identity, interactive, System.currentTimeMillis(), nowElapsedMillis)
+                if (expectedBinding != null) {
+                    val reservation = ParentAuthStore.pendingOverride(identity, nowElapsedMillis)
+                        ?.takeIf { record?.state == ControlRuntimeState.OVERRIDE_PENDING }
+                    val allowance = if (activation) reservation ?: existing else existing
+                    // Provider dispatch holds the parent authority monitor and SQLite transaction
+                    // through this comparison, the runtime transition and quota activation.
+                    if (allowance == null || allowance.identity != identity || allowance.activationBinding != expectedBinding)
+                        return denied("parent_pending_mismatch")
+                    if (activation && existing != null &&
+                        foregroundEvidenceFailure(appContext, packageName, ownRequest, extras) != null)
+                        return denied("parent_foreground_unconfirmed")
+                }
+                var activationFailure: String? = null
                 val parentOverride = if (activation) {
-                    val existing = ParentAuthStore.getOverride(identity, interactive, System.currentTimeMillis(), nowElapsedMillis)
                     if (existing != null) existing else {
-                        if (!interactive || !hasForegroundEvidence(appContext, packageName, ownRequest, extras)) null else {
+                        activationFailure = if (!interactive) "screen_unconfirmed"
+                            else foregroundEvidenceFailure(appContext, packageName, ownRequest, extras)
+                        if (activationFailure != null) null else {
                             if (record == null || record.state !in setOf(ControlRuntimeState.OVERRIDE_PENDING, ControlRuntimeState.OVERRIDE_ACTIVE)) return denied("inactive_control_session")
+                            val activationNow = if (expectedBinding != null) SystemClock.elapsedRealtime() else nowElapsedMillis
                             // Gate, fixed deadline, quota and outbox commit together at the Provider boundary.
-                            if (!controlRuntime.transition(runtimeToken, record.incident, ControlRuntimeState.OVERRIDE_ACTIVE, nowElapsedMillis)) return denied("runtime_persist_failed")
-                            ParentAuthStore.activateOverride(identity, interactive, nowElapsedMillis, foregroundVerified = true)
+                            if (!controlRuntime.transition(runtimeToken, record.incident, ControlRuntimeState.OVERRIDE_ACTIVE, activationNow)) return denied("runtime_persist_failed")
+                            ParentAuthStore.activateOverride(identity, interactive, activationNow, foregroundVerified = true)
                                 ?: return denied("parent_activation_failed")
                         }
                     }
-                } else ParentAuthStore.getOverride(
-                    identity = identity,
-                    screenInteractive = interactive,
-                    nowMillis = System.currentTimeMillis(),
-                    nowElapsedMillis = nowElapsedMillis,
-                )
+                } else existing
                 Bundle().apply {
                     putBoolean(RuleContract.KEY_OK, true)
                     putBoolean(
@@ -1870,8 +2025,14 @@ class RuleProvider : ContentProvider() {
                     val pending = ParentAuthStore.pendingOverride(identity, nowElapsedMillis)
                         ?.takeIf { record?.state in setOf(ControlRuntimeState.OVERRIDE_PENDING, ControlRuntimeState.OVERRIDE_ACTIVE) }
                     putBoolean(RuleContract.KEY_PARENT_OVERRIDE_PENDING, pending != null)
+                    if (pending != null) activationFailure?.let { putString(RuleContract.KEY_MESSAGE, it) }
                     putLong("parent_pending_created_elapsed_ms", pending?.grantedAtElapsedMillis ?: 0L)
+                    if (!ownRequest && pending != null && pending.activationBinding.isNotBlank()) {
+                        putString(RuleContract.KEY_PARENT_ACTIVATION_BINDING, pending.activationBinding)
+                        putLong(RuleContract.KEY_PARENT_PENDING_DEADLINE, pending.expiresAtElapsedMillis)
+                    }
                     parentOverride?.let {
+                        if (expectedBinding != null) putString(RuleContract.KEY_PARENT_ACTIVATION_BINDING, it.activationBinding)
                         putLong(
                             RuleContract.KEY_PARENT_OVERRIDE_GRANTED_AT_ELAPSED_MS,
                             it.grantedAtElapsedMillis,
@@ -1950,7 +2111,8 @@ class RuleProvider : ContentProvider() {
                 Bundle().apply { putBoolean(RuleContract.KEY_OK, true) }
             }
 
-            RuleContract.METHOD_RECORD_USAGE -> {
+            RuleContract.METHOD_RECORD_USAGE,
+            RuleContract.METHOD_RECORD_USAGE_BATCH -> {
                 val packageName = arg.orEmpty()
                 if (!isCallerAllowed(packageName)) return denied()
                 if (!isConfiguredPackage(ruleRepository, packageName)) return denied()
@@ -1972,39 +2134,66 @@ class RuleProvider : ContentProvider() {
                         trustedManagerRequest = Binder.getCallingUid() == Process.myUid(),
                     )
                 ) return denied()
-                val persisted = UsageStatsRepository(appContext).record(
-                    packageName = packageName,
-                    durationMillis = if (durationAllowed) {
+                val durationMillis = if (durationAllowed) {
                         (extras?.getLong(RuleContract.KEY_DURATION_MS, 0L) ?: 0L)
                             .coerceIn(0L, MAX_REPORTED_DURATION_MS)
                     } else {
                         0L
-                    },
-                    launchIncrement = if (settings.usageStatsEnabled) {
+                    }
+                val launchIncrement = if (settings.usageStatsEnabled) {
                         (extras?.getInt(RuleContract.KEY_LAUNCH_INCREMENT, 0) ?: 0)
                             .coerceIn(0, MAX_COUNTER_INCREMENT)
                     } else {
                         0
-                    },
-                    limitHitIncrement = if (settings.usageStatsEnabled) {
+                    }
+                val limitHitIncrement = if (settings.usageStatsEnabled) {
                         extras?.getInt(
                             RuleContract.KEY_LIMIT_HIT_INCREMENT,
                             0,
                         )?.coerceIn(0, MAX_COUNTER_INCREMENT) ?: 0
                     } else {
                         0
-                    },
-                    reminderIncrement = if (settings.usageStatsEnabled) {
+                    }
+                val reminderIncrement = if (settings.usageStatsEnabled) {
                         extras?.getInt(RuleContract.KEY_REMINDER_INCREMENT, 0)
                             ?.coerceIn(0, 1) ?: 0
                     } else {
                         0
-                    },
-                    hookVersionCode = hookVersionCode,
-                    hookModeGeneration = extras?.getLong(
+                    }
+                val hookModeGeneration = extras?.getLong(
                         RuleContract.KEY_HOOK_MODE_GENERATION,
                         0L,
-                    )?.coerceAtLeast(0L) ?: 0L,
+                    )?.coerceAtLeast(0L) ?: 0L
+                val usageRepository = UsageStatsRepository(appContext)
+                if (method == RuleContract.METHOD_RECORD_USAGE_BATCH) {
+                    if (extras == null || extras.getInt(RuleContract.KEY_USAGE_BATCH_PROTOCOL) != 1 ||
+                        extras.containsKey(RuleContract.KEY_USAGE_EVENT_ID)
+                    ) return denied("invalid_usage_batch_protocol")
+                    val stream = extras.getString(RuleContract.KEY_USAGE_BATCH_STREAM).orEmpty()
+                    val sequence = extras.getLong(RuleContract.KEY_USAGE_BATCH_SEQUENCE)
+                    val result = usageRepository.recordUsageBatch(
+                        packageName, extras.getString(RuleContract.KEY_DAY_TOKEN).orEmpty(),
+                        stream, sequence, durationMillis, launchIncrement, limitHitIncrement,
+                        reminderIncrement,
+                    )
+                    return Bundle().apply {
+                        putBoolean(RuleContract.KEY_OK, result.settlesDelivery)
+                        putInt(RuleContract.KEY_USAGE_BATCH_PROTOCOL, 1)
+                        putString(RuleContract.KEY_DAY_TOKEN, extras.getString(RuleContract.KEY_DAY_TOKEN))
+                        putString(RuleContract.KEY_USAGE_BATCH_STREAM, stream)
+                        putLong(RuleContract.KEY_USAGE_BATCH_SEQUENCE, sequence)
+                        putString(RuleContract.KEY_USAGE_BATCH_STATUS, result.status.name)
+                        result.retentionFloor?.let { putLong(RuleContract.KEY_USAGE_BATCH_RETENTION_FLOOR, it) }
+                    }
+                }
+                val persisted = usageRepository.record(
+                    packageName = packageName,
+                    durationMillis = durationMillis,
+                    launchIncrement = launchIncrement,
+                    limitHitIncrement = limitHitIncrement,
+                    reminderIncrement = reminderIncrement,
+                    hookVersionCode = hookVersionCode,
+                    hookModeGeneration = hookModeGeneration,
                     dayToken = extras?.getString(RuleContract.KEY_DAY_TOKEN),
                     eventId = extras?.getString(RuleContract.KEY_USAGE_EVENT_ID),
                 )
@@ -2063,15 +2252,32 @@ class RuleProvider : ContentProvider() {
                     RuleContract.KEY_HOOK_MODE_GENERATION,
                     0L,
                 ).coerceAtLeast(0L)
+                val negotiated = extras.containsKey(RuleContract.KEY_USAGE_BATCH_PROTOCOL)
+                if (negotiated) {
+                    if (extras.getInt(RuleContract.KEY_USAGE_BATCH_PROTOCOL) != 1 ||
+                        !extras.containsKey(RuleContract.KEY_HOOK_MODE_GENERATION)
+                    ) return denied("invalid_hook_protocol")
+                    val settings = ruleRepository.getGlobalSettings()
+                    if (!com.liuml.apptimelimiter.statistics.UsageReportStreamPolicy.acceptsLiveHeartbeat(
+                            settings.protectionMode, settings.protectionModeGeneration, modeGeneration)
+                    ) return denied("stale_hook_status")
+                }
                 val persisted = UsageStatsRepository(appContext).recordHookHeartbeat(
                     packageName = packageName,
                     hookVersionCode = hookVersionCode,
                     hookModeGeneration = modeGeneration,
+                    preserveNewerGeneration = negotiated,
                 )
                 if (persisted) {
                     appContext.contentResolver.notifyChange(RuleContract.HOOK_STATUS_URI, null)
                 }
-                Bundle().apply { putBoolean(RuleContract.KEY_OK, persisted) }
+                Bundle().apply {
+                    putBoolean(RuleContract.KEY_OK, persisted)
+                    if (persisted && negotiated) {
+                        putInt(RuleContract.KEY_HOOK_STATUS_ACK_PROTOCOL, 1)
+                        putLong(RuleContract.KEY_HOOK_MODE_GENERATION, modeGeneration)
+                    }
+                }
             }
 
             RuleContract.METHOD_VIBRATE_WARNING -> {
@@ -2545,12 +2751,12 @@ class RuleProvider : ContentProvider() {
                     }
                 }.getOrNull()
                 val module = if (settings.usageStatsEnabled) runCatching {
-                    UsageStatsRepository(ctx).summariesToday(packages).associateBy { it.packageName }
+                    UsageStatsRepository(ctx).controlDurationsToday(packages)
                 }.getOrNull() else null
                 if (system == null && module == null) return snapshot(0).copy(usageUnavailable = true).copy(usageUnavailable = true)
                 val used = GroupUsagePolicy.authoritativeTotalMillis(
                     packages, system.orEmpty().mapValues { it.value.durationMillis },
-                    module.orEmpty().mapValues { it.value.durationMillis },
+                    module.orEmpty(),
                 )
                 val limit = group?.dailyLimitSeconds ?: rule.effectiveDailyLimitSeconds
                 val left = (limit.coerceIn(0L, Long.MAX_VALUE / 1_000L) * 1_000L - used).coerceAtLeast(0L)
@@ -2577,9 +2783,47 @@ class RuleProvider : ContentProvider() {
         }
     }
 
+    private fun hasSharedHookExtension(repository: RuleRepository, pkg: String): Boolean =
+        repository.getGlobalSettings().protectionMode == ProtectionMode.XPOSED &&
+            repository.groupForPackage(pkg)?.perLaunchEnabled == true
+
+    private fun managerSharedExtensionPage(
+        repository: RuleRepository, pkg: String, process: String, incident: String, round: String, extras: Bundle?,
+    ): SharedExtensionPageProof? {
+        val stamp = extras?.getString(RuleContract.KEY_EXTENSION_MANAGER_PRESENTATION).orEmpty()
+        if (stamp.isBlank()) return null
+        return verifiedSharedExtensionPageProof(repository, pkg, process, incident, round)?.takeIf { it.stamp == stamp }
+    }
+
+    private fun verifiedSharedExtensionPageProof(
+        repository: RuleRepository, pkg: String, process: String, incident: String, round: String,
+    ): SharedExtensionPageProof? {
+        val page = LimitBlockActivity.verifiedSharedPage(pkg) ?: return null
+        if (!page.authorizes(pkg, process, incident, round, repository.extensionAuthorityIdentity(pkg))) return null
+        return page.takeIf {
+            controlRuntime.read(runtimeToken(repository, pkg, process), SystemClock.elapsedRealtime())
+                ?.let { it.state == ControlRuntimeState.RESTRICTION_VISIBLE && it.incident == incident } == true
+        }
+    }
+
+    private fun sharedFailureReason(failure: Throwable): String = when (failure.message) {
+        "extension_owner_changed" -> "opportunity_owner_changed"
+        "extension_authority_changed" -> "authority_changed"
+        "extension_session_changed" -> "round_or_boot_changed"
+        else -> "storage_or_query_unavailable"
+    }
+
+    private fun sharedExtensionRejection(ctx: Context, pkg: String, operation: String, reason: String) {
+        DiagnosticsRepository(ctx).appendRateLimited(
+            "INFO", pkg, "SHARED_EXTENSION_REJECTED", "$operation|$reason",
+            "action=$operation; reason=$reason", windowMillis = 15_000L,
+        )
+    }
+
     private fun claimExtensionOpportunity(
         ctx: Context, repository: RuleRepository, pkg: String, extras: Bundle,
-        usageSession: String? = null, managerWarning: Boolean = false, isVisibleSession: () -> Boolean = { true },
+        usageSession: String? = null, managerWarning: Boolean = false, managerRestriction: Boolean = false,
+        isVisibleSession: () -> Boolean = { true },
     ): Bundle {
         val session = extras.getString(RuleContract.KEY_EXTENSION_SESSION_ID).orEmpty()
         val request = extras.getString(RuleContract.KEY_EXTENSION_REQUEST_ID).orEmpty()
@@ -2599,9 +2843,13 @@ class RuleProvider : ContentProvider() {
         val boot = Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, -1)
         fun findReceipt() = runCatching { repository.opportunityReceipt(pkg, session, day, request, boot) }.getOrNull()
         if (repository.preOpenExtensionDenied(pkg, session)) return denied("extension_opportunity_unavailable")
-        findReceipt()?.let { return receiptBundle(it) }
+        val sharedManager = managerRestriction && hasSharedHookExtension(repository, pkg)
+        if (!sharedManager) findReceipt()?.let { return receiptBundle(it) }
         if (day != LocalDate.now().toString()) return denied("invalid_day_token")
-        if (!isVisibleSession()) return denied("stale_session")
+        if (!isVisibleSession()) {
+            if (sharedManager) sharedExtensionRejection(ctx, pkg, "claim", "runtime_not_visible")
+            return denied("stale_session")
+        }
         val version = extras.getInt(RuleContract.KEY_EXTENSION_FLOW_VERSION)
         val localChoice = version == RuleContract.EXTENSION_FLOW_VERSION_LOCAL
         val untimed = localChoice || version == RuleContract.EXTENSION_FLOW_VERSION_UNTIMED
@@ -2610,6 +2858,19 @@ class RuleProvider : ContentProvider() {
         if (untimed && (!validExtensionIdentifier(processSession, 160) || !validExtensionIdentifier(incident, 240)))
             return denied("missing_control_identity")
         val owner = if (untimed) RuleRepository.OpportunityOwner(pkg, processSession, incident) else null
+        val managerPageProof = if (sharedManager && untimed && usageSession == processSession)
+            managerSharedExtensionPage(repository, pkg, processSession, incident, session, extras) else null
+        if (sharedManager) {
+            if (managerPageProof == null) {
+                sharedExtensionRejection(ctx, pkg, "claim", "manager_presentation_changed")
+                return denied("stale_session")
+            }
+            findReceipt()?.let { return receiptBundle(it) }
+            if (managerPageProof.independent?.claimIsCurrent(request, SystemClock.elapsedRealtime()) == false) {
+                sharedExtensionRejection(ctx, pkg, "claim", "original_task_proof_expired")
+                return denied("stale_session")
+            }
+        }
         val minutes = extras.getInt(RuleContract.KEY_EXTENSION_MINUTES, 0)
         val confirmed = extras.getLong(RuleContract.KEY_EXTENSION_CONFIRMED_ELAPSED, 0L)
         val warningOpened = extras.getLong(RuleContract.KEY_EXTENSION_WARNING_OPENED_AT, 0L)
@@ -2643,23 +2904,42 @@ class RuleProvider : ContentProvider() {
                 if (!admitted) return denied("daily_launch_admission_unavailable")
             }
         }
-        if (authority.groupUsagePending) return denied("group_usage_pending")
+        if (authority.groupUsagePending) {
+            if (sharedManager) sharedExtensionRejection(ctx, pkg, "claim", "usage_unavailable")
+            return denied("group_usage_pending")
+        }
         if (early && minutes > authority.maxMinutes && authority.maxMinutes > 0) {
             return denied("extension_cap_changed").apply {
                 putInt(RuleContract.KEY_EXTENSION_MAX_MINUTES, authority.maxMinutes)
             }
         }
-        if (minutes !in 1..authority.maxMinutes || confirmed <= 0L) return denied("extension_opportunity_unavailable")
+        if (minutes !in 1..authority.maxMinutes || confirmed <= 0L) {
+            if (sharedManager) sharedExtensionRejection(ctx, pkg, "claim", "authority_or_confirmation_rejected")
+            return denied("extension_opportunity_unavailable")
+        }
         val claim = runCatching {
             repository.claimExtension(
                 pkg, day, session, request, RuleRepository.OpportunityClaim(
                     minutes, confirmed, authority.maxMinutes, authority.boot, authority.identity, usageSession, owner, localChoice,
                     ordinaryRemainingMillis,
                     extras.getLong(RuleContract.KEY_EXTENSION_ENTRY_OPENED_AT),
+                    managerPageRequired = sharedManager,
+                    managerPageProof = managerPageProof,
                 ),
             )
-        }.getOrNull() ?: return denied("extension_quota_persist_failed")
-        if (!claim.allowed) return denied("extension_opportunity_unavailable")
+        }.getOrElse { failure ->
+            if (sharedManager) sharedExtensionRejection(ctx, pkg, "claim",
+                (failure as? SharedExtensionRejected)?.reason ?: sharedFailureReason(failure))
+            return denied(when {
+                failure is SharedExtensionRejected && sharedManager -> "stale_session"
+                failure is SharedExtensionRejected -> "extension_opportunity_unavailable"
+                else -> "extension_quota_persist_failed"
+            })
+        }
+        if (!claim.allowed) {
+            if (sharedManager) sharedExtensionRejection(ctx, pkg, "claim", "opportunity_or_quota_rejected")
+            return denied("extension_opportunity_unavailable")
+        }
         return findReceipt()?.let(::receiptBundle) ?: denied("extension_receipt_unavailable")
     }
 
@@ -2697,7 +2977,7 @@ class RuleProvider : ContentProvider() {
                     .takeIf { it.keys.containsAll(tracked) } else null
             }.getOrNull() else null
             val moduleUsage = if (groupedDaily == null && settings.usageStatsEnabled) runCatching {
-                UsageStatsRepository(ctx).summariesToday(tracked).associateBy { it.packageName }
+                UsageStatsRepository(ctx).controlUsageForDay(tracked, LocalDate.now())
             }.getOrNull() else null
             val used = if (groupUsage != null) groupUsage.lowerBoundMillis.takeIf { groupUsage.complete }
             else if (systemUsage == null && moduleUsage == null) null else GroupUsagePolicy.authoritativeTotalMillis(

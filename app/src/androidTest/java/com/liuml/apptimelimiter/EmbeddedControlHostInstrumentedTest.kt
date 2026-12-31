@@ -1,10 +1,16 @@
 package com.liuml.apptimelimiter
 
 import android.os.SystemClock
+import android.view.View
+import android.widget.FrameLayout
+import androidx.core.graphics.Insets
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.liuml.apptimelimiter.xposed.EmbeddedControlTestActivity
+import com.liuml.apptimelimiter.ui.WindowRestrictionPanel
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -86,6 +92,64 @@ class EmbeddedControlHostInstrumentedTest {
                 assertNull(container?.parent)
                 assertFalse(it.panelIsAttached())
             }
+        }
+    }
+
+    @Test fun targetConsumptionDoesNotHideInsetsAndFittedMountDoesNotDoublePad() {
+        ActivityScenario.launch(EmbeddedControlTestActivity::class.java).use { scenario ->
+            var panel: WindowRestrictionPanel? = null
+            var safe = Insets.NONE
+            var host: View? = null
+            var fullPadding: List<Int>? = null
+            fun padding() = checkNotNull(panel).content.let {
+                listOf(it.paddingLeft, it.paddingTop, it.paddingRight, it.paddingBottom)
+            }
+            scenario.onActivity { panel = it.mountRestrictionForInsets() }
+            await(scenario) {
+                val current = panel ?: return@await false
+                val insets = ViewCompat.getRootWindowInsets(it.window.decorView) ?: return@await false
+                safe = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
+                        WindowInsetsCompat.Type.systemGestures() or WindowInsetsCompat.Type.ime(),
+                )
+                val decorPosition = IntArray(2)
+                val panelPosition = IntArray(2)
+                val exitPosition = IntArray(2)
+                val titlePosition = IntArray(2)
+                it.window.decorView.getLocationOnScreen(decorPosition)
+                current.getLocationOnScreen(panelPosition)
+                current.exitButton.getLocationOnScreen(exitPosition)
+                current.content.statusView.getLocationOnScreen(titlePosition)
+                val exitBottom = exitPosition[1] + current.exitButton.height
+                safe.top > 0 && safe.bottom > 0 &&
+                    panelPosition[1] == decorPosition[1] &&
+                    current.content.paddingTop > safe.top && current.content.paddingBottom > safe.bottom &&
+                    current.exitButton.height > 0 &&
+                    titlePosition[1] >= decorPosition[1] + safe.top &&
+                    exitBottom <= decorPosition[1] + it.window.decorView.height - safe.bottom
+            }
+            scenario.onActivity {
+                val current = checkNotNull(panel)
+                host = current.parent as View
+                fullPadding = padding()
+                val fitted = FrameLayout.LayoutParams(-1, -1).apply {
+                    setMargins(safe.left, safe.top, safe.right, safe.bottom)
+                }
+                current.layoutParams = fitted
+            }
+            val rawEdges = listOf(safe.left, safe.top, safe.right, safe.bottom)
+            val basePadding = checkNotNull(fullPadding).zip(rawEdges) { p, edge -> p - edge }
+            await(scenario) { padding() == basePadding }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            await(scenario) { padding() == basePadding }
+            scenario.onActivity {
+                val current = checkNotNull(panel)
+                assertSame(host, current.parent)
+                assertEquals(0, it.fallbackCount)
+                current.layoutParams = FrameLayout.LayoutParams(-1, -1)
+            }
+            await(scenario) { padding() == fullPadding }
         }
     }
 

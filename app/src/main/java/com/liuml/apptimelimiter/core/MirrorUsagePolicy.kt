@@ -89,9 +89,8 @@ object MirrorUsagePolicy {
     /**
      * One line of usage context for the degraded prompt.
      *
-     * `dailyLimitMillis == null` means the figure is a group total: the mirror only carries the
-     * module's own measurement there, so it is partial and must be shown as "used" only, never as
-     * "remaining".
+     * A daily limit is only shown when a positive personal limit is supplied. Group totals may
+     * be partial, so they must be shown as "used" only, never as "remaining".
      */
     fun summaryText(
         english: Boolean,
@@ -113,12 +112,14 @@ object MirrorUsagePolicy {
                 else -> "今日已用 $usedText。"
             }
         }
-        val limitLine = if (english) "Daily limit: $limitText. " else "每日上限：$limitText。"
-        return if (english) {
-            "$limitLine Usage tracking is temporarily unavailable. Pick how long this session may last."
+        val unavailableText = if (english) {
+            "Usage tracking is temporarily unavailable. Pick how long this session may last."
         } else {
-            "$limitLine 暂时读不到用量。请选择本次可以使用多久。"
+            "暂时读不到用量。请选择本次可以使用多久。"
         }
+        if (limitText == null) return unavailableText
+        val limitLine = if (english) "Daily limit: $limitText. " else "每日上限：$limitText。"
+        return "$limitLine $unavailableText"
     }
 
     private fun formatMinutes(millis: Long): String {

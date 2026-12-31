@@ -1,5 +1,6 @@
 package com.liuml.apptimelimiter
 
+import android.view.KeyEvent
 import android.view.View
 import android.os.SystemClock
 import android.os.Handler
@@ -9,6 +10,7 @@ import android.widget.Button
 import android.widget.SeekBar
 import android.widget.TextView
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.core.view.ViewCompat
 import androidx.test.core.app.ActivityScenario
 import com.liuml.apptimelimiter.xposed.EmbeddedControlTestActivity
 import com.liuml.apptimelimiter.ui.ExtensionChoiceFlow
@@ -44,8 +46,8 @@ class ExtensionChoicePanelInstrumentedTest {
             panel.configureExtensionChoice({}, {}, {}, {})
             panel.setRestrictionDetails("冷却结束后重新检查额度")
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(10, 7))
-            val selection = panel.content.body.getChildAt(0) as ViewGroup
-            val slider = selection.getChildAt(1) as SeekBar
+            val selection = panel.extensionSelection()
+            val slider = selection.descendants().filterIsInstance<SeekBar>().single()
             val width = View.MeasureSpec.makeMeasureSpec(720, View.MeasureSpec.EXACTLY)
             val height = View.MeasureSpec.makeMeasureSpec(1_280, View.MeasureSpec.EXACTLY)
             fun layout() {
@@ -56,14 +58,15 @@ class ExtensionChoicePanelInstrumentedTest {
             panel.setUsageLines(listOf("规则：个人", "今日已用：74分25秒", "额度剩余：0分0秒"))
             layout()
             val sliderTop = selection.top + slider.top
-            val details = panel.content.body.getChildAt(3)
+            val details = panel.content.body.descendants().filterIsInstance<TextView>()
+                .single { it.text.toString() == "展开限制详情" }
             val detailsTop = details.top
 
             panel.setUsageLines(listOf("规则：个人"))
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(10, 7))
             layout()
-            assertSame(selection, panel.content.body.getChildAt(0))
-            assertSame(slider, selection.getChildAt(1))
+            assertSame(selection, panel.extensionSelection())
+            assertSame(slider, selection.descendants().filterIsInstance<SeekBar>().single())
             assertEquals(7, slider.progress)
             assertEquals(sliderTop, selection.top + slider.top)
             assertEquals(detailsTop, details.top)
@@ -87,7 +90,7 @@ class ExtensionChoicePanelInstrumentedTest {
             panel.configureExtensionChoice({}, {}, {}, {})
             for (minutes in 1..30) {
                 panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(30, minutes))
-                assertTrue("Extend $minutes min" in panel.content.body.visibleTexts())
+                assertTrue("Extend by $minutes min" in panel.extensionSelection().visibleTexts())
             }
         }
     }
@@ -101,11 +104,10 @@ class ExtensionChoicePanelInstrumentedTest {
             panel.configureExtensionChoice({ opened++ }, {}, {}, {})
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry())
-            val button = panel.content.headerActions.getChildAt(0) as Button
+            val button = requireNotNull(panel.extensionEntryButton)
             assertEquals(View.VISIBLE, button.visibility)
-            assertEquals("延时", button.text.toString())
-            assertEquals(button.layoutParams.width, button.layoutParams.height)
-            assertTrue(button.layoutParams.width > 0)
+            assertEquals("选择延时", button.text.toString())
+            assertTrue(button.minimumHeight > 0)
             assertFalse(button.isClickable)
             button.performClick()
             assertEquals(0, opened)
@@ -116,7 +118,7 @@ class ExtensionChoicePanelInstrumentedTest {
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Checking)
             assertHiddenEntry(button)
-            assertTrue(panel.content.body.visibleTexts().any { it == "正在检查延时资格…" })
+            assertTrue(panel.extensionSelection().visibleTexts().any { it == "正在检查延时资格…" })
         }
     }
 
@@ -128,17 +130,17 @@ class ExtensionChoicePanelInstrumentedTest {
             panel.configureExtensionChoice({}, {}, {}, {})
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Checking)
-            val selection = panel.content.body.getChildAt(0) as ViewGroup
+            val selection = panel.extensionSelection()
             assertEquals(View.VISIBLE, selection.visibility)
             assertTrue(selection.visibleTexts().any { it.contains("Checking extension") })
-            val slider = selection.getChildAt(1) as SeekBar
+            val slider = selection.descendants().filterIsInstance<SeekBar>().single()
             assertEquals(View.GONE, slider.visibility)
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(maxMinutes = 6))
             assertEquals(View.VISIBLE, slider.visibility)
             assertEquals(1, slider.progress)
             assertEquals(6, slider.max)
-            assertTrue("Extend 1 min" in selection.visibleTexts())
+            assertTrue("Extend by 1 min" in selection.visibleTexts())
             assertFalse(selection.visibleTexts().any { it.contains("left to confirm") })
 
             panel.renderExtensionChoice(ExtensionChoiceControls.State.Hidden)
@@ -164,7 +166,7 @@ class ExtensionChoicePanelInstrumentedTest {
             awaitEntry(scenario, choice)
             scenario.onActivity {
                 Handler(Looper.getMainLooper()).postDelayed({
-                    val entry = panel.content.headerActions.getChildAt(0)
+                    val entry = requireNotNull(panel.extensionEntryButton)
                     entry.performClick()
                     entry.performClick()
                     opened.countDown()
@@ -173,14 +175,14 @@ class ExtensionChoicePanelInstrumentedTest {
             assertTrue(opened.await(6, TimeUnit.SECONDS))
             scenario.onActivity {
                 assertEquals(ExtensionOpportunity.Phase.CHOOSING, choice.state.phase)
-                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
+                assertHiddenEntry(requireNotNull(panel.extensionEntryButton))
                 flow.detach()
                 mount(it)
             }
             SystemClock.sleep(20_100L)
             scenario.onActivity {
-                val selection = panel.content.body.getChildAt(0) as ViewGroup
-                val confirm = (selection.getChildAt(2) as ViewGroup).getChildAt(1)
+                val selection = panel.extensionSelection()
+                val confirm = selection.descendants().filterIsInstance<Button>().single { it.text.startsWith("Extend") }
                 assertEquals(View.VISIBLE, selection.visibility)
                 confirm.performClick()
                 confirm.performClick()
@@ -203,8 +205,8 @@ class ExtensionChoicePanelInstrumentedTest {
                 val flow = ExtensionChoiceFlow(activity, "test", panel, "round", eligible = { eligible },
                     onConfirm = { confirmations++ }, onEnded = {}, requireWindowFocus = false, local = choice)
                 flow.refresh()
-                val selection = panel.content.body.getChildAt(0) as ViewGroup
-                val confirm = (selection.getChildAt(2) as ViewGroup).getChildAt(1)
+                val selection = panel.extensionSelection()
+                val confirm = selection.descendants().filterIsInstance<Button>().single { it.text.startsWith("Extend") }
                 confirm.performClick()
                 confirm.performClick()
                 val pending = requireNotNull(choice.confirmation)
@@ -254,9 +256,10 @@ class ExtensionChoicePanelInstrumentedTest {
         }
     }
 
-    @Test fun rebuiltEntryKeepsDeadlineAndExpiryLeavesPanelMounted() {
+    @Test fun rebuiltEntryKeepsDeadlineAndSameRoundExpiryLeavesPanelMounted() {
         ActivityScenario.launch(EmbeddedControlTestActivity::class.java).use { scenario ->
-            val choice = LocalExtensionChoice(6) { true }
+            var choice = LocalExtensionChoice(6) { true }
+            var expired = 0
             var ended = 0
             lateinit var flow: ExtensionChoiceFlow
             lateinit var panel: WindowRestrictionPanel
@@ -264,7 +267,8 @@ class ExtensionChoicePanelInstrumentedTest {
                 panel = WindowRestrictionPanel(activity, TargetUiPalette.resolve(activity), true, {}, {}, {})
                 activity.setContentView(panel)
                 flow = ExtensionChoiceFlow(activity, "test", panel, "round", eligible = { true },
-                    onConfirm = {}, onEnded = { ended++ }, requireWindowFocus = false, local = choice)
+                    onConfirm = {}, onEnded = { ended++ }, requireWindowFocus = false, local = choice,
+                    onEntryExpired = { expired++ })
                 flow.refresh()
             }
             scenario.onActivity(::mount)
@@ -279,15 +283,66 @@ class ExtensionChoicePanelInstrumentedTest {
             SystemClock.sleep((deadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L) + 150L)
             scenario.onActivity {
                 assertEquals(1, ended)
-                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
+                assertEquals(1, expired)
+                assertHiddenEntry(requireNotNull(panel.extensionEntryButton))
                 assertTrue(panel.isShown)
+                assertTrue("Extension offer expired" in panel.visibleTexts())
                 flow.detach()
                 mount(it)
-                assertHiddenEntry(panel.content.headerActions.getChildAt(0))
+                assertHiddenEntry(requireNotNull(panel.extensionEntryButton))
+                assertTrue("Extension offer expired" in panel.visibleTexts())
+                assertEquals(1, expired)
+                flow.detach()
+                choice = LocalExtensionChoice(6) { true }
+                mount(it)
+                assertFalse("Extension offer expired" in panel.visibleTexts())
                 flow.detach()
             }
         }
     }
+
+    @Test fun expiredEntryWithoutAnActionableFrameDoesNotClaimAnOfferWasShown() {
+        ActivityScenario.launch(EmbeddedControlTestActivity::class.java).use { scenario ->
+            scenario.onActivity { activity ->
+                val panel = WindowRestrictionPanel(activity, TargetUiPalette.resolve(activity), true, {}, {}, {})
+                val choice = LocalExtensionChoice(6) { true }.apply {
+                    state = ExtensionOpportunity(ExtensionOpportunity.Phase.ENTRY,
+                        SystemClock.elapsedRealtime() - 1L, untimedChoice = true)
+                }
+                activity.setContentView(panel)
+                var ended = 0
+                val flow = ExtensionChoiceFlow(activity, "test", panel, "round", eligible = { true },
+                    onConfirm = { error("Expired entry cannot be submitted") }, onEnded = { ended++ },
+                    requireWindowFocus = false, local = choice)
+                flow.refresh()
+                assertEquals(1, ended)
+                assertHiddenEntry(requireNotNull(panel.extensionEntryButton))
+                assertFalse("Extension offer expired" in panel.visibleTexts())
+            }
+        }
+    }
+
+    @Test fun extensionSeekBarReportsRangeAndKeyboardIncrementsByOneMinute() {
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val panel = WindowRestrictionPanel(context, TargetUiPalette.resolve(context), true, {}, {}, {})
+            var minutes = 0
+            panel.configureExtensionChoice({}, { minutes = it }, {}, {})
+            panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(30, 10))
+            val slider = panel.extensionSelection().descendants().filterIsInstance<SeekBar>().single()
+            assertEquals("Extension duration, 1 to 30 minutes", slider.contentDescription.toString())
+            assertEquals("10 minutes", ViewCompat.getStateDescription(slider).toString())
+            assertTrue(slider.onKeyDown(KeyEvent.KEYCODE_PLUS, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_PLUS)))
+            assertEquals(11, minutes)
+            assertEquals("11 minutes", ViewCompat.getStateDescription(slider).toString())
+        }
+    }
+
+    private fun WindowRestrictionPanel.extensionSelection(): ViewGroup =
+        descendants().filterIsInstance<SeekBar>().single().parent as ViewGroup
+
+    private fun View.descendants(): List<View> =
+        listOf(this) + if (this is ViewGroup) (0 until childCount).flatMap { getChildAt(it).descendants() } else emptyList()
 
     private fun awaitEntry(scenario: ActivityScenario<EmbeddedControlTestActivity>, choice: LocalExtensionChoice) {
         val deadline = SystemClock.elapsedRealtime() + 3_000L

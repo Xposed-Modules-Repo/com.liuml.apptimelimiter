@@ -36,7 +36,7 @@ class ProtectionStatusPolicyTest {
     }
 
     @Test
-    fun `direct scope is healthy without starting target app`() {
+    fun `direct scope is ready but still awaits a running target`() {
         val result = resolve(
             managedHookState = ManagedAppHookState.IN_SCOPE_IDLE,
             hookVersionCode = 35,
@@ -44,8 +44,36 @@ class ProtectionStatusPolicyTest {
         )
         assertEquals(HookVerificationState.IN_SCOPE_IDLE, result.hookState)
         assertEquals(ProtectionProductMessage.LSPOSED_SCOPE_READY, result.message)
-        assertEquals(EffectiveController.XPOSED, result.controller)
-        assertEquals(ProtectionHealth.HEALTHY, result.health)
+        assertEquals(EffectiveController.WAITING_REOPEN, result.controller)
+        assertEquals(ProtectionHealth.DEGRADED, result.health)
+        assertEquals(TargetProtectionVerification.PENDING, result.verification)
+    }
+
+    @Test
+    fun `prior current heartbeat is history during disconnect even after mode generation matches`() {
+        val result = resolve(
+            frameworkConnected = false,
+            managedHookState = ManagedAppHookState.LEGACY_VERIFIED,
+            hookVersionCode = 36,
+            hookModeGeneration = 9L,
+        )
+        assertEquals(ScopeState.UNKNOWN, result.scopeState)
+        assertEquals(TargetProtectionVerification.HISTORICAL_ONLY, result.verification)
+        assertEquals(ProtectionProductMessage.HOOK_HISTORICAL_ONLY, result.message)
+        assertEquals(EffectiveController.WAITING_REOPEN, result.controller)
+    }
+
+    @Test
+    fun `reconnected absence overrides past evidence until current Hook is verified again`() {
+        val result = resolve(
+            managedHookState = ManagedAppHookState.NOT_IN_SCOPE,
+            hookVersionCode = 36,
+            hookModeGeneration = 9L,
+        )
+        assertEquals(ScopeState.NOT_IN_SCOPE, result.scopeState)
+        assertEquals(ProtectionProductMessage.SCOPE_MISSING, result.message)
+        assertEquals(TargetProtectionVerification.NOT_PROTECTED, result.verification)
+        assertEquals(EffectiveController.INACTIVE, result.controller)
     }
 
     @Test

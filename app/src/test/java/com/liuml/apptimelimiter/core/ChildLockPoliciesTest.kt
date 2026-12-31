@@ -6,6 +6,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ChildLockPoliciesTest {
+    @Test fun grantCanUseAnAlreadyResumedActivityOnlyInItsOwnTask() {
+        assertTrue(ParentControlSessionPolicy.isMatchingGrantedReturn(2196, 2196, resumedAndAlive = true))
+        assertFalse(ParentControlSessionPolicy.isMatchingGrantedReturn(2196, 2197, resumedAndAlive = true))
+        assertFalse(ParentControlSessionPolicy.isMatchingGrantedReturn(2196, 2196, resumedAndAlive = false))
+        assertFalse(ParentControlSessionPolicy.isMatchingGrantedReturn(-1, -1, resumedAndAlive = true))
+    }
 
     @Test fun sameBootWallJumpsCannotShortenOrExtendPinLockout() {
         val start = PinAttemptClock(10_000, 1_000_000, 1)

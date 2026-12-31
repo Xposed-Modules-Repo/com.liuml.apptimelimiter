@@ -1,6 +1,7 @@
 package com.liuml.apptimelimiter.security
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.os.Process
 import android.os.SystemClock
@@ -17,6 +18,31 @@ import com.liuml.apptimelimiter.diagnostics.DiagnosticsRepository
  * `if (!ControlActivityGuard.admit(this, savedInstanceState != null)) return`。
  */
 object ControlActivityGuard {
+
+    internal fun verifiedParentAuthTaskCaller(activity: Activity): ParentAuthTaskEntryPolicy.Caller? {
+        val forwarded = activity.intent.flags and Intent.FLAG_ACTIVITY_FORWARD_RESULT != 0
+        val caller = activity.callingPackage.takeUnless { forwarded }
+        val installedUid = caller?.let {
+            runCatching { activity.packageManager.getPackageUid(it, 0) }.getOrDefault(-1)
+        } ?: -1
+        val supportsSharedUid = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val launchedUid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { activity.launchedFromUid }.getOrDefault(-1)
+        } else -1
+        val proof = ParentAuthTaskEntryPolicy.verifiedCaller(
+            caller, installedUid, launchedUid, Process.myUid(), requireLaunchUid = supportsSharedUid,
+        )
+        if (proof == null) runCatching {
+            DiagnosticsRepository(activity.applicationContext).appendRateLimited(
+                level = "WARN",
+                packageName = activity.packageName,
+                event = ControlActivityEntryPolicy.EVENT_REJECTED,
+                stateSignature = "ParentUnlockActivity|task_entry_caller_invalid",
+                message = "activity=ParentUnlockActivity reason=task_entry_caller_invalid",
+            )
+        }
+        return proof
+    }
 
     internal fun admitTaskCaller(activity: Activity, targetPackage: String?): Boolean {
         val caller = activity.callingPackage

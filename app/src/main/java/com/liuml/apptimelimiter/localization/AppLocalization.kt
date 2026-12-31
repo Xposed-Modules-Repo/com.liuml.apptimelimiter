@@ -73,6 +73,42 @@ object UiText {
         translate(source, AppLocaleController.resolvedLanguage(context, mode))
 
     private fun dynamicTranslation(source: String): String? {
+        // Only translate app-owned editor formats with known labels; keep user and diagnostic text intact.
+        EDITOR_REQUIRED_NUMBER.matchEntire(source)?.let { match ->
+            editorNumberLabel(match.groupValues[1])?.let { return "Enter ${it.replaceFirstChar(Char::lowercase)}." }
+        }
+        EDITOR_INTEGER.matchEntire(source)?.let { match ->
+            editorNumberLabel(match.groupValues[1])?.let { return "$it must be a whole number." }
+        }
+        EDITOR_RANGE.matchEntire(source)?.let { match ->
+            editorNumberLabel(match.groupValues[1])?.let {
+                return "$it must be between ${match.groupValues[2]} and ${match.groupValues[3]}."
+            }
+        }
+        EDITOR_MINUTES_LABEL.matchEntire(source)?.let { match ->
+            editorNumberLabel(match.groupValues[1])?.let { return "$it (minutes)" }
+        }
+        EDITOR_MAXIMUM_WAIT.matchEntire(source)?.let {
+            return "Maximum wait must be at least the base wait (${it.groupValues[1]} sec)."
+        }
+        EDITOR_DAILY_BASE.matchEntire(source)?.let {
+            return "Today uses ${it.groupValues[1]} min. If daily reduction is disabled, this field sets the allowance."
+        }
+        val retainedInput = "当前输入已保留。"
+        if (source.endsWith("。$retainedInput")) {
+            val reason = EXACT[source.removeSuffix(retainedInput)]
+            if (reason != null) return "$reason ${EXACT.getValue(retainedInput)}"
+        }
+        RULE_DURATION_SUMMARY.matchEntire(source)?.let { match ->
+            val label = when (match.groupValues[1]) {
+                "每日" -> "Daily"
+                "每轮" -> "Per session"
+                else -> "Cooldown"
+            }
+            val unit = if (match.groupValues[3] == "秒") "sec" else "min"
+            val reduction = if (match.groupValues[4].isEmpty()) "" else " (reducing)"
+            return "$label ${match.groupValues[2]} $unit$reduction"
+        }
         if (source.startsWith("✓ ")) {
             return "✓ ${translate(source.removePrefix("✓ "), SupportedLanguage.ENGLISH)}"
         }
@@ -188,6 +224,9 @@ object UiText {
         Regex("^(.+)（已有个人设置）$").matchEntire(source)?.let {
             return "${it.groupValues[1]} (has personal settings)"
         }
+        Regex("^(.+)（入组后暂停个人设置）$").matchEntire(source)?.let {
+            return "${it.groupValues[1]} (personal settings pause when added)"
+        }
         Regex("^(.+)（个人设置已暂停）$").matchEntire(source)?.let {
             return "${it.groupValues[1]} (personal settings paused)"
         }
@@ -217,7 +256,105 @@ object UiText {
         return null
     }
 
+
+    private val EDITOR_REQUIRED_NUMBER = Regex("^请填写(.+)$")
+    private val EDITOR_INTEGER = Regex("^(.+) 必须是整数$")
+    private val EDITOR_RANGE = Regex("^(.+) 必须在 (\\d+)–(\\d+) 范围内$")
+    private val EDITOR_MINUTES_LABEL = Regex("^(.+)（分钟）$")
+    private val EDITOR_MAXIMUM_WAIT = Regex("^最大等待不能低于基础等待（(\\d+) 秒）$")
+    private val EDITOR_DAILY_BASE = Regex("^今日按 (\\d+|—) 分钟计算；关闭递减后按此处计算$")
+    private val RULE_DURATION_SUMMARY = Regex("^(每日|每轮|休息) (\\d+) (秒|分钟)(（递减中）)?$")
+
+    private fun editorNumberLabel(label: String): String? = when (label) {
+        "每日总时长", "每日允许打开次数", "每轮使用上限", "到限后冷却", "基础等待", "每次增加", "最大等待" -> EXACT[label]
+        // This title comes from an Android resource and may already be in English before the field appends a unit.
+        "分组每日共享时长", "Group shared daily duration" -> "Group shared daily duration"
+        else -> null
+    }
+
     private val EXACT = mapOf(
+        "无障碍识别前台，UsageStats 校准，到限显示管控页" to "Accessibility detects the foreground app, UsageStats calibrates usage, and the restriction page appears when a limit is reached",
+        "管控页兼容性" to "Restriction page compatibility",
+        "在计划、全屏提醒和管控页显示" to "Show on session plans, full-screen reminders, and restriction pages",
+        "隐藏后台任务卡片" to "Hide Time Stop from Recents",
+        "离开时停后从最近任务中移除时停卡片；重新打开时自动创建新的任务" to "Remove Time Stop from Recents when you leave it. Reopening Time Stop creates a new task",
+        "更新检查失败，请重试" to "Could not check for updates. Try again",
+        "概览" to "Overview",
+        "当前规则与保存前预估" to "Current rules and an estimate before saving",
+        "系统应用：到限仅关闭界面，不结束进程。" to "System app: reaching a limit closes its screen. The process keeps running.",
+        "今日仍有余量" to "Allowance remains today",
+        "不在允许时段" to "Outside permitted hours",
+        "休息中" to "Cooling down",
+        "今日额度已用完" to "No daily allowance remains",
+        "本轮已满" to "The session limit has been reached",
+        "今日启动已用完" to "No app launches remain today",
+        "计划已结束" to "The plan has ended",
+        "表单有误" to "Check the form",
+        "用量未读取" to "Usage is unavailable",
+        "当前不限" to "Currently unrestricted",
+        "当前受限" to "Currently restricted",
+        "保存后" to "After saving",
+        "表单有误，无法预估。" to "Check the form to see an estimate.",
+        "用量或启动次数未读取，无法预估。" to "Usage or launch counts are unavailable, so no estimate can be shown.",
+        "仅按已填内容估算；不含专注、休息与临时延时。" to "This estimate uses the current form values and excludes focus, cooldown, and temporary extensions.",
+        "保存后生效。" to "Changes apply after saving.",
+        "更多信息" to "More information",
+        "展开" to "Expand",
+        "收起" to "Collapse",
+        "时间限制" to "Time limits",
+        "每日与每轮额度" to "Daily and session allowances",
+        "每日额度" to "Daily allowance",
+        "已关闭，递减暂停" to "Off. Daily reduction is paused",
+        "递减计划生效" to "Daily reduction is active",
+        "固定每日额度" to "Fixed daily allowance",
+        "固定时长" to "Fixed duration",
+        "递减计划" to "Daily reduction plan",
+        "每日总时长" to "Daily total",
+        "每日总时长（分钟）" to "Daily total (minutes)",
+        "切换应用可能延续本轮；休息后开始新一轮" to "Switching apps may continue this session. A new session begins after cooldown",
+        "两项可同时启用，先触发者生效。" to "Both can be active. The first limit reached takes effect.",
+        "已启用 · 仅限设定时段" to "On · Only during scheduled hours",
+        "未启用 · 不限时段" to "Off · No schedule restriction",
+        "计划到期仅关闭界面，不结束进程。" to "When the plan ends, its screen closes and the process keeps running.",
+        "仅计前台时间；可跳过，退出前可改。" to "Only foreground time counts. You may skip or change the plan before leaving.",
+        "仅计前台时间；需先定计划，退出前可改。" to "Only foreground time counts. Set a plan first. You may change it before leaving.",
+        "打开前等待" to "Wait before opening",
+        "等待结束后需确认打开" to "Confirm to open the app when the wait ends",
+        "基础等待" to "Base wait",
+        "基础等待秒数" to "Base wait in seconds",
+        "逐次增加等待" to "Increase the wait each time",
+        "每次增加" to "Increase per attempt",
+        "最大等待" to "Maximum wait",
+        "范围 0–300 秒" to "Range: 0–300 sec",
+        "范围 0–300 秒，且不低于基础等待；开启逐次增加时使用" to "Range: 0–300 sec and at least the base wait. Used when progressively increasing the wait",
+        "秒" to "sec",
+        "允许本次不计划" to "Allow skipping the plan",
+        "跳过仍受每日、单轮与时段限制" to "Daily, session, and schedule restrictions still apply when skipped",
+        "单日启动次数限制" to "Daily launch limit",
+        "只算这个应用；应用归到分组时这条不生效。" to "Only counts launches of this app. It does not apply while the app belongs to a group.",
+        "每日允许打开次数" to "Launches per day",
+        "次" to "times",
+        "1–50 次；每天按本地日期重置" to "1–50 launches. Resets each day in local time",
+        "高级" to "Advanced",
+        "休息、延时与兼容" to "Cooldown, extensions, and compatibility",
+        "到限后需休息，离开或息屏也计时；不影响每日额度与时段限制。" to "After a limit is reached, cooldown also counts while away or with the screen off. Daily and schedule restrictions still apply.",
+        "需先启用每日或每轮限制。" to "Enable a daily or session limit first.",
+        "休息期间重复打开不延长。" to "Opening the app again during cooldown does not extend it.",
+        "请修正打开前等待的标记字段，最大等待不能低于基础等待。" to "Correct the marked wait fields. Maximum wait must be at least the base wait.",
+        "请修正每日递减计划中的标记字段。" to "Correct the marked daily reduction fields.",
+        "请至少添加一个有效时段，并填写日期和不同的起止时间。" to "Add at least one valid schedule with days and different start and end times.",
+        "每日允许打开次数必须是 1–50 的整数。" to "Launches per day must be a whole number from 1 to 50.",
+        "每日总时长必须是 1–1440 分钟的整数。" to "Daily total must be a whole number from 1 to 1440 minutes.",
+        "每轮使用上限必须是 1–1440 分钟的整数。" to "Session limit must be a whole number from 1 to 1440 minutes.",
+        "冷却时长必须是 1–1440 分钟的整数。" to "Cooldown must be a whole number from 1 to 1440 minutes.",
+        "请至少开启一项管控规则。" to "Enable at least one control rule.",
+        "当前输入已保留。" to "Your entries have been kept.",
+        "设备日期已变化，递减草稿或当天影响需重新核对；当前输入已保留。" to "The device date changed. Review the reduction draft or today’s impact again. Your entries have been kept.",
+        "日期或递减草稿有效性已变化，请取消确认后修正。" to "The date or validity of the reduction draft has changed. Cancel and correct the draft.",
+        "允许时段" to "Allowed hours",
+        "禁止时段" to "Blocked hours",
+        "仅限设定时段" to "Only during scheduled hours",
+        "设定时段禁用" to "Blocked during scheduled hours",
         "可统一设置共享每日额度、每轮使用上限、可用时段和共享冷却；加入后个人规则暂停，移出后恢复。" to "Configure shared daily, per-launch, schedule, and cooldown rules. Personal rules are suspended while grouped and resume after removal.",
         "每日累计、每轮使用上限、可用时段和到限后冷却可以独立开启，也可以组合生效。" to "Daily, per-launch, schedule and post-exit cooldown rules can work independently or together.",
         "将短视频、游戏等应用归入同一组，统一配置共享每日额度、每轮使用上限、时段和冷却。" to "Group short-video, game and similar apps under shared daily, per-launch, schedule and cooldown rules.",
@@ -513,6 +650,9 @@ object UiText {
         "分组额度与规则" to "Group allowances and rules",
         "启用分组管控" to "Enable group control",
         "停用后保留成员，个人规则仍暂停" to "Turning off group controls keeps members in the group. Individual rules stay paused.",
+        "基本时长与时段" to "Time limits and schedule",
+        "打开前决策" to "Before opening",
+        "高级执行" to "Advanced enforcement",
         "分组规则" to "Group rules",
         "组内成员共同消耗一个每日额度" to "Group members share one daily allowance",
         "组内应用共用每轮时长，切换成员继续累计" to "Apps in the group share one time limit per session. Usage carries over when switching between them.",
@@ -539,7 +679,16 @@ object UiText {
         "每个应用只能属于一个组；所有成员仍需在 LSPosed 作用域中勾选。" to "Each app can belong to only one group. Every member must still be selected in the LSPosed scope.",
         "搜索应用名或包名" to "Search app name or package",
         "没有匹配的应用" to "No matching apps",
+        "请填写分组名称。草稿已保留。" to "Enter a group name. Your draft is kept.",
+        "请修正打开前等待的标记字段。草稿已保留。" to "Correct the marked wait fields. Your draft is kept.",
+        "请补全有效时段。草稿已保留。" to "Complete the valid time windows. Your draft is kept.",
+        "请至少开启一项分组规则。草稿已保留。" to "Enable at least one group rule. Your draft is kept.",
+        "请至少选择一个成员应用。草稿已保留。" to "Select at least one member app. Your draft is kept.",
+        "请修正时长字段中的错误。草稿已保留。" to "Correct the errors in the duration fields. Your draft is kept.",
         "保存" to "Save",
+        "正在保存…" to "Saving…",
+        "正在保存，请稍候…" to "Saving, please wait…",
+        "正在删除…" to "Deleting…",
         "保存设置" to "Save settings",
         "删除分组" to "Delete group",
         "取消" to "Cancel",
@@ -557,7 +706,6 @@ object UiText {
         "需要重启" to "Restart required",
         "运行异常" to "Runtime error",
         "等待验证" to "Pending verification",
-        "管控中" to "Controlled",
         "精细管控" to "Precise control",
         "把使用边界设清楚" to "Set clear usage boundaries",
         "每日累计、单次打开、可用时段和退出后冷却可以独立开启，也可以组合生效。" to "Daily, per-launch, schedule and post-exit cooldown rules can work independently or together.",
@@ -595,6 +743,8 @@ object UiText {
         "强制退出用于硬限制；独立休息页可暂停目标界面，冷静后继续" to "Force exit provides a hard limit. The standalone break page pauses the target screen and continues after cooldown",
         "强制退出（默认）" to "Force exit (default)",
         "独立休息页" to "Standalone break page",
+        "达到限制后打开管控页，使目标界面自然暂停，并尽力暂停常见媒体。是否可以延时取决于当前规则和剩余次数；单次额度配合冷却时，结束后可继续原页面。切换方式后请强停并重开目标应用。" to "At the limit, the restriction page opens so the target screen pauses naturally. It also tries to pause common media playback. Extensions depend on the current rule and how many remain. With a per-session limit and cooldown, you can return to the original screen after cooldown. After switching how limits are enforced, force-stop and reopen the target app.",
+        "强制退出会关闭目标任务并结束当前 Hook 进程；多进程应用的独立后台服务可能继续运行，需要停止整个应用时可开启本模式的 Root 强停增强，失败保留基础限制。" to "Force exit closes the target task and ends the current hooked process. Separate background services in multi-process apps may keep running. To stop the entire app, you can enable Root force-stop for this mode. If force-stop fails, basic enforcement still applies.",
         "强制退出会关闭目标任务并结束当前 Hook 进程；多进程应用的独立后台服务可能继续运行，需整包强停时请使用普通保护 + Shizuku。" to "Force exit closes the target task and terminates the current hooked process. A separate background service in a multi-process app may keep running; use Standard protection + Shizuku when a package-wide force-stop is required.",
         "达到限制后会打开时停的独立休息页，使目标界面自然暂停，并尝试暂停常见的 MediaPlayer、ExoPlayer/Media3 和网页音视频。部分系统可能询问是否允许打开时停；自研播放器、后台服务和游戏引擎可能继续运行。休息页不提供延时，主页与最近任务仍可使用；单次额度需配合冷却，结束后自动继续。切换执行方式后，请强停并重开管控应用。" to "When a limit is reached, Time Stop opens its standalone break page so the target screen pauses naturally. It also attempts to pause common MediaPlayer, ExoPlayer/Media3, and web audio/video playback. Some systems may ask before opening Time Stop; custom players, background services, and game engines may keep running. The page has no extension action; Home and Recents remain available. Pair per-launch limits with cooldown to continue automatically. Force-stop and reopen managed apps after switching enforcement mode.",
         "需先开启每日累计或单次打开，才能启用退出后冷却。" to "Enable a daily or per-launch quota before enabling post-exit cooldown.",

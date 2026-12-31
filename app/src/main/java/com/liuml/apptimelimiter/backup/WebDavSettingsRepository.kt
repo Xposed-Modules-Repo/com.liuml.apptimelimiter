@@ -22,6 +22,7 @@ class WebDavSettingsRepository(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences("webdav_settings", Context.MODE_PRIVATE)
 
+    /** Missing settings are the initial state; inaccessible settings must stay distinguishable. */
     fun load(): SavedWebDavConfig {
         val encoded = prefs.getString(KEY_CREDENTIALS, null) ?: return SavedWebDavConfig(
             endpoint = prefs.getString(KEY_ENDPOINT, "").orEmpty(),
@@ -36,7 +37,7 @@ class WebDavSettingsRepository(context: Context) {
                 syncPassword = value.optString("syncPassword"),
                 autoSync = prefs.getBoolean(KEY_AUTO_SYNC, false),
             )
-        }.getOrDefault(SavedWebDavConfig())
+        }.getOrElse { error("webdav_credentials_unavailable") }
     }
 
     fun save(config: SavedWebDavConfig): Boolean = runCatching {
@@ -52,9 +53,12 @@ class WebDavSettingsRepository(context: Context) {
             .commit()
     }.getOrDefault(false)
 
-    private fun secretKey(): SecretKey {
-        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+    private fun existingSecretKey(): SecretKey? = KeyStore.getInstance("AndroidKeyStore")
+        .apply { load(null) }
+        .getKey(KEY_ALIAS, null) as? SecretKey
+
+    private fun secretKeyForWrite(): SecretKey {
+        existingSecretKey()?.let { return it }
         return KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
             init(android.security.keystore.KeyGenParameterSpec.Builder(
                 KEY_ALIAS,
@@ -68,7 +72,7 @@ class WebDavSettingsRepository(context: Context) {
 
     private fun encrypt(value: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey())
+        cipher.init(Cipher.ENCRYPT_MODE, secretKeyForWrite())
         val encrypted = cipher.doFinal(value.toByteArray(StandardCharsets.UTF_8))
         return Base64.encodeToString(cipher.iv + encrypted, Base64.NO_WRAP)
     }
@@ -77,7 +81,8 @@ class WebDavSettingsRepository(context: Context) {
         val bytes = Base64.decode(value, Base64.DEFAULT)
         require(bytes.size > 12)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, secretKey(), GCMParameterSpec(128, bytes.copyOf(12)))
+        val key = checkNotNull(existingSecretKey())
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOf(12)))
         return String(cipher.doFinal(bytes.copyOfRange(12, bytes.size)), StandardCharsets.UTF_8)
     }
 

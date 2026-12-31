@@ -13,6 +13,8 @@ import android.view.Gravity
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import com.liuml.apptimelimiter.core.TaskLocalPlanLifetimePolicy
+import com.liuml.apptimelimiter.core.LocalPlanSessionPolicy
 import com.liuml.apptimelimiter.ipc.LocalPlanBridge
 import com.liuml.apptimelimiter.ui.LocalPlanPanelFactory
 import com.liuml.apptimelimiter.ui.PlanPopup
@@ -32,7 +34,7 @@ open class LocalPlanActivity : Activity() {
     private val exitTimeout = Runnable {
         if (closing && !isFinishing && !isDestroyed) {
             closing = false
-            showFailure("exit_failed")
+            handleExitFailure()
         }
     }
     private fun verifyTask(first: Boolean = false): Boolean =
@@ -48,6 +50,7 @@ open class LocalPlanActivity : Activity() {
     }
     private val main = Handler(Looper.getMainLooper())
     private var bridge: IBinder? = null
+    private var bridgeDeathRecipient: IBinder.DeathRecipient? = null
     private var sessionId = ""
     private var boot: String? = null
     private var owner = 0L
@@ -55,6 +58,7 @@ open class LocalPlanActivity : Activity() {
     private var resumed = false
     private var busy = false
     private var failed = false
+    private var retryableFailure = false
     private var completed = false
     private var closing = false
     private var submitInFlight = false
@@ -69,8 +73,11 @@ open class LocalPlanActivity : Activity() {
     private var requestedMillis = 0L
     private var requestedOwner = 0L
     private var expiresElapsed = 0L
+    private var terminalReceiptReason: String? = null
+    private var receiptReadStarted = false
     private var decisionVisibilityLogged = false
     private val refresh = Runnable { refreshVisibleSession() }
+    private val taskPageExpiry = Runnable { retireStaleTaskPage() }
     private val closeFallback = Runnable {
         if (closing && !completed && !isFinishing && !isDestroyed) finish()
     }
@@ -105,22 +112,144 @@ open class LocalPlanActivity : Activity() {
             requestedMillis = saved.getLong("savedMillis")
             requestedOwner = saved.getLong("savedOwner")
             boot = saved.getString("savedBoot")
+            if (sameTask && !boot.isNullOrBlank()) expiresElapsed = saved.getLong("savedLeaseExpiry")
         }
         if (bridge == null || !runCatching { UUID.fromString(sessionId).toString() == sessionId }.getOrDefault(false)) {
             showFailure("invalid_request")
-        } else showMessage(text("正在恢复本次计划…", "Restoring this plan…"))
+        } else {
+            observeTaskBridgeDeath()
+            if (!isFinishing) showMessage(text("正在恢复本次计划…", "Restoring this plan…"))
+        }
+    }
+
+    private fun observeTaskBridgeDeath() {
+        if (!sameTask) return
+        val originalBridge = bridge ?: return
+        val deathRecipient = IBinder.DeathRecipient {
+            main.post {
+                if (bridge === originalBridge) finishStaleTaskPage("bridge_died")
+            }
+        }
+        try {
+            originalBridge.linkToDeath(deathRecipient, 0)
+            bridgeDeathRecipient = deathRecipient
+        } catch (_: android.os.RemoteException) {
+            finishStaleTaskPage("bridge_died")
+        }
+    }
+
+    private fun retireStaleTaskPage(): Boolean {
+        if (!sameTask) return false
+        if (isFinishing || isDestroyed) return true
+        if (bridge?.isBinderAlive == false) {
+            finishStaleTaskPage("bridge_died")
+            return true
+        }
+        if (!completed && (terminalReceiptReason != null ||
+                (expiresElapsed > 0L && SystemClock.elapsedRealtime() >= expiresElapsed))) {
+            retireOrReconcile(terminalReceiptReason ?: "lease_expired")
+            return true
+        }
+        return false
+    }
+
+    private fun retireOrReconcile(reason: String) {
+        terminalReceiptReason = reason
+        if (requestedOwner <= 0L || !LocalPlanSessionPolicy.validRequestId(requestId) ||
+            requestedAction !in setOf("CONFIRM", "SKIP", "EXIT")) {
+            finishStaleTaskPage(reason)
+        } else if (resumed && !receiptReadStarted) {
+            reconcilePendingReceipt()
+        }
+    }
+
+    private fun reconcilePendingReceipt() {
+        receiptReadStarted = true
+        val requestedBoot = boot
+        val expectedSession = sessionId
+        val expectedOwner = requestedOwner
+        val expectedId = requestId
+        val expectedAction = requestedAction
+        // Ignore remaining normal replies from this Activity generation. The read-only
+        // request is queued behind any earlier submit to the original target.
+        generation++
+        busy = true
+        submitInFlight = false
+        main.removeCallbacks(taskPageExpiry)
+        main.removeCallbacks(refresh)
+        panel?.setValidationInProgress(true)
+        val extras = Bundle().apply {
+            putLong(LocalPlanBridge.KEY_OWNER, expectedOwner)
+            putString(LocalPlanBridge.KEY_REQUEST_ID, expectedId)
+            putString(LocalPlanBridge.KEY_ACTION, expectedAction)
+        }
+        request(LocalPlanBridge.RECEIPT, extras) { reply ->
+            if (bridge?.isBinderAlive == false) {
+                finishStaleTaskPage("bridge_died")
+                return@request
+            }
+            val matched = TaskLocalPlanLifetimePolicy.matchesReceipt(
+                session = expectedSession, receivedSession = reply.getString(LocalPlanBridge.KEY_SESSION_ID),
+                boot = requestedBoot, receivedBoot = reply.getString(LocalPlanBridge.KEY_BOOT),
+                owner = expectedOwner, receivedOwner = reply.getLong(LocalPlanBridge.KEY_OWNER),
+                requestId = expectedId, receivedRequestId = reply.getString(LocalPlanBridge.KEY_REQUEST_ID),
+                action = expectedAction, receivedAction = reply.getString(LocalPlanBridge.KEY_ACTION),
+            )
+            val ok = reply.getBoolean(LocalPlanBridge.KEY_OK)
+            val reason = reply.getString(LocalPlanBridge.KEY_REASON)
+            val delivered = reply.getString(LocalPlanBridge.KEY_COMPLETED_ACTION)
+            when {
+                matched && ok && reason == LocalPlanBridge.RECEIPT_FOUND && delivered == expectedAction -> {
+                    android.util.Log.i("AppTimeLimiter",
+                        "LOCAL_PLAN_RECEIPT_RECONCILED task=$taskId outcome=delivered action=$expectedAction")
+                    completeSelection(expectedAction)
+                }
+                matched && !ok && reason == LocalPlanBridge.RECEIPT_NOT_FOUND && delivered == null -> {
+                    android.util.Log.i("AppTimeLimiter",
+                        "LOCAL_PLAN_RECEIPT_RECONCILED task=$taskId outcome=absent")
+                    finishStaleTaskPage(terminalReceiptReason ?: "receipt_not_found")
+                }
+                else -> showFailure("timeout", checkStale = false)
+            }
+        }
+    }
+
+    private fun finishStaleTaskPage(reason: String) {
+        if (!sameTask || isFinishing || isDestroyed) return
+        generation++
+        completed = true
+        closing = false
+        submitInFlight = false
+        main.removeCallbacks(taskPageExpiry)
+        main.removeCallbacks(refresh)
+        main.removeCallbacks(exitTimeout)
+        android.util.Log.i("AppTimeLimiter", "LOCAL_PLAN_STALE_PAGE_FINISHED task=$taskId reason=$reason")
+        // The task number may now refer to another target incarnation. Retire this presentation
+        // without invoking either the exit capability or any plan selection.
+        finish()
+    }
+
+    private fun scheduleTaskPageExpiry() {
+        main.removeCallbacks(taskPageExpiry)
+        if (sameTask && resumed && expiresElapsed > 0L) {
+            main.postDelayed(taskPageExpiry, (expiresElapsed - SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+        }
     }
 
     override fun onResume() {
         super.onResume()
         if (isFinishing || !verifyTask()) return
         resumed = true
-        if (!failed && !closing && !completed) loadSession()
+        receiptReadStarted = false
+        if (retireStaleTaskPage()) return
+        scheduleTaskPageExpiry()
+        if ((!failed || (sameTask && retryableFailure)) && !closing && !completed) loadSession()
     }
 
     private fun loadSession() {
-        if (!resumed || busy || closing || completed || bridge == null) return
+        if (!resumed || busy || closing || completed || bridge == null || retireStaleTaskPage()) return
         failed = false
+        retryableFailure = false
         busy = true
         panel?.setValidationInProgress(true)
         generation++
@@ -148,35 +277,50 @@ open class LocalPlanActivity : Activity() {
 
     private fun accept(snapshot: Bundle): Boolean {
         return runCatching {
-            if (!snapshot.getBoolean(LocalPlanBridge.KEY_OK)) {
-                showFailure(snapshot.getString(LocalPlanBridge.KEY_REASON).orEmpty())
-                return@runCatching false
-            }
             val receivedBoot = snapshot.getString(LocalPlanBridge.KEY_BOOT)
             val created = snapshot.getLong(LocalPlanBridge.KEY_CREATED_ELAPSED, -1L)
             val expires = snapshot.getLong(LocalPlanBridge.KEY_EXPIRES_ELAPSED, -1L)
             val now = SystemClock.elapsedRealtime()
-            if (snapshot.getString(LocalPlanBridge.KEY_SESSION_ID) != sessionId || receivedBoot.isNullOrBlank() ||
-                (boot != null && boot != receivedBoot) || created < 0L || now < created ||
-                expires <= now || expires - created != 600_000L) {
-                showFailure("session_changed")
+            val matchesLease = TaskLocalPlanLifetimePolicy.matchesLease(
+                sessionMatches = snapshot.getString(LocalPlanBridge.KEY_SESSION_ID) == sessionId,
+                incarnationMatches = !receivedBoot.isNullOrBlank() && (boot == null || boot == receivedBoot),
+                originalTargetMatches = !sameTask ||
+                    (!callingPackage.isNullOrBlank() && !snapshot.getBoolean("replan", true) &&
+                        snapshot.getString("package") == callingPackage),
+                created = created, expires = expires, now = now,
+            )
+            if (!snapshot.getBoolean(LocalPlanBridge.KEY_OK)) {
+                val reason = snapshot.getString(LocalPlanBridge.KEY_REASON).orEmpty()
+                if (sameTask && matchesLease && TaskLocalPlanLifetimePolicy.isTerminalSessionReason(reason)) {
+                    retireOrReconcile(reason)
+                } else showFailure(reason)
                 return@runCatching false
             }
-            if (sameTask && (snapshot.getBoolean("replan", true) || snapshot.getString("package") != callingPackage)) {
-                showFailure("session_changed")
+            if (!matchesLease || expires <= now) {
+                if (sameTask && matchesLease) retireOrReconcile("lease_expired") else showFailure("session_changed")
                 return@runCatching false
             }
             boot = receivedBoot
             expiresElapsed = expires
+            scheduleTaskPageExpiry()
             english = snapshot.getBoolean("english", english)
             true
         }.getOrElse { showFailure("invalid_request"); false }
     }
 
-    private fun finishCompleted(snapshot: Bundle): Boolean {
+    private fun finishCompleted(snapshot: Bundle, exactSubmission: Boolean = false): Boolean {
         val action = snapshot.getString(LocalPlanBridge.KEY_COMPLETED_ACTION)
         if (action.isNullOrEmpty()) return false
         if (action !in setOf("CONFIRM", "SKIP", "EXIT")) { showFailure("invalid_request"); return true }
+        if (sameTask && (!exactSubmission || action != requestedAction)) {
+            retireOrReconcile("receipt_required")
+        } else {
+            completeSelection(action)
+        }
+        return true
+    }
+
+    private fun completeSelection(action: String) {
         // The target Session already delivered the choice once. Closing only resumes its host.
         busy = false
         completed = true
@@ -186,10 +330,10 @@ open class LocalPlanActivity : Activity() {
         main.removeCallbacks(refresh)
         main.removeCallbacks(closeFallback)
         if (sameTask && action == "EXIT") exitTask() else finish()
-        return true
     }
 
     private fun exitTask() {
+        if (retireStaleTaskPage()) return
         val binder = exitBridge
         closing = true
         main.postDelayed(exitTimeout, TargetTaskExitBridge.CONFIRMATION_TIMEOUT_MILLIS)
@@ -199,12 +343,20 @@ open class LocalPlanActivity : Activity() {
                 if (result == TargetTaskExitBridge.CLOSED) finish()
                 else {
                     closing = false
-                    showFailure("exit_failed")
+                    handleExitFailure()
                 }
             }) return
         main.removeCallbacks(exitTimeout)
         closing = false
-        showFailure("exit_failed")
+        handleExitFailure()
+    }
+
+    private fun handleExitFailure() {
+        if (sameTask && completed && terminalReceiptReason != null) {
+            finishStaleTaskPage("completed_exit_unavailable")
+        } else {
+            showFailure("exit_failed")
+        }
     }
 
     private fun showPanel(snapshot: Bundle) {
@@ -235,7 +387,8 @@ open class LocalPlanActivity : Activity() {
     }
 
     private fun submit(action: String, millis: Long) {
-        if (!resumed || busy || failed || owner <= 0L || (sameTask && (!hasWindowFocus() || !verifyTask()))) return
+        if (!resumed || busy || failed || owner <= 0L ||
+            (sameTask && (!hasWindowFocus() || !verifyTask() || retireStaleTaskPage()))) return
         draft = panel?.draftMillis() ?: draft
         draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         requestId = UUID.randomUUID().toString()
@@ -250,7 +403,7 @@ open class LocalPlanActivity : Activity() {
     }
 
     private fun sendPending() {
-        if (completed || closing) return
+        if (completed || closing || retireStaleTaskPage()) return
         submitInFlight = true
         val extras = Bundle().apply {
             putLong(LocalPlanBridge.KEY_OWNER, requestedOwner)
@@ -274,7 +427,7 @@ open class LocalPlanActivity : Activity() {
                 if (closeAfterSubmit) closePresentation()
                 return@request
             }
-            if (!finishCompleted(result)) {
+            if (!finishCompleted(result, exactSubmission = true)) {
                 showFailure("unavailable")
                 if (closeAfterSubmit) closePresentation()
             }
@@ -286,7 +439,8 @@ open class LocalPlanActivity : Activity() {
         val expected = generation
         extras.putString(LocalPlanBridge.KEY_SESSION_ID, sessionId)
         LocalPlanBridge.request(binder, method, extras, main) { response ->
-            if (expected == generation && resumed && !closing && !completed &&
+            if (TaskLocalPlanLifetimePolicy.isCurrentCallback(expected, generation, binder === bridge, resumed) &&
+                !closing && !completed &&
                 !isFinishing && !isDestroyed) result(response)
         }
     }
@@ -307,6 +461,7 @@ open class LocalPlanActivity : Activity() {
     }
 
     private fun saveDraftToSession() {
+        if (completed) return
         draft = panel?.draftMillis() ?: draft
         draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
         val binder = bridge ?: return
@@ -327,6 +482,7 @@ open class LocalPlanActivity : Activity() {
         busy = false
         submitInFlight = false
         main.removeCallbacks(refresh)
+        main.removeCallbacks(taskPageExpiry)
         super.onPause()
     }
 
@@ -342,6 +498,7 @@ open class LocalPlanActivity : Activity() {
         outState.putLong("savedMillis", requestedMillis)
         outState.putLong("savedOwner", requestedOwner)
         outState.putString("savedBoot", boot)
+        if (sameTask && expiresElapsed > 0L) outState.putLong("savedLeaseExpiry", expiresElapsed)
         super.onSaveInstanceState(outState)
     }
 
@@ -361,6 +518,7 @@ open class LocalPlanActivity : Activity() {
         owner = 0L
         busy = false
         failed = false
+        retryableFailure = false
         completed = false
         closing = false
         submitInFlight = false
@@ -379,6 +537,11 @@ open class LocalPlanActivity : Activity() {
 
     override fun onDestroy() {
         generation++
+        bridgeDeathRecipient?.let { recipient ->
+            // A previously delivered death can already have removed this registration.
+            runCatching { bridge?.unlinkToDeath(recipient, 0) }
+        }
+        bridgeDeathRecipient = null
         main.removeCallbacksAndMessages(null)
         main.removeCallbacks(closeFallback)
         panel = null
@@ -390,6 +553,11 @@ open class LocalPlanActivity : Activity() {
     override fun onBackPressed() = handlePlanBack()
 
     private fun handlePlanBack() {
+        if (sameTask && terminalReceiptReason != null && failed && !busy) {
+            finishStaleTaskPage("abandoned_receipt_read")
+            return
+        }
+        if (retireStaleTaskPage()) return
         if (resumed && !busy && !completed && !closing && !failed) panel?.handleBack()
     }
 
@@ -433,9 +601,11 @@ open class LocalPlanActivity : Activity() {
         finish()
     }
 
-    private fun showFailure(reason: String) {
+    private fun showFailure(reason: String, checkStale: Boolean = true) {
+        if (checkStale && retireStaleTaskPage()) return
         busy = false
         failed = true
+        retryableFailure = TaskLocalPlanLifetimePolicy.canRetryRead(reason)
         main.removeCallbacks(refresh)
         draft = panel?.draftMillis() ?: draft
         draftExtension = panel?.extensionChoiceDraft() ?: draftExtension
@@ -448,7 +618,7 @@ open class LocalPlanActivity : Activity() {
             "delivery_failed" -> text("无法交付本次选择，请关闭页面。", "This choice could not be delivered. Close this page.")
             else -> text("本次计划会话已失效，请关闭页面。", "This plan session is no longer available. Close this page.")
         }
-        showMessage(message, retry = reason in setOf("timeout", "transport_failed", "busy"))
+        showMessage(message, retry = retryableFailure)
     }
 
     private fun showMessage(message: String, retry: Boolean = false) {
@@ -458,8 +628,16 @@ open class LocalPlanActivity : Activity() {
             view.setAppIdentity(callingPackage)
             view.titleView.text = text("打开前决策", "Before opening")
             view.descriptionView.text = message
-            if (retry) view.addAction(text("重新读取结果", "Read result again")) { failed = false; loadSession() }
-            view.addAction(text("退出应用", "Exit app")) { closePresentation() }
+            if (retry) view.addAction(text("重新读取结果", "Read result again")) {
+                failed = false
+                receiptReadStarted = false
+                loadSession()
+            }
+            if (terminalReceiptReason != null) {
+                view.addAction(text("关闭页面", "Close page")) { finishStaleTaskPage("abandoned_receipt_read") }
+            } else {
+                view.addAction(text("退出应用", "Exit app")) { closePresentation() }
+            }
             setContentView(view)
             configure(colors)
             return

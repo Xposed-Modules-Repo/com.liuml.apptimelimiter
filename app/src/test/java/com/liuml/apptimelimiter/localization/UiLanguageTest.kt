@@ -37,4 +37,21 @@ class UiLanguageTest {
         // AppLocaleController treats a missing locale as "not Chinese", i.e. English.
         assertTrue(UiLanguage.isEnglish(AppLanguageMode.SYSTEM, null))
     }
+
+    @Test
+    fun startupLanguageUsesReadableAppModeEvenWhenTheActivityUsesAnotherLanguage() {
+        assertTrue(UiLanguage.startupEnglish(AppLanguageMode.ENGLISH, "zh", "zh"))
+        assertFalse(UiLanguage.startupEnglish(AppLanguageMode.SIMPLIFIED_CHINESE, "en", "en"))
+        assertFalse(UiLanguage.startupEnglish(AppLanguageMode.SYSTEM, "en", "zh"))
+        assertTrue(UiLanguage.startupEnglish(AppLanguageMode.SYSTEM, "zh", "en"))
+    }
+
+    @Test
+    fun startupLanguageFallsBackToTheEffectiveActivityLocaleThenTheSystem() {
+        assertTrue(UiLanguage.startupEnglish(null, "en", "zh"))
+        assertFalse(UiLanguage.startupEnglish(null, "zh", "en"))
+        assertFalse(UiLanguage.startupEnglish(null, null, "zh"))
+        assertTrue(UiLanguage.startupEnglish(null, null, "ja"))
+        assertTrue(UiLanguage.startupEnglish(null, null, null))
+    }
 }

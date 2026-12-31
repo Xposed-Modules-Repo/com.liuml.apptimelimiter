@@ -125,16 +125,16 @@ object NonRootRuleEvaluator {
 }
 
 object NonRootLimitHitPolicy {
-    fun shouldRecord(
+    fun incidentToRecord(
         reason: NonRootBlockReason,
-        quotaIncidentIsNew: Boolean,
-        scheduleIncidentIsNew: Boolean,
-    ): Boolean = when (reason) {
-        NonRootBlockReason.QUOTA -> quotaIncidentIsNew
-        NonRootBlockReason.SCHEDULE -> scheduleIncidentIsNew
+        quotaIncidentId: String,
+        newScheduleIncidentToken: String?,
+    ): String? = when (reason) {
+        NonRootBlockReason.QUOTA -> quotaIncidentId.takeIf(String::isNotBlank)
+        NonRootBlockReason.SCHEDULE -> newScheduleIncidentToken?.takeIf(String::isNotBlank)
         NonRootBlockReason.COOLDOWN,
         NonRootBlockReason.SESSION_PLAN,
-        -> false
-        NonRootBlockReason.DAILY_LAUNCH_LIMIT -> quotaIncidentIsNew
+        NonRootBlockReason.DAILY_LAUNCH_LIMIT,
+        -> null
     }
 }

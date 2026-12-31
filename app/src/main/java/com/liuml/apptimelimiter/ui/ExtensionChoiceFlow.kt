@@ -23,11 +23,29 @@ internal data class ExtensionConfirmation(
     val requestId: String = java.util.UUID.randomUUID().toString(),
 )
 
+/**
+ * Presentation evidence scoped by the host to one exact restriction round. The opportunity
+ * consumed by the authority and its elapsed deadline remain the only source of eligibility.
+ */
+internal class ExtensionEntryPresentation {
+    internal var wasActionable = false
+    internal var firstPresentedAt = 0L
+    var expired = false
+        private set
+
+    internal fun expire(): Boolean {
+        if (expired || !wasActionable) return false
+        expired = true
+        return true
+    }
+}
+
 /** Shared by successive embedded hosts for one target-owned round. */
 internal class LocalExtensionChoice(var maxMinutes: Int, val markPresented: () -> Boolean) {
     var presentedAt = 0L
     var queuedOpenAt = 0L
     var state = ExtensionOpportunity(untimedChoice = true)
+    val entryPresentation = ExtensionEntryPresentation()
     var confirmation: ExtensionConfirmation? = null
 }
 
@@ -48,6 +66,9 @@ internal class ExtensionChoiceFlow(
     private val groupLocalRequest: ((Bundle) -> Boolean)? = null,
     private val sharedHandoff: Boolean = false,
     private val trace: (String) -> Unit = {},
+    private val entryPresentation: ExtensionEntryPresentation = local?.entryPresentation ?: ExtensionEntryPresentation(),
+    private val onEntryExpired: () -> Unit = {},
+    private val managerPresentation: (() -> String?)? = null,
 ) {
     private data class Snapshot(val opportunity: ExtensionOpportunity, val maxMinutes: Int)
     private sealed interface Reply {
@@ -73,7 +94,7 @@ internal class ExtensionChoiceFlow(
     private var checking = false
     private var opening = false
     private var closingReason: String? = null
-    private var presentedAt = 0L
+    private var presentedAt = if (managerPresentation != null) entryPresentation.firstPresentedAt else 0L
     private var queuedOpenAt = 0L
     private var nextQueryAt = 0L
     private val reportedReasons = mutableSetOf<String>()
@@ -101,6 +122,7 @@ internal class ExtensionChoiceFlow(
                     val now = SystemClock.elapsedRealtime()
                     panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry(now + ExtensionOpportunity.ENTRY_MILLIS))
                     if (panel.isExtensionEntryReady(requireWindowFocus)) {
+                        entryPresentation.wasActionable = true
                         onPresented(now)
                         panel.post {
                             if (active && !ended) report("reason=entry_actionable;deadline=${now + ExtensionOpportunity.ENTRY_MILLIS}")
@@ -134,6 +156,7 @@ internal class ExtensionChoiceFlow(
     }
 
     init {
+        panel.setExtensionOfferExpired(entryPresentation.expired)
         panel.configureExtensionChoice(
             onOpen = ::open,
             onSelect = { minutes ->
@@ -209,7 +232,10 @@ internal class ExtensionChoiceFlow(
             Phase.RESERVED -> {
                 val now = SystemClock.elapsedRealtime()
                 if (presentedAt == 0L) {
-                    awaitEntryFrame { presentedAt = it }
+                    awaitEntryFrame {
+                        presentedAt = it
+                        if (managerPresentation != null) entryPresentation.firstPresentedAt = it
+                    }
                     return
                 }
                 if (!renderPendingEntry(now, presentedAt, queuedOpenAt)) return
@@ -226,7 +252,7 @@ internal class ExtensionChoiceFlow(
                     close("entry_timeout")
                     return
                 }
-                panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry(current.opportunity.deadline))
+                renderActionableEntry(current.opportunity.deadline)
                 handler.postDelayed(ticker, remaining)
             }
             Phase.CHOOSING -> panel.renderExtensionChoice(ExtensionChoiceControls.State.Choosing(
@@ -237,6 +263,29 @@ internal class ExtensionChoiceFlow(
                 report("reason=authority_closed")
                 end()
             }
+        }
+    }
+
+    private fun renderActionableEntry(deadline: Long) {
+        panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry(deadline))
+        if (entryPresentation.wasActionable || !panel.isAttachedToWindow) return
+        if (panel.isExtensionEntryReady(requireWindowFocus)) {
+            entryPresentation.wasActionable = true
+            clearEntryFrame()
+        } else if (entryFrame == null) {
+            // A replacement host can have a live deadline before its first layout.
+            val observer = panel.viewTreeObserver
+            entryFrame = object : ViewTreeObserver.OnPreDrawListener {
+                override fun onPreDraw(): Boolean {
+                    if (SystemClock.elapsedRealtime() >= deadline || !active || ended) {
+                        clearEntryFrame()
+                    } else if (eligible() && panel.isExtensionEntryReady(requireWindowFocus)) {
+                        entryPresentation.wasActionable = true
+                        clearEntryFrame()
+                    }
+                    return true
+                }
+            }.also(observer::addOnPreDrawListener)
         }
     }
 
@@ -308,7 +357,7 @@ internal class ExtensionChoiceFlow(
         if (local != null) {
             if (!active || ended || local.confirmation != null) return
             local.state = local.state.copy(phase = Phase.CLOSED)
-            end()
+            end(entryTimedOut = reason == "entry_timeout")
             return
         }
         if (!active || ended || confirmation != null) return
@@ -324,7 +373,7 @@ internal class ExtensionChoiceFlow(
         // This call can race the orphaned read/open/select on another worker. The authority
         // serializes transitions and never reopens CLOSED for the same session.
         execute { call("close", 0) }
-        end()
+        end(entryTimedOut = reason == "entry_timeout")
     }
 
     /** A genuine departure forfeits the offer. Host replacement uses detach instead. */
@@ -341,11 +390,14 @@ internal class ExtensionChoiceFlow(
         invalidateRequests()
     }
 
-    private fun end() {
+    private fun end(entryTimedOut: Boolean = false) {
         if (ended) return
         ended = true
         invalidateRequests()
+        val newlyExpired = entryTimedOut && entryPresentation.expire()
+        if (newlyExpired) panel.setExtensionOfferExpired(true)
         panel.renderExtensionChoice(ExtensionChoiceControls.State.Hidden)
+        if (newlyExpired) onEntryExpired()
         onEnded()
     }
 
@@ -383,7 +435,7 @@ internal class ExtensionChoiceFlow(
             Phase.ENTRY -> {
                 val remaining = choice.state.deadline - SystemClock.elapsedRealtime()
                 if (remaining <= 0L) close("entry_timeout") else {
-                    panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry(choice.state.deadline))
+                    renderActionableEntry(choice.state.deadline)
                     handler.postDelayed(ticker, remaining)
                 }
             }
@@ -403,7 +455,7 @@ internal class ExtensionChoiceFlow(
             close("entry_timeout")
             return false
         }
-        panel.renderExtensionChoice(ExtensionChoiceControls.State.Entry(deadline))
+        renderActionableEntry(deadline)
         return true
     }
 
@@ -467,7 +519,9 @@ internal class ExtensionChoiceFlow(
             when (reply) {
                 is Reply.Available -> {
                     if (action == "close" && sharedHandoff) {
-                        if (reply.snapshot.opportunity.phase == Phase.CLOSED) end()
+                        if (reply.snapshot.opportunity.phase == Phase.CLOSED) {
+                            end(entryTimedOut = closingReason == "entry_timeout")
+                        }
                         return
                     }
                     report("reason=authority_${reply.snapshot.opportunity.phase.name.lowercase(java.util.Locale.ROOT)}")
@@ -521,6 +575,10 @@ internal class ExtensionChoiceFlow(
                 putInt(RuleContract.KEY_EXTENSION_FLOW_VERSION, if (groupLocalRequest == null || sharedHandoff)
                     RuleContract.EXTENSION_FLOW_VERSION_UNTIMED else RuleContract.EXTENSION_FLOW_VERSION_LOCAL)
                 putBoolean(RuleContract.KEY_EXTENSION_SHARED_HANDOFF, sharedHandoff)
+                if (managerPresentation != null) {
+                    val stamp = managerPresentation.invoke() ?: return Reply.Unavailable
+                    putString(RuleContract.KEY_EXTENSION_MANAGER_PRESENTATION, stamp)
+                }
                 putLong(RuleContract.KEY_EXTENSION_PRESENTED_ELAPSED,
                     if (action == "open") openAt else firstPresented)
             }

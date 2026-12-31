@@ -6,6 +6,36 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RestrictionVisibilityDeadlineTest {
+    @Test fun independentQuotaRetryReservesACompleteLegBeforeTheHardDeadline() {
+        val scope = RestrictionVisibilityDeadline.Scope(2184, 4, 2, "quota")
+        val initialDeadline = 102_500L
+        val retryDeadline = RestrictionVisibilityDeadline.independentRetryDeadline(
+            scope, scope, 101_900L, initialDeadline, 2_500L, alreadyRetried = false,
+        )!!
+        assertEquals(104_400L, retryDeadline)
+        assertFalse(RestrictionVisibilityDeadline.onTime(103_400L, initialDeadline, 103_600L))
+        assertTrue(RestrictionVisibilityDeadline.onTime(103_400L, retryDeadline, 103_600L))
+        assertFalse(RestrictionVisibilityDeadline.onTime(retryDeadline, retryDeadline, retryDeadline))
+        assertTrue(retryDeadline <= initialDeadline + 2_500L)
+    }
+
+    @Test fun independentQuotaRetryCannotRenewOrCrossARestrictionIdentity() {
+        val scope = RestrictionVisibilityDeadline.Scope(2184, 4, 2, "quota")
+        val initialDeadline = 102_500L
+        for (current in listOf(scope.copy(taskId = 2186), scope.copy(generation = 5),
+            scope.copy(modeGeneration = 3), scope.copy(restriction = "another_quota"))) {
+            assertEquals(null, RestrictionVisibilityDeadline.independentRetryDeadline(
+                scope, current, 101_900L, initialDeadline, 2_500L, alreadyRetried = false,
+            ))
+        }
+        assertEquals(null, RestrictionVisibilityDeadline.independentRetryDeadline(
+            scope, scope, 101_900L, initialDeadline, 2_500L, alreadyRetried = true,
+        ))
+        assertEquals(null, RestrictionVisibilityDeadline.independentRetryDeadline(
+            scope, scope, initialDeadline, initialDeadline, 2_500L, alreadyRetried = false,
+        ))
+    }
+
     @Test fun frozenTargetCanReceiveAnOnTimeFrameAfterThaw() {
         assertTrue(RestrictionVisibilityDeadline.onTime(2_499L, 2_500L, 8_000L))
     }

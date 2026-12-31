@@ -6,6 +6,7 @@ import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
 import android.net.Uri
 import androidx.test.platform.app.InstrumentationRegistry
+import com.liuml.apptimelimiter.core.PersonalRuleDisableRequest
 import com.liuml.apptimelimiter.data.AppGroup
 import com.liuml.apptimelimiter.data.AppRule
 import com.liuml.apptimelimiter.data.RuleRepository
@@ -115,6 +116,51 @@ class PortableImportRecoveryInstrumentedTest {
         check(root.canonicalFile.parentFile == base.noBackupFilesDir.canonicalFile)
         check(root.deleteRecursively())
         assertEquals(originalDataDir, base.applicationInfo.dataDir)
+    }
+
+    @Test fun appListDisableRequiresFreshPinAndWritesOnlyItsCurrentTarget() {
+        val repository = RuleRepository(context)
+        val first = "test.first"
+        val second = "test.second"
+        val fixture = AppRule(packageName = first, enabled = true, dailyEnabled = true, dailyLimitSeconds = 300)
+        assertTrue(repository.save(fixture))
+        assertTrue(repository.save(fixture.copy(packageName = second)))
+        val original = repository.getRule(first)
+        val untouched = repository.getRule(second)
+        fun request() = PersonalRuleDisableRequest(repository.personalDisableTarget(first, original.version), true)
+
+        val unverified = request()
+        assertEquals(RuleRepository.PersonalDisableResult.CANCELLED, repository.disablePersonalRule(unverified) { true })
+        val cancelled = request()
+        assertTrue(cancelled.acceptVerifiedPin())
+        cancelled.cancel()
+        assertEquals(RuleRepository.PersonalDisableResult.CANCELLED, repository.disablePersonalRule(cancelled) { true })
+        assertEquals(original, repository.getRule(first))
+
+        val verified = request()
+        assertTrue(verified.acceptVerifiedPin())
+        assertEquals(RuleRepository.PersonalDisableResult.APPLIED, repository.disablePersonalRule(verified) { true })
+        assertEquals(RuleRepository.PersonalDisableResult.STALE, repository.disablePersonalRule(verified) { true })
+        val reopened = RuleRepository(context)
+        val disabled = reopened.getRule(first)
+        assertFalse(disabled.enabled)
+        assertTrue(disabled.version > original.version)
+        assertEquals(untouched, reopened.getRule(second))
+    }
+
+    @Test fun appListDisableRejectsMembershipRoundTripWhileWaitingForPin() {
+        val repository = RuleRepository(context)
+        val target = "test.groupmember"
+        assertTrue(repository.save(AppRule(packageName = target, enabled = true, dailyEnabled = true, dailyLimitSeconds = 300)))
+        val original = repository.getRule(target)
+        val request = PersonalRuleDisableRequest(repository.personalDisableTarget(target, original.version), true)
+        val group = AppGroup(id = "pin-fixture", name = "PIN fixture", packageNames = setOf(target))
+        assertTrue(repository.saveGroup(group))
+        assertTrue(repository.saveGroup(group.copy(packageNames = emptySet())))
+        assertNull(repository.groupForPackage(target))
+        assertTrue(request.acceptVerifiedPin())
+        assertEquals(RuleRepository.PersonalDisableResult.STALE, repository.disablePersonalRule(request) { true })
+        assertEquals(original, RuleRepository(context).getRule(target))
     }
 
     @Test fun dailyLaunchLimitSurvivesPortableImportAndReopen() {

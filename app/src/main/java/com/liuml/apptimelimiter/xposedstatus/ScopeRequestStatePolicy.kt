@@ -65,4 +65,24 @@ object ScopeAutoRequestPolicy {
         pendingCount: Int,
         errorMessage: String?,
     ): Boolean = automatic && approvedCount > 0 && pendingCount <= 0 && errorMessage == null
+
+    /** A previously granted package missing from a fresh scope needs an explicit user request. */
+    fun revokedPackages(
+        desired: Set<String>,
+        actual: Set<String>,
+        previouslyInScope: Set<String>,
+        frameworkReadable: Boolean,
+    ): Set<String> = if (frameworkReadable) desired.intersect(previouslyInScope) - actual else emptySet()
+
+    /** A refresh or auto-retry can offer first-time requests. Only deliberate reauthorization can offer revoked grants. */
+    fun requestPackages(
+        missingPackages: Set<String>,
+        revokedPackages: Set<String>,
+        autoRequestSuppressed: Boolean,
+        allowRevoked: Boolean,
+    ): Set<String> = when {
+        autoRequestSuppressed -> emptySet()
+        allowRevoked -> missingPackages
+        else -> missingPackages - revokedPackages
+    }
 }

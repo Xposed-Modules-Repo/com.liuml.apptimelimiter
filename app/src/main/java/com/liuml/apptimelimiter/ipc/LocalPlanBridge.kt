@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 /** Process-local display capability. A submitted choice is NOT a manager authorization. */
 object LocalPlanBridge {
     const val READ = "READ"
+    const val RECEIPT = "RECEIPT"
     const val CLAIM = "CLAIM"
     const val SUBMIT = "SUBMIT"
     const val DRAFT = "DRAFT"
@@ -36,6 +37,8 @@ object LocalPlanBridge {
     const val KEY_CREATED_ELAPSED = "createdElapsed"
     const val KEY_EXPIRES_ELAPSED = "expiresElapsed"
     const val KEY_BOOT = "boot"
+    const val RECEIPT_FOUND = "receipt_found"
+    const val RECEIPT_NOT_FOUND = "receipt_not_found"
     const val REQUEST_TIMEOUT_MILLIS = 5_000L
     private const val DESCRIPTOR = "com.liuml.apptimelimiter.LocalPlanBridge"
     private const val TRANSACTION = IBinder.FIRST_CALL_TRANSACTION
@@ -100,6 +103,7 @@ object LocalPlanBridge {
                     policy.deliveryFailed()
                     return snapshot(policy.read(SystemClock.elapsedRealtime(), true))
                 }
+                policy.deliverySucceeded()
             }
             return snapshot(result)
         }
@@ -127,6 +131,7 @@ object LocalPlanBridge {
                 return@runCatching failure("session_changed")
             when (method) {
                 READ -> readLocal()
+                RECEIPT -> readReceipt(extras)
                 CLAIM -> snapshot(policy.claim(SystemClock.elapsedRealtime(), current()))
                 SUBMIT -> submitLocal(extras.getLong(KEY_OWNER), extras.getString(KEY_REQUEST_ID).orEmpty(),
                     extras.getString(KEY_ACTION).orEmpty(), extras.getLong(KEY_MILLIS),
@@ -149,6 +154,25 @@ object LocalPlanBridge {
                 else -> failure("invalid_method")
             }
         }.getOrElse { failure("invalid_request") }
+
+        private fun readReceipt(extras: Bundle): Bundle {
+            val owner = extras.getLong(KEY_OWNER)
+            val requestId = extras.getString(KEY_REQUEST_ID).orEmpty()
+            val action = extras.getString(KEY_ACTION).orEmpty()
+            if (owner <= 0L || !LocalPlanSessionPolicy.validRequestId(requestId) ||
+                action !in setOf("CONFIRM", "SKIP", "EXIT")) return failure("invalid_request")
+            val delivered = policy.deliveredAction(owner, requestId, action)
+            return Bundle().apply {
+                putString(KEY_SESSION_ID, display.getString(KEY_SESSION_ID))
+                putString(KEY_BOOT, processBoot)
+                putLong(KEY_OWNER, owner)
+                putString(KEY_REQUEST_ID, requestId)
+                putString(KEY_ACTION, action)
+                putBoolean(KEY_OK, delivered != null)
+                putString(KEY_REASON, if (delivered != null) RECEIPT_FOUND else RECEIPT_NOT_FOUND)
+                putString(KEY_COMPLETED_ACTION, delivered)
+            }
+        }
 
         private fun setDraft(value: Long?) {
             if (value == null) display.remove(KEY_DRAFT_MILLIS) else display.putLong(KEY_DRAFT_MILLIS, value)

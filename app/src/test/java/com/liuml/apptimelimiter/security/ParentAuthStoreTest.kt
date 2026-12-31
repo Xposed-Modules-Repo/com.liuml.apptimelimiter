@@ -11,6 +11,48 @@ import org.junit.Test
 
 class ParentAuthStoreTest {
     private val identity = TemporaryOverrideIdentity("app.a", "session-a", 1L, 2L, 3L)
+    private val taskCaller = ParentAuthTaskEntryPolicy.Caller(identity.packageName, 10123)
+
+    @Test
+    fun directHookTicketCanOnlyBeConsumedOnceByItsOwnVerifiedResultCaller() {
+        val ticket = ParentAuthStore.issue("task-entry", identity, "incident", "QUOTA", 1_000L,
+            taskCallerUid = taskCaller.uid)
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L))
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L, taskCaller.copy(uid = 10124)) { true })
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L, taskCaller.copy(packageName = "app.b")) { true })
+        assertFalse(ParentAuthStore.challenge(ticket.token)!!.uiConsumed)
+        assertNotNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L, taskCaller) { it == ticket })
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_002L, taskCaller) { true })
+    }
+
+    @Test
+    fun replacedOrExpiredHookTicketCannotConsumeCurrentTicketOrExtendDeadline() {
+        val old = ParentAuthStore.issue("task-old", identity, "incident", "QUOTA", 1_000L,
+            taskCallerUid = taskCaller.uid)
+        val current = ParentAuthStore.issue("task-current", identity, "incident", "QUOTA", 1_100L,
+            taskCallerUid = taskCaller.uid)
+        assertNull(ParentAuthStore.consumeForUi(old.token, 1_101L, taskCaller) { true })
+        assertFalse(ParentAuthStore.challenge(current.token)!!.uiConsumed)
+        assertNull(ParentAuthStore.consumeForUi(current.token, current.expiresAtMillis, taskCaller) { true })
+        assertEquals(ParentAuthStatus.TIMED_OUT, ParentAuthStore.challenge(current.token)!!.status)
+    }
+
+    @Test
+    fun changedAuthorityAndRevokedHookTicketRejectEvenTheRightResultCaller() {
+        val ticket = ParentAuthStore.issue("task-revoke", identity, "incident", "QUOTA", 1_000L,
+            taskCallerUid = taskCaller.uid)
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L, taskCaller) { false })
+        assertFalse(ParentAuthStore.challenge(ticket.token)!!.uiConsumed)
+        ParentAuthStore.clear()
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_002L, taskCaller) { true })
+    }
+
+    @Test
+    fun managerIssuedTicketKeepsItsExistingRoute() {
+        val ticket = ParentAuthStore.issue("manager-pin", identity, "incident", "QUOTA", 1_000L)
+        assertNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L, taskCaller) { true })
+        assertNotNull(ParentAuthStore.consumeForUi(ticket.token, 1_001L))
+    }
 
     @Test fun `pending PIN starts only on foreground activation and survives screen off and process change`() {
         ParentAuthStore.issue("pending", identity, "incident", "QUOTA", 1_000L)

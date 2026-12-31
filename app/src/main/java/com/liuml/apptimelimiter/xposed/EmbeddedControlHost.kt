@@ -6,8 +6,10 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.FrameLayout
 import com.liuml.apptimelimiter.core.ControlVisibilityPolicy
+import com.liuml.apptimelimiter.ui.WindowRestrictionPanel
 import java.lang.ref.WeakReference
 
 /** One local surface owner. Never changes the target's Activity lifecycle or task. */
@@ -31,7 +33,14 @@ internal class EmbeddedControlHost(private val handler: Handler, private val tra
 
     fun usesExternal(sessionId: String): Boolean = session == sessionId && external
 
-    fun show(host: Activity, sessionId: String, view: View, onFallback: () -> Unit): Boolean {
+    fun show(host: Activity, sessionId: String, view: View, onFallback: () -> Unit): Boolean =
+        show(host, sessionId, view, null, onFallback)
+
+    fun showRestriction(host: Activity, sessionId: String, panel: WindowRestrictionPanel,
+        onFallback: () -> Unit): Boolean = show(host, sessionId, panel, panel, onFallback)
+
+    private fun show(host: Activity, sessionId: String, view: View, insetPanel: WindowRestrictionPanel?,
+        onFallback: () -> Unit): Boolean {
         if (session != sessionId) {
             clear()
             session = sessionId
@@ -54,7 +63,13 @@ internal class EmbeddedControlHost(private val handler: Handler, private val tra
         lastHeartbeat = Long.MIN_VALUE
         activity = WeakReference(host)
         fallback = onFallback
+        var safeArea: EmbeddedRestrictionSafeArea? = null
         val root = object : FrameLayout(host) {
+            override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
+                safeArea?.invalidateWindowBounds()
+                return super.onApplyWindowInsets(insets)
+            }
+
             override fun dispatchKeyEvent(event: KeyEvent): Boolean {
                 if (event.keyCode != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event)
                 if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) onRestrictionBack?.invoke()
@@ -68,6 +83,7 @@ internal class EmbeddedControlHost(private val handler: Handler, private val tra
         }
         (view.parent as? ViewGroup)?.removeView(view)
         root.addView(view, FrameLayout.LayoutParams(-1, -1))
+        safeArea = insetPanel?.let { EmbeddedRestrictionSafeArea(host, root, it).also { area -> area.install() } }
         container = root
         content = view
         val ok = attach(host, root)

@@ -45,6 +45,14 @@ object UiLanguage {
     fun isEnglish(mode: AppLanguageMode, context: Context): Boolean =
         isEnglish(mode, Resources.getSystem().configuration.locales.get(0)?.language)
 
+    /** Resolve startup wording without opening the rule repository or trusting launch data. */
+    internal fun startupEnglish(
+        mode: AppLanguageMode?,
+        activityLanguage: String?,
+        systemLanguage: String? = Resources.getSystem().configuration.locales.get(0)?.language,
+    ): Boolean = if (mode != null) isEnglish(mode, systemLanguage)
+        else isEnglish(AppLanguageMode.SYSTEM, activityLanguage ?: systemLanguage)
+
     /**
      * Pure part, unit tested. Mirrors [AppLocaleController.resolvedLanguage]: an explicit mode
      * wins, `SYSTEM` follows the system locale and treats anything that is not Chinese as English

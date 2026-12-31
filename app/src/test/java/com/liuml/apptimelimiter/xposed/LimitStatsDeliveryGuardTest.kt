@@ -31,4 +31,28 @@ class LimitStatsDeliveryGuardTest {
         assertTrue("An acknowledged transport call is required before removing an event",
             send >= 0 && ack > send && remove > ack)
     }
+
+    @Test fun mirrorOnlyStatisticsTransportCanReportLiveStatusOnConnection() {
+        val status = source.substringAfter("private fun reportHookStatus(")
+            .substringBefore("private fun loadStatsOutbox(")
+        assertTrue("Live heartbeat must use the transport available to the statistics sender",
+            "callStatsProvider(" in status && "method = RuleContract.METHOD_REPORT_HOOK_STATUS" in status)
+        val connect = source.substringAfter("private fun connectStatsProvider(")
+            .substringBefore("private fun callStatsProvider(")
+        val report = connect.substringAfter("flushUsageEvents(context)")
+        assertTrue("Either client can win the asynchronous connection race and finish the missed report",
+            "currentResumedActivity()" in report && "reportHookStatus(activity, liveRule)" in report &&
+                "existingRuleClient == null" !in report)
+        assertTrue("Only a still-resumed Activity on a real rule snapshot may report current health",
+            "currentResumedActivity() === activity" in status && "rule.isDegradedSnapshot()" in status &&
+                "exitScheduled = exitScheduled" in status && "rule.protectionMode == ProtectionMode.XPOSED" in status)
+        assertTrue("The legacy success boolean must be distinguished from a verified generation",
+            "KEY_HOOK_STATUS_ACK_PROTOCOL" in status &&
+                "containsKey(RuleContract.KEY_HOOK_MODE_GENERATION)" in status &&
+                "SystemClock.elapsedRealtime(), generation, heartbeatConnection" in status)
+        val elapsedBatch = source.substringAfter("private fun flushOrdinaryUsageDay(")
+            .substringBefore("private fun hasPendingUsageIncrements(")
+        assertTrue("A historical batch cannot carry any heartbeat",
+            "METHOD_REPORT_HOOK_STATUS" !in elapsedBatch && "KEY_HOOK_MODE_GENERATION" !in elapsedBatch)
+    }
 }
